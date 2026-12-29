@@ -297,6 +297,8 @@ def requests_set():
                                                        "seed": 5}, False, None),
          ("sample_T", "/v1/chat/completions", {"messages": u("a poem"), "max_tokens": 60, "temperature": 1.0, "seed": 3}, False, None),
          ("json_schema", "/v1/chat/completions", {"messages": u("weather as json"), "max_tokens": 80, "response_format": SCHEMA}, False, None),
+         ("json_goes_on", "/v1/chat/completions", {"messages": u("weather as json") + [{"role": "assistant", "content": "Here: "}], "max_tokens": 80,
+                                                   "response_format": SCHEMA, "chat_template_kwargs": {"enable_thinking": True}}, False, None),
          ("tools_required", "/v1/chat/completions", {"messages": [SYS] + u("weather in Irvine?"), "tools": ts.TOOLS,
                                                      "tool_choice": "required", "max_tokens": 60}, False, None),
          ("tools_auto_stream", "/v1/chat/completions", {"messages": u("weather?"), "tools": ts.TOOLS, "max_tokens": 50}, True, None),

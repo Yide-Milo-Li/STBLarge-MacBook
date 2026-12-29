@@ -2046,7 +2046,7 @@ class Engine:
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
             gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
-        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(self.reply_think(req, think) if forced else think) else None,
+        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(self.reply_think(req, think)) else None,
                           getattr(self.E.tools, "opens", None) if held and not forced and getattr(gram, "json", False) else None) if gram else None
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):

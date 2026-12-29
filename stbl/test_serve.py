@@ -10609,6 +10609,71 @@ def goes_on_checks(engs):
         E.encode_messages = keep_enc
 
 
+def check_json_goes_on(ckpt):
+    on_three(json_goes_on_checks, ckpt)
+
+
+def json_goes_on_checks(engs):
+    """A format asked for with thinking on, where the reply goes on with a last assistant message: held to from the first new token.
+    Where the reply is a new one: from the end of its thinking on."""
+    import serve
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+    is_json = lambda t: isinstance(json.loads(t)["a"], int)  # noqa: E731
+    kinds = {"response_format": ({"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, is_json), "json_schema": (schema, is_json),
+             "structured_outputs": ({"json": schema}, is_json), "guided_json": (schema, is_json), "guided_regex": ("[0-9]{3}", lambda t: len(t) == 3 and t.isdigit()),
+             "guided_choice": (["yes", "no"], lambda t: t in ("yes", "no")), "guided_grammar": ('root ::= "abc" [0-9]', lambda t: t[:3] == "abc" and len(t) == 4)}
+    U = [{"role": "user", "content": "the weather"}]
+    half, on = [*U, {"role": "assistant", "content": "Here it is: "}], {"chat_template_kwargs": {"enable_thinking": True}}
+
+    def ask(h, msgs, stream=False, **kw):
+        """(the reasoning, the answer, the calls' names)"""
+        c, r = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 300, "stream": stream, **on, **kw}, raw=stream)
+        if c != 200:
+            return "", f"{c} {r}", []
+        ds = [d["choices"][0]["delta"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")] if stream else [r["choices"][0]["message"]]
+        return (*("".join(d.get(k) or "" for d in ds) for k in ("reasoning_content", "content")), [x["function"]["name"] for d in ds for x in d.get("tool_calls") or []])
+
+    def held(ok, got):
+        try:
+            return not got[0] and not got[2] and ok(got[1])
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def rows():
+        bad, new = [], []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for k, (v, ok) in kinds.items():
+                        for stream in (False, True):
+                            script(e, "It is warm there.")
+                            if not held(ok, got := ask(h, half, stream, **{k: v})):
+                                bad.append((t, k, stream, got))
+                        script(e, "my plan" + e.E.thinking_end + "It is warm there.")
+                        got = ask(h, U, **{k: v})
+                        new.append(got)
+                        if got[0].strip() != "my plan" or not held(ok, ("", *got[1:])):
+                            bad.append((t, "a new reply", k, got))
+                    script(e, "It is warm there.")
+                    if not held(is_json, got := ask(h, half, tools=TOOLS, guided_json=schema)):
+                        bad.append((t, "tools", got))
+                    script(e, written_calls(e, [("get_weather", {"city": "Rome", "days": 2})]))
+                    if (got := ask(h, half, tools=TOOLS, guided_json=schema))[2] != ["get_weather"]:
+                        bad.append((t, "a call", got))
+                finally:
+                    script(e, None)
+                    h.close()
+        return bad, new
+    bad, new = rows()
+    say("json_goes_on.from_the_first_token", not bad, f"3 formats, {len(kinds)} names, streamed or not; {bad[:3]}")
+    # the earlier line: the mode asked for, not the one the reply is read in (its end of thinking is waited for)
+    with put(serve.Engine, reply_think=staticmethod(lambda req, think: "chat" if req.get("continue_final_message") and sys._getframe(1).f_code.co_name != "chat" else think)):
+        bad, was = rows()
+    say("json_goes_on.a_new_reply_the_same", new == was, f"{len(new)} replies")
+    caught("json_goes_on.waits_for_the_thinking", {(x[0], x[1]) for x in bad} >= {(t, k) for t in engs for k in (*kinds, "tools")} and not any(x[1] == "a new reply" for x in bad), f"{len(bad)}; {bad[:1]}")
+
+
 def check_json_or_call(ckpt):
     on_three(json_or_call_checks, ckpt)
 
@@ -10799,7 +10864,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
