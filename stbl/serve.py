@@ -336,9 +336,9 @@ class Sessions:
                     best, n_best, at = s, n, mk
         return best, at
 
-    def stored_bytes(self):
-        return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
-                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
+    def stored_bytes(self):  # (each state read once: with --parallel another request can let go of it meanwhile)
+        return (sum(b.nbytes for s in self.items.values() if (b := s.state) is not None)
+                + sum(b.nbytes for s in self.items.values() if (b := s.ckpt) is not None) + sum(p.nbytes for p in self.prefixes.values())
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
     def to_disk(self, old, keep, room):

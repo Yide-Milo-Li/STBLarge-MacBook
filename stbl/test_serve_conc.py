@@ -1178,6 +1178,7 @@ def features(ckpt, patch=None):
         out.update(slots_conc(ckpt, eng, srv.port, H.slot_dir))
         out.update(responses_chains(ckpt, srv.port))
         out.update(marks_trim(eng))
+        out.update(stored_let_go(eng))
     finally:
         stack.close()
         srv.close()
@@ -1430,6 +1431,31 @@ def responses_chains(ckpt, port):
                                                f"three chains at once equal to alone {[g == w for g, w in zip(got, want)]}")}
 
 
+def stored_let_go(eng):
+    """The bytes of the saved states counted while another request lets go of one: its state or its checkpoint is there at the first
+    look and None from then on."""
+    import serve
+
+    def going(k):
+        def look(s):
+            b, s.__dict__[k] = s.__dict__[k], None
+            return b
+        return property(look, lambda s, v: s.__dict__.__setitem__(k, v))
+    got = {}
+    for k in ("state", "ckpt"):
+        s = type("Going", (serve.Session,), {k: going(k)})("t-going")
+        base = eng.store.stored_bytes()
+        setattr(s, k, np.zeros(1 << 20, np.uint8))
+        try:
+            eng.store.put(s)
+            got[k] = eng.store.stored_bytes() - base
+        except AttributeError as e:
+            got[k] = str(e)
+        finally:
+            eng.store.pop(s.sid)
+    return {"features.stored_let_go": (all(v in (0, 1 << 20) for v in got.values()), f"bytes counted: {got}")}
+
+
 def marks_trim(eng):
     """ConcSessions.trim past the budget: message checkpoints of a session no request holds go first, then sessions no request holds;
     a session another request holds keeps its checkpoints and stays."""
@@ -1627,6 +1653,16 @@ def m_marks_load(stack, eng):
 def m_trim(stack, eng):
     import serve
     setattr_ctx(stack, eng.store, "trim", lambda keep: serve.Sessions.trim(eng.store, keep))
+
+
+@fmutant("a saved state looked at twice when its bytes are counted", "features.stored_let_go")
+def m_stored_twice(stack, eng):
+    def stored_bytes():
+        s = eng.store
+        return sum(x.nbytes for x in s.prefixes.values()) + sum(
+            (x.state.nbytes if x.state is not None else 0) + (x.ckpt.nbytes if x.ckpt is not None else 0) + sum(mk[1].nbytes for mk in x.marks)
+            for x in s.items.values())
+    setattr_ctx(stack, eng.store, "stored_bytes", stored_bytes)
 
 
 @fmutant("/slots without holding the conversation (no wait for its turn, no slot of its own)", "features.slots_save_waits")
