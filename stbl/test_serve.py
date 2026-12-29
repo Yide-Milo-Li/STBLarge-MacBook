@@ -10708,6 +10708,71 @@ def json_or_call_checks(engs):
     caught("json_or_call.never_a_call", {x[1] for x in bad} == {"a call", "a call after the thinking", "/v1/messages", "/v1/responses"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
 
 
+def check_echo(ckpt):
+    on_three(echo_checks, ckpt)
+
+
+def echo_checks(engs):
+    import serve
+    P = "count with me, one two"
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            keep, e.fake.leaf_every = e.fake.leaf_every, 2
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    ask = lambda **q: h.post("/v1/completions", {"prompt": P, "max_tokens": 12, **q}, raw=q.get("stream", False))  # noqa: E731,B023
+                    plain, echoed, off = ask()[1], ask(echo=True)[1], ask(echo=False)[1]
+                    if echoed["choices"][0]["text"] != P + plain["choices"][0]["text"] or echoed["usage"] != plain["usage"] or off["choices"] != plain["choices"]:
+                        bad.append((t, "echo", echoed["choices"][0]["text"]))
+                    chunks = [d["choices"][0]["text"] for _, d in sse_events(ask(echo=True, stream=True)[1]) if isinstance(d, dict) and d.get("choices")]
+                    if not chunks[0].startswith(P) or "".join(chunks) != P + plain["choices"][0]["text"]:
+                        bad.append((t, "stream", chunks[:2]))
+                    n0 = len(e.fake.prefills)
+                    c, alone = ask(echo=True, max_tokens=0)
+                    if c != 200 or alone["choices"][0]["text"] != P or alone["usage"]["completion_tokens"] or len(e.fake.prefills) != n0:
+                        bad.append((t, "the prompt alone", alone))
+                    s = [d["choices"][0]["text"] for _, d in sse_events(ask(echo=True, max_tokens=0, stream=True)[1]) if isinstance(d, dict) and d.get("choices")]
+                    if "".join(s) != P:
+                        bad.append((t, "the prompt alone, streamed", s))
+                    if (c := ask(echo=True, stop=["one"])[1]["choices"][0]["text"]) != P + ask(stop=["one"])[1]["choices"][0]["text"]:
+                        bad.append((t, "a stop string in the prompt", c))
+                    for m in (12, 0):
+                        c, r = ask(echo=True, logprobs=2, max_tokens=m)
+                        lp, ids = r["choices"][0]["logprobs"], FakeTok().encode(P)
+                        ids += FakeTok().encode("".join(lp["tokens"][len(ids):]))
+                        ok = "".join(lp["tokens"][:len(P)]) == P and lp["token_logprobs"][0] is None and lp["top_logprobs"][0] is None and lp["text_offset"] == list(range(len(ids)))
+                        for i in range(1, len(ids)):
+                            z = e.model.logits(ids[:i]).astype(np.float64)
+                            z -= z.max() + np.log(np.exp(z - z.max()).sum())
+                            ok &= abs(z[ids[i]] - lp["token_logprobs"][i]) < 1e-9 and max(lp["top_logprobs"][i].values()) == max(z)
+                        if not ok or r["choices"][0]["text"] != (echoed["choices"][0]["text"] if m else P) or r["usage"]["total_tokens"] != len(P) + r["usage"]["completion_tokens"]:
+                            bad.append((t, "logprobs", m, r["choices"][0]["text"], lp["token_logprobs"][:4]))
+                    codes = [ask(echo="yes")[0], ask(max_tokens=0)[0], ask(echo=True, max_tokens=-1)[0], ask(echo=True, logprobs=2, stream=True)[0]]
+                    if codes != [400] * 4:
+                        bad.append((t, "refused", codes))
+                finally:
+                    e.fake.leaf_every = keep
+                    h.close()
+        return bad
+    bad = rows()
+    say("echo.as_asked", not bad, f"3 formats; {bad[:3]}")
+    real = serve.Engine.prefill_rows
+    with put(serve.Engine, prefill_rows=lambda self, ids, k, alive: (lambda x: x[1:] + x[:1])(real(self, ids, k, alive))):
+        bad = rows()
+    caught("echo.a_row_off", {x[1] for x in bad} == {"logprobs"} and len(bad) == 6, f"{len(bad)}")
+    real_c = serve.Handler.completion
+    with put(serve.Handler, completion=lambda self, req, *a: real_c(self, {k: v for k, v in req.items() if k != "echo"}, *a)):
+        bad = []
+        try:
+            bad = rows()
+        except (KeyError, IndexError, TypeError, AttributeError) as x:  # (max_tokens 0 is then a 400)
+            bad = [repr(x)]
+    caught("echo.ignored", bool(bad), f"{bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10734,7 +10799,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_or_call": check_json_or_call, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

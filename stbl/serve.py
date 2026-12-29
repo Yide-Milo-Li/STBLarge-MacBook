@@ -1233,6 +1233,21 @@ class Engine:
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
 
+    def prefill_rows(self, ids, k, alive):
+        """Prefill ids but the last, 8 at a time with every position's logits (stbl_step_n: the state is prefill's, bit for bit):
+        Choice.lp's entry of each token after the first, given those before it. Stops early once alive() says the client left."""
+        rec, nx = Choice(None, k), (ctypes.c_int * 8)()
+        for i in range(0, len(ids) - 1, 8):
+            if not alive():
+                break
+            toks = ids[i:min(i + 8, len(ids) - 1)]
+            buf = np.empty((len(toks), self.vocab), np.float32)
+            self.check(self.lib.stbl_step_n(self.m, (ctypes.c_int * len(toks))(*toks), len(toks), buf.ctypes.data, nx))
+            self.check(self.lib.stbl_rollback(self.m, len(toks)))  # all of them are kept
+            for j in range(len(toks)):
+                rec.record(buf[j], ids[i + j + 1])
+        return rec.lp
+
     def round_start(self):
         """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
         return 0
@@ -2781,11 +2796,11 @@ def logprob_entries(tok, lp):
 
 def completion_logprobs(tok, lp):
     """The completions API's logprobs of Choice.lp: tokens, token_logprobs, top_logprobs ({token: logprob}), text_offset (each
-    token's start in the generated text)."""
+    token's start in the text). An entry without a log probability (None: the prompt's first token, with echo) has null."""
     toks = [tok.decode([t]) for t, _, _ in lp]
     off = np.cumsum([0] + [len(s) for s in toks[:-1]]).tolist() if toks else []
-    return {"tokens": toks, "token_logprobs": [max(v, -9999.0) for _, v, _ in lp],
-            "top_logprobs": [{tok.decode([i]): max(w, -9999.0) for i, w in top} for _, _, top in lp], "text_offset": off}
+    return {"tokens": toks, "token_logprobs": [None if v is None else max(v, -9999.0) for _, v, _ in lp],
+            "top_logprobs": [None if v is None else {tok.decode([i]): max(w, -9999.0) for i, w in top} for _, v, top in lp], "text_offset": off}
 
 
 def one_reasoning(m):
@@ -3448,8 +3463,12 @@ class Handler(BaseHTTPRequestHandler):
         return None, st
 
     def completion(self, req, sid, stream):
-        """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat."""
-        eng = self.eng
+        """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat. echo: the prompt before the completion, in a
+        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too."""
+        eng, echo = self.eng, req.get("echo")
+        if echo is not None and not isinstance(echo, bool):
+            raise ValueError(f"echo must be true or false, got {echo!r}")
+        head = req["prompt"] if echo else ""
         cid, created = f"cmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         base = {"id": cid, "object": "text_completion", "created": created, "model": served_name(req)}
         sent, emit = [0], None
@@ -3463,7 +3482,7 @@ class Handler(BaseHTTPRequestHandler):
             return t[:t.index(hit)] if isinstance(hit, str) and hit in t else t
         if stream:
             def emit(out, final=False):
-                t = text(out) if final else held_back(text(out), stops)  # an unfinished character or stop string waits
+                t = head + (text(out) if final else held_back(text(out), stops))  # an unfinished character or stop string waits
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
@@ -3486,16 +3505,30 @@ class Handler(BaseHTTPRequestHandler):
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
             raise ValueError(f"logprobs must be an integer from 0 to 20, got {k!r}")
         ch = Choice(sampler, k, ratio=ratio, eos=eng.eos_ids, proc=proc) if sampler or ratio or proc or k is not None else None
-        cap = eng.limit(len(ids), eng.cap_of(req, 16))  # max_tokens: vLLM's 16
-        sess = eng.session(sid, True)  # after every check of the request: a bad one leaves the conversation it names as it was
-        ids, _ = eng.start(sess, ids, None)
-        out, st = eng.turn(sess, ids, cap, emit, ch=ch, alive=self.alive, stopper=stopper, stream=stream)
+        most = req.get("max_completion_tokens") if req.get("max_completion_tokens") is not None else req.get("max_tokens")
+        none = echo and most == 0 and not isinstance(most, bool)  # the prompt alone
+        cap = eng.limit(len(ids), 0 if none else eng.cap_of(req, 16))  # max_tokens: vLLM's 16
+        out, lp, fed = [], [], 0
+        if not none or k is not None:
+            sess = eng.session(sid, True)  # after every check of the request: a bad one leaves the conversation it names as it was
+            ids, _ = eng.start(sess, ids, None)
+        if echo and k is not None:
+            lp, fed = [(ids[0], None, []), *eng.prefill_rows(ids, k, self.alive)], len(ids) - 1
+            if len(lp) < len(ids):
+                eng.drop(sid)
+                return log(f"{sid}: the client left before its prompt was read")
+            sess.hist.extend(ids[:-1])
+        if none:
+            st = {"prompt_tokens": len(ids), "cached_tokens": 0, "gen_tokens": 0, "eos": False, "stopped": None, "stop_reason": None}
+        else:
+            out, st = eng.turn(sess, ids[fed:], cap, emit, fed, ch=ch, alive=self.alive, stopper=stopper, stream=stream)
+            lp += ch.lp if k is not None else []
         finish = "stop" if st["eos"] or st["stop_reason"] is not None else "length"
         usage = usage_of(st, len(out))
         log(f"{sid} completion: {json.dumps(st)}")
         if not stream:
-            return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "finish_reason": finish,
-                                                        "logprobs": completion_logprobs(eng.tok, ch.lp) if k is not None else None}],
+            return self.reply(200, {**base, "choices": [{"index": 0, "text": head + text(out), "finish_reason": finish,
+                                                        "logprobs": completion_logprobs(eng.tok, lp) if k is not None else None}],
                                     "usage": usage, "stbl": st})
         emit(out, final=True)
         self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "stbl": st})

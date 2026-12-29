@@ -310,6 +310,7 @@ def requests_set():
          ("n2_sampled", "/v1/chat/completions", {"messages": u("two ways"), "max_tokens": 30, "n": 2, "temperature": 0.9,
                                                  "seed": 21}, False, None),
          ("completion", "/v1/completions", {"prompt": "abc def", "max_tokens": 40}, False, None),
+         ("echo_logprobs", "/v1/completions", {"prompt": "abc def, and what comes after it", "max_tokens": 40, "echo": True, "logprobs": 2}, False, None),
          # the lenient knob (stbl_top1 / stbl_logit_at after the forward): its output depends on the drafts by its definition, so it is
          # only run, not compared
          ("lenient", "/v1/chat/completions", {"messages": u("lenient please"), "max_tokens": 50, "draft_accept_ratio": 0.5}, False, None),
