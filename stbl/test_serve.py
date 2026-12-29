@@ -54,6 +54,9 @@ class FakeTok:
                 i += 1
         return ids
 
+    def encode_plain(self, text):
+        return [BASE + ord(c) for c in text]
+
     def decode(self, ids):
         return "".join(SPECIAL[t] if t < BASE else chr(t - BASE) for t in ids)
 
@@ -10884,8 +10887,14 @@ def suffix_checks(engs):
                 plain = [ask(**q)[1]["choices"] for q in ({}, {"suffix": None}, {"suffix": ""})]
                 if plain[1:] != plain[:1] * 2 or fed != [tok.encode("def f(a):")] * 3:
                     bad.append(("not given", plain))
-                codes = [ask(suffix="x", echo=True)[0], ask(suffix=3)[0]]
-                if codes != [400, 400]:
+                fed.clear()
+                named = "# " + "".join(sp[-3:])  # the markers' names in the caller's own text
+                text = [BASE + ord(x) for x in named]
+                c, _ = ask(prompt=named, suffix=named)
+                if c != 200 or fed != [[S, B, *text, H, *text, E]]:
+                    bad.append(("a marker's name", c, fed))
+                codes = [ask(suffix="x", echo=True)[0], ask(suffix=3)[0], ask(suffix="x", stop_token_ids=5)[0]]
+                if codes != [400, 400, 400]:
                     bad.append(("refused", codes))
             finally:
                 del e.turn
@@ -10909,6 +10918,13 @@ def suffix_checks(engs):
     with put(serve.Handler, completion=lambda self, req, *a: real(self, {k: v for k, v in req.items() if k != "suffix"}, *a)):
         bad = rows()
     caught("suffix.ignored", len(bad) >= 8, f"{len(bad)}")
+    with put(FakeTok, encode_plain=FakeTok.encode):
+        bad = rows()
+    caught("suffix.a_name_taken_for_a_marker", [b[0] for b in bad] == ["a marker's name"], f"{[b[0] for b in bad]}")
+    real_of = serve.Stopper.of
+    with put(serve.Stopper, of=staticmethod(lambda req, tok, after=None: real_of({**req, "stop_token_ids": [*(req.get("stop_token_ids") or [])]}, tok, after))):
+        bad = rows()
+    caught("suffix.stop_ids_not_a_list", [b[0] for b in bad] == ["refused"], f"{bad}")
 
 
 def main():

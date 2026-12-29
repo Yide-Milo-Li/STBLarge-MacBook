@@ -3492,7 +3492,9 @@ class Handler(BaseHTTPRequestHandler):
             if echo:
                 raise ValueError("echo does not go with suffix")
             marks = eng.infill_ids()
-            req = {**req, "stop_token_ids": [*(req.get("stop_token_ids") or []), *marks[1:]]}  # one of them again: the middle is over
+            ids = req.get("stop_token_ids") or []
+            if isinstance(ids, list):  # (anything else: Stopper.of refuses it)
+                req = {**req, "stop_token_ids": [*ids, *marks[1:]]}  # one of them again: the middle is over
         if echo is not None and not isinstance(echo, bool):
             raise ValueError(f"echo must be true or false, got {echo!r}")
         head = req["prompt"] if echo else ""
@@ -3522,7 +3524,7 @@ class Handler(BaseHTTPRequestHandler):
                              "the prompt as a user message to /v1/chat/completions")
         eng.check_text(req["prompt"] + suffix)
         if suffix:
-            pre, post = (eng.tok.encode(x, add_special_tokens=False) for x in (req["prompt"], suffix))
+            pre, post = (eng.tok.encode_plain(x) for x in (req["prompt"], suffix))  # a marker's name in the caller's text is text
             ids = [*marks[:2], *pre, marks[2], *post, marks[3]]
         else:
             ids = eng.tok.encode(req["prompt"])

@@ -184,6 +184,7 @@ class Tok:
     generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
     ckpt = None  # the last one's checkpoint directory: the process's model, for VerifyCost's line
+    plain = None  # encode_plain's tokenizer, made at its first call
 
     def __init__(self, ckpt):
         Tok.ckpt = ckpt
@@ -211,6 +212,14 @@ class Tok:
 
     def encode(self, text, add_special_tokens=True):
         return self.t.encode(text, add_special_tokens=add_special_tokens).ids
+
+    def encode_plain(self, text):
+        """text's ids with a special token's name in it written out as text (DeepSeek's encoding.tokenize_prompt does the same)."""
+        if self.plain is None:
+            d = json.loads(self.t.to_str())
+            d["added_tokens"] = []
+            self.plain = type(self.t).from_str(json.dumps(d, ensure_ascii=False))
+        return self.plain.encode(text, add_special_tokens=False).ids
 
     def decode(self, ids):
         return self.t.decode(ids, skip_special_tokens=False)
