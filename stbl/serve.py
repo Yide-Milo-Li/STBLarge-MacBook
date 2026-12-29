@@ -3532,7 +3532,7 @@ def main(prepare=None):
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt is computed: exact, bit for bit the "
-                    "decode path (the default); fast, faster on long prompts, and the output can change (docs/fast-prefill.md)")
+                    "decode path (the default); fast, faster on long prompts, and the output can change (docs/prefill/fast.md)")
     ap.add_argument("--headroom", type=float,
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
