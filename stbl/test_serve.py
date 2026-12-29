@@ -10342,6 +10342,56 @@ def server_tools_checks(engs):
     caught("server_tools.dropped", bool(bad), f"{bad[:1]}")
 
 
+def check_file_parts(ckpt):
+    on_three(file_parts_checks, ckpt)
+
+
+FILE_PARTS = ({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "the file"}}, {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}},
+              {"type": "file", "file": {"filename": "a.txt", "file_data": "the file"}}, {"type": "input_file", "file_data": "the file"}, {"type": "made_up", "x": 1})
+
+
+def file_parts_checks(engs):
+    ask = {"type": "text", "text": "what does it say?"}
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    texts = [{"type": "input_text", "text": "the text"}] if t != "qwen4_exp" else []  # (Qwen3.8's template reads any part with a text)
+                    for p in (*FILE_PARTS, *texts):
+                        for path in ("/v1/chat/completions", "/v1/messages"):
+                            for stream in (False, True):
+                                c, r = h.post(path, {"messages": [{"role": "user", "content": [ask, p]}], "max_tokens": 4, "stream": stream}, raw=stream)
+                                if c != 400 or t == "deepseek_v41" and f"{p['type']} parts: the server takes text and images" not in r["error"]["message"]:
+                                    bad.append((t, p["type"], path, stream, c))
+                    inside = [{"role": "user", "content": "read it"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c0", "name": "get_weather", "input": {}}]},
+                              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c0", "content": [ask, FILE_PARTS[0]]}]}]
+                    if (c := h.post("/v1/messages", {"messages": inside, "max_tokens": 4})[0]) != 400:
+                        bad.append((t, "in a tool_result", "/v1/messages", c))
+                    if t == "deepseek_v41" and (c := h.post("/v1/chat/completions", {"messages": [inside[2]], "max_tokens": 4})[0]) != 400:
+                        bad.append((t, "in a tool_result", "/v1/chat/completions", c))
+                    for name, path, q in (("text", "/v1/chat/completions", {"messages": [{"role": "user", "content": [ask]}], "max_tokens": 4}),
+                                          ("input_text", "/v1/responses", {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "max_output_tokens": 4}),
+                                          *([("input_text", "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "max_tokens": 4})] if not texts else [])):
+                        if (c := h.post(path, q)[0]) != 200:
+                            bad.append((t, "taken: " + name, path, c))
+                finally:
+                    h.close()
+        return bad
+    bad = rows()
+    say("file_parts.refused", not bad, f"3 formats; {bad}")
+    fmt = type(engs["deepseek_v41"][0].E.chat).encode.__globals__
+    real = fmt["_normalize_blocks"]
+    fmt["_normalize_blocks"] = lambda blocks, results: blocks
+    try:
+        bad = rows()
+    finally:
+        fmt["_normalize_blocks"] = real
+    caught("file_parts.taken_without_a_word", {x[1] for x in bad} >= {"document", "file", "input_file", "input_text", "made_up"} and {x[0] for x in bad} == {"deepseek_v41"}, f"{len(bad)}; {bad[:2]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10368,7 +10418,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

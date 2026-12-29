@@ -10,10 +10,11 @@ import types
 import model_registry
 
 STRICT = model_registry._module("deepseek_v41", "strict")
-OTHER_MEDIA = ("video", "video_url", "audio", "audio_url", "input_audio")
 
 
-def _normalize_blocks(blocks):
+def _normalize_blocks(blocks, results):
+    """The blocks as encoding.py reads them; a ValueError for any other type, which it would write as "[Unsupported <type>]" (or
+    leave out). results: a tool_result is read here (in a user message, not inside another result)."""
     out = None
     for i, b in enumerate(blocks):
         if not isinstance(b, dict):
@@ -21,8 +22,6 @@ def _normalize_blocks(blocks):
                 out.append(b)
             continue
         t = b.get("type")
-        if t in OTHER_MEDIA:
-            raise ValueError(f"{t} parts: the server takes text and images on this model")
         nb = b
         if t == "image" and isinstance(b.get("image"), str) and not any(k in b for k in ("source", "url", "data")):
             nb = {**b, "url": b["image"]}
@@ -30,10 +29,15 @@ def _normalize_blocks(blocks):
             nb = {**b, "type": "image", "url": b["image"]}
         elif t is None and "image_url" in b:
             nb = {**b, "type": "image_url"}
-        elif t == "tool_result" and isinstance(b.get("content"), (list, tuple)):
-            inner = _normalize_blocks(b["content"])
-            if inner is not b["content"]:
-                nb = {**b, "content": inner}
+        elif t is None and isinstance(b.get("text"), str):
+            nb = {**b, "type": "text"}
+        elif t == "tool_result" and results:
+            if isinstance(b.get("content"), (list, tuple)):
+                inner = _normalize_blocks(b["content"], False)
+                if inner is not b["content"]:
+                    nb = {**b, "content": inner}
+        elif t not in ("text", "image", "image_url"):
+            raise ValueError(f"{t or 'untyped'} parts: the server takes text and images on this model")
         if nb is not b:
             if out is None:
                 out = list(blocks[:i])
@@ -44,7 +48,7 @@ def _normalize_blocks(blocks):
 
 
 def _normalize_media(msgs):
-    """Refuse video/audio parts and adapt {"type": "image", "image": ...} for encoding.py without mutating callers' dicts."""
+    """Refuse the parts that are not text, images or tool results and adapt {"type": "image", "image": ...} for encoding.py without mutating callers' dicts."""
     out = None
     for i, m in enumerate(msgs):
         if not isinstance(m, dict):
@@ -55,7 +59,7 @@ def _normalize_media(msgs):
         for key in ("content", "content_blocks"):
             v = m.get(key)
             if isinstance(v, (list, tuple)):
-                nv = _normalize_blocks(v)
+                nv = _normalize_blocks(v, m.get("role") == "user")
                 if nv is not v:
                     if nm is m:
                         nm = dict(m)

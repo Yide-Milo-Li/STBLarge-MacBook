@@ -122,6 +122,42 @@ def check_efforts():
     caught("effort.earlier_passes_level_as_mode", old.startswith("AssertionError"), old)
 
 
+def check_parts():
+    """The content parts encoding.py reads, each prompt as it writes it; every other type a ValueError that names it."""
+    img = "data:image/png;base64,iVBORw0KGgo="
+    src = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    text, url = {"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": img}}
+    own = [text, url, {"type": "image_url", "image_url": img}, {"type": "image", "source": src}, {"type": "image", "url": img}, {"type": "image", "data": "iVBORw0KGgo="}]
+    result = lambda *p: {"type": "tool_result", "tool_use_id": "c0", "content": list(p)}  # noqa: E731
+    used = [u("go"), a("", None, CALLS[:1])]
+    same = [[u([text, p])] for p in own] + [used + [u([result(text, p), text])] for p in own] + [used + [{**tool(0, ""), "content": [text, p]}] for p in own] + \
+        [used + [u([{**result(), "content": "sunny"}])], [{"role": "system", "content": [text]}, u("x")], [u("x"), a([text, text]), u([text])]]
+    bad = [i for i, m in enumerate(same) for mode in ("chat", "thinking") if chat.encode(m, mode) != E.encode_messages(m, thinking_mode=mode)]
+    say("parts.as_official", not bad, f"{len(same)} conversations, 2 modes; differ: {bad}")
+    short = [({"image": img}, own[4]), ({"type": "image", "image": img}, own[4]), ({"image_url": {"url": img}}, url), ({"text": "look"}, text)]
+    bad = [p for p, w in short if chat.encode([u([text, p])]) != E.encode_messages([u([text, w])], thinking_mode="chat")]
+    say("parts.short_forms", not bad, f"{len(short)} forms; differ: {[str(p)[:60] for p in bad]}")
+    other = [{"type": "document", "source": {"type": "text", "data": "the file"}}, {"type": "file", "file": {}}, {"type": "input_file", "file_data": "x"}, {"type": "input_text", "text": "x"}, {"type": "made_up"}, {"x": 1},
+             {"type": "video", "video": "x"}, {"type": "input_audio", "input_audio": {}}]
+
+    def taken():
+        out = []
+        for p in other:
+            for where, m in (("user", [u([text, p])]), ("system", [{"role": "system", "content": [text, p]}, u("x")]), ("assistant", [u("x"), a([text, p]), u("y")]),
+                             ("tool_result", used + [u([result(text, p)])]), ("tool", used + [{**tool(0, ""), "content": [text, p]}])):
+                try:
+                    out.append((where, p.get("type"), "Unsupported" in chat.encode(m)))
+                except ValueError as x:
+                    if f"{p.get('type') or 'untyped'} parts: the server takes" not in str(x):
+                        out.append((where, p.get("type"), str(x)))
+        return out
+    bad = taken()
+    say("parts.refused", not bad, f"{len(other)} types, 5 places; {bad}")
+    with T.put(C, _normalize_blocks=lambda blocks, results: blocks):
+        bad = taken()
+    caught("parts.unsupported_in_the_prompt", len(bad) == 5 * len(other) and sum(x[2] is True for x in bad) == 3 * len(other), f"{len(bad)} taken, {sum(x[2] is True for x in bad)} as [Unsupported ...]")
+
+
 def check_parse():
     done = "plan it" + E.thinking_end_token + "The answer." + E.eos_token
     same = {m: tools.parse(done, m) == tools.parse(done, "thinking") for m in ("thinking:low", "thinking:max", "thinking:60")}
@@ -633,7 +669,7 @@ def check_reasoning():
 
 def main():
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_tools, check_strict, check_stream, check_serve, check_stop_at_end, check_merge, check_reasoning):
+        for fn in (check_efforts, check_parts, check_parse, check_history, check_tools, check_strict, check_stream, check_serve, check_stop_at_end, check_merge, check_reasoning):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)
