@@ -10510,13 +10510,18 @@ def ds_turns(msgs, thinking_mode="chat", reasoning_effort=None):
 
 
 def goes_on_checks(engs):
-    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows."""
+    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows;
+    with continue_final_message false, and after a call without its result, the reply is a new turn, opened as after a user's message."""
+    import model_registry
     import responses_api
     import serve
     E = engs["deepseek_v41"][0].E.chat.E
-    keep_enc, E.encode_messages = E.encode_messages, ds_turns
+    keep_enc, E.encode_messages, E.ASSISTANT_SP_TOKEN = E.encode_messages, ds_turns, "<|Assistant|>"
     U, A = lambda c: {"role": "user", "content": c}, lambda c, **k: {"role": "assistant", "content": c, **k}  # noqa: E731
     CHAT, MSG, RESP = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+    CALL = {CHAT: [U("the capital?"), A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])],
+            MSG: [U("the capital?"), A([{"type": "text", "text": "Look"}, {"type": "tool_use", "id": "c", "name": "get_weather", "input": {}}])],
+            RESP: [U("the capital?"), A("Look"), {"type": "function_call", "call_id": "c", "name": "get_weather", "arguments": "{}"}]}
     ON = {CHAT: {"chat_template_kwargs": {"enable_thinking": True}}, MSG: {"thinking": {"type": "enabled", "budget_tokens": 5}}, RESP: {"chat_template_kwargs": {"enable_thinking": True}, "thinking_budget": 5}}
 
     def ask(e, h, path, msgs, said, stream=False, **kw):
@@ -10551,7 +10556,7 @@ def goes_on_checks(engs):
     def rows():
         bad = []
         for t, (e, sp, ends) in engs.items():
-            end = sp[1] if t == "deepseek_v41" else "<|im_end|>"
+            end, mark = (sp[1], "<|Assistant|>") if t == "deepseek_v41" else ("<|im_end|>", "<|im_start|>assistant")
             with special_tokens(sp, ends):
                 h = Http(e)
                 try:
@@ -10568,9 +10573,24 @@ def goes_on_checks(engs):
                             if counted != n:
                                 bad.append((t, path, "counted", counted, n))
                         new = ask(e, h, path, half[:1], tail)[0]
-                        off = ask(e, h, path, half, tail, continue_final_message=False)[0]
-                        if off.endswith("The capital is"):
-                            bad.append((t, path, "false", off[-60:]))
+                        for on in ({}, ON[path]):
+                            opens = ask(e, h, path, half[:1], tail, **on)[0]
+                            opens = end + ("" if t == "deepseek_v41" else "\n") + opens[opens.rindex(mark):]
+                            said, shown = ("hm</think>so", ("hm", "so")) if on else ("Irvine", ("", "Irvine"))
+                            false = {**on, "continue_final_message": False}
+                            for stream in (False, True):
+                                got = ask(e, h, path, half, said, stream, **false)
+                                if got[0] != ask(e, h, path, half, tail, **on)[0] + opens or got[1:3] != shown:
+                                    bad.append((t, path, "false", bool(on), stream, got[0][-90:], got[1:3]))
+                                got = ask(e, h, path, CALL[path], said, stream, **on)
+                                if "get_weather" not in got[0] or not got[0].endswith(opens) or got[0].count(mark) != 2 or got[1:3] != shown:
+                                    bad.append((t, path, "a call last", bool(on), stream, got[0][-90:], got[1:3]))
+                            if path != RESP:
+                                for m, kw in ((half, false), (CALL[path], on)):
+                                    n = ask(e, h, path, m, said, **kw)[3]
+                                    c = h.post("/tokenize" if path == CHAT else MSG + "/count_tokens", {"messages": m, **kw})[1]
+                                    if c.get("count", c.get("input_tokens")) != n:
+                                        bad.append((t, path, "false" if m is half else "a call last", "counted", c.get("count", c.get("input_tokens")), n))
                         if ask(e, h, path, [*half, U("AI: The capital is")], tail)[0].endswith("The capital is"):
                             bad.append((t, path, "a user's text"))
                         if ask(e, h, path, [half[0], A("")], tail)[0] != new:
@@ -10590,7 +10610,9 @@ def goes_on_checks(engs):
                     pre = ask(e, h, CHAT, [half[0], {**half[1], "prefix": True}], tail)[0], ask(e, h, CHAT, [{**half[0], "prefix": True}, {**half[1], "prefix": True}, U("so?")], tail)[0]
                     if not pre[0].endswith("The capital is") or pre[1] != ask(e, h, CHAT, [*half, U("so?")], tail)[0]:
                         bad.append((t, "prefix", pre))
-                    call = [half[0], A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])]
+                    call = CALL[CHAT]
+                    if (got := ask(e, h, CHAT, call, tail, continue_final_message=True)[0]).rstrip().endswith(("assistant", "</think>", end)):
+                        bad.append((t, "a call, true", got[-60:]))
                     if ask(e, h, CHAT, call, tail)[0] != ask(e, h, CHAT, call, tail, continue_final_message=False)[0]:
                         bad.append((t, "a call without its result"))
                     for on in ({}, think):  # a call that is asked for is held to from the first new token
@@ -10618,6 +10640,16 @@ def goes_on_checks(engs):
         with put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k != "continue_final_message")):
             bad = rows()
         caught("goes_on.false_not_passed", {(x[1], str(x[2])) for x in bad} == {(MSG, "false"), (RESP, "false")}, f"{bad[:2]}")
+        F, twice = model_registry.Format, lambda real: lambda self, m, think="chat", *a: (lambda x: x + x[len(real(self, m, think)):] if a[-1:] == (True,) else x)(real(self, m, think, *a))
+        flip = lambda real: lambda self, m, think="chat", *a: real(self, m, ("chat" if self.thinks(think) else "thinking") if a[-1:] == (True,) else think, *a)  # noqa: E731
+        for name, patch in (("not_opened", put(serve.Engine, new_turn=staticmethod(lambda M, cont: ()))), ("opened_twice", put(F, encode=twice(F.encode), encode_ids=twice(F.encode_ids))),
+                            ("thinking_the_other_way", put(F, encode=flip(F.encode), encode_ids=flip(F.encode_ids)))):
+            with patch:
+                bad = rows()
+            caught(f"goes_on.{name}", {x[:3] for x in bad} >= {(t, p, k) for t in engs for p in (CHAT, MSG, RESP) for k in ("false", "a call last")} and not any(x[2] is True for x in bad), f"{len(bad)}; {bad[:1]}")
+        with put(serve.Engine, new_turn=staticmethod(lambda M, cont: (True,) if M[-1]["role"] == "assistant" else ())):
+            bad = rows()
+        caught("goes_on.opened_when_true", {x[0] for x in bad if x[1] == "a call, true"} == {"deepseek_v41", "qwen4_exp"}, f"{len(bad)}; {bad[:1]}")  # (the third's ids are cut at the last end token)
     finally:
         E.encode_messages = keep_enc
 

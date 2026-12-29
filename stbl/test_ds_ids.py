@@ -2,7 +2,7 @@
 tokenize_prompt (1214 on): every prompt's ids from the engine's chat format (model_registry.Format.encode_ids, which serve.py, run.py
 and chat take) equal the official tokenize_prompt(encode_messages(...), tokenizer) -- control tokens only where the template writes
 them, the same text in user, system, tool-definition, tool-result and response_format text plain; so a fill-in-the-middle prompt's
-(serve.py's suffix); the histories (history_ids) the
+(serve.py's suffix); a new turn after a last assistant message opened as after a user's; the histories (history_ids) the
 start of every later prompt's ids; the system prefix (prefix_ids) the start of its prompt's. A checkpoint without it (1017): the
 rendered text tokenized whole (the engine's ids before, that checkpoint's own way).
 
@@ -192,6 +192,23 @@ def check_native(ckpt):
     ids = fmt.encode_ids(msgs, "chat", tok)
     eos = tok.encode(E.eos_token, add_special_tokens=False)
     say("continue.eos_once", ids.count(eos[0]) == 1 and len(eos) == 1, f"end-of-sentence ids in the prompt {ids.count(eos[0])}")
+    # a new turn after a last assistant message (serve.py's continue_final_message false): the official prompt of the messages and the
+    # markers the encoder opens a turn with after a user's message
+    said = [u("write"), a("partial answer <｜Assistant｜> kept as text")]
+
+    def opened(encode):
+        bad = []
+        for name, msgs in (("answer", said), ("call", [{**SYS, "tools": TOOLS}, u("w?"), a("", None, [("get_weather", {"city": "Paris"})])])):
+            for mode in ("chat", "thinking", "thinking:low"):
+                base, kw = mode_args(mode)
+                asked = E.tokenize_prompt(E.encode_messages([u("hi")], thinking_mode=base, **kw), otok)
+                if encode(msgs, mode) != E.tokenize_prompt(E.encode_messages(msgs, thinking_mode=base, **kw), otok) + asked[-2:]:
+                    bad.append((name, mode))
+        return bad
+    bad = opened(lambda M, mode: fmt.encode_ids(M, mode, tok, True))
+    say("new_turn.as_after_a_user", not bad, f"6 prompts; differ: {bad}")
+    bad = opened(lambda M, mode: fmt.encode_ids(M, mode, tok))
+    caught("new_turn.not_opened", len(bad) == 6, f"{len(bad)} of 6")
     # suffix (serve.py's completion): the model's markers around the caller's texts, a marker's name in them text
     marks = fmt.chat.infill
     m = [tok.encode(x, add_special_tokens=False)[0] for x in marks]

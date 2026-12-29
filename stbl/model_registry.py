@@ -243,8 +243,12 @@ class Format:
         self.trims = getattr(self.tools, "trims", False)  # a reply's texts are given without the white space around them (a stream's are not)
         self.answer_open = getattr(self.tools, "answer_open", None)  # a marker the model opens its answer with (None: it has none)
 
-    def encode(self, msgs, thinking_mode="chat"):
-        return self.chat.encode(msgs, thinking_mode)
+    def encode(self, msgs, thinking_mode="chat", new_turn=False):
+        """The prompt's text. new_turn: with a generation prompt after a last assistant message too (a chat.py whose encode has it)."""
+        return self.chat.encode(msgs, thinking_mode, **self._new(new_turn))
+
+    def _new(self, new_turn):
+        return {"new_turn": True} if new_turn and "new_turn" in inspect.signature(self.chat.encode).parameters else {}
 
     @property
     def native_ids(self):
@@ -252,12 +256,12 @@ class Format:
         prompt's segments one by one, which is not the rendered text tokenized)."""
         return hasattr(self.chat, "encode_ids")
 
-    def encode_ids(self, msgs, thinking_mode="chat", tok=None, **kw):
+    def encode_ids(self, msgs, thinking_mode="chat", tok=None, new_turn=False, **kw):
         """The prompt's token ids: chat.py's encode_ids when the model has one, else the rendered text tokenized by tok (kw:
         tok.encode's)."""
         if self.native_ids:
-            return list(self.chat.encode_ids(msgs, thinking_mode))
-        return tok.encode(self.encode(msgs, thinking_mode), **kw)
+            return list(self.chat.encode_ids(msgs, thinking_mode, **self._new(new_turn)))
+        return tok.encode(self.encode(msgs, thinking_mode, new_turn), **kw)
 
     def history_ids(self, msgs, thinking_mode="chat", tok=None):
         """The ids of history() (no generation prompt): chat.py's history_ids on a model that makes its own ids (None without

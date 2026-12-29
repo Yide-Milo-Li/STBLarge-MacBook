@@ -90,27 +90,27 @@ class Chat:
             self._tok = SegmentTokenizer(os.path.join(self.ckpt, "tokenizer-compat", "tokenizer.json"))
         return self._tok
 
-    def _args(self, msgs, thinking_mode):
+    def _args(self, msgs, thinking_mode, new_turn=False):
         """the encoder's arguments: tools from the leading system message's "tools" (as serve.py attaches them; a "tools_only" one,
         serve.py's carrier of the tools when the request has no system message, is not a message), a generation prompt unless the
-        conversation ends with an assistant turn (a history: the multi-turn replay's prefix)"""
+        conversation ends with an assistant turn (a history: the multi-turn replay's prefix) and is not to be answered (new_turn)"""
         tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
         ms = [{k: v for k, v in m.items() if k != "tools"} for m in msgs if not (m.get("role") == "system" and m.get("tools_only"))]
-        gen = not msgs or msgs[-1].get("role") != "assistant"
+        gen = new_turn or not msgs or msgs[-1].get("role") != "assistant"
         return ms, tools or None, {"add_generation_prompt": gen, "reasoning_effort": mode_of(thinking_mode)}
 
     def segments(self, msgs, thinking_mode="chat"):
         ms, tools, kw = self._args(msgs, thinking_mode)
         return self.official.Qwen4ChatEncoder(self.tok).encode(ms, tools, **kw)
 
-    def encode(self, msgs, thinking_mode="chat"):
+    def encode(self, msgs, thinking_mode="chat", new_turn=False):
         """The rendered string (display only: its tokens are encode_ids', not the string's)."""
-        ms, tools, kw = self._args(msgs, thinking_mode)
+        ms, tools, kw = self._args(msgs, thinking_mode, new_turn)
         return self.official.Qwen4ChatEncoder(None).render_string(ms, tools, **kw)  # (rendering needs no tokenizer)
 
-    def encode_ids(self, msgs, thinking_mode="chat"):
+    def encode_ids(self, msgs, thinking_mode="chat", new_turn=False):
         """The prompt's token ids: every segment tokenized with its own allow_special."""
-        ms, tools, kw = self._args(msgs, thinking_mode)
+        ms, tools, kw = self._args(msgs, thinking_mode, new_turn)
         self.tok.memo.clear()
         return self.official.Qwen4ChatEncoder(self.tok).render_tokens(ms, tools, **kw)
 

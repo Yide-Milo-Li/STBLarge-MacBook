@@ -1846,7 +1846,7 @@ class Engine:
             raise ValueError(f"max_tokens must be at least 1, got {v}.")
         return v
 
-    def shift_turns(self, msgs, tools, think, cap, n0):
+    def shift_turns(self, msgs, tools, think, cap, n0, *new):
         """Context shift: msgs without their earliest turns (a user message and what follows it up to the next one; the
         leading system message and the tools stay), the fewest that bring the prompt to (1 - shift_ratio) of the context and
         leave room for max_tokens; (msgs, None) when even the last turn alone does not fit (the usual 400 follows). The
@@ -1862,7 +1862,7 @@ class Engine:
         while lo < hi:  # the first candidate that fits
             mid = (lo + hi) // 2
             M2 = self.with_tools(msgs[:head] + msgs[js[mid]:], tools)[0]
-            k = len(self.native(self.E.encode_ids, M2, think) if self.E.native_ids else self.tok.encode(self.enc(M2, think)))
+            k = len(self.native(self.E.encode_ids, M2, think, None, *new) if self.E.native_ids else self.tok.encode(self.enc(M2, think, *new)))
             k += sum(self.vis.tokens(i) - 1 for i in self.images_of(M2))  # an image takes its placeholders, not the one pad
             if k <= target and (cap is None or k + cap <= n):
                 hi, found = mid, k
@@ -1945,9 +1945,9 @@ class Engine:
                 raise ValueError(f"the request's text ({len(text)} characters) takes about {need / GiB:.2f} GiB of memory to tokenize, "
                                  f"{left / GiB:.2f} GiB may be taken now; a larger --reserve leaves more")
 
-    def enc(self, msgs, think):
+    def enc(self, msgs, think, *new):
         try:
-            return self.E.encode(msgs, think)
+            return self.E.encode(msgs, think, *new)
         except SHAPE_ERRORS as e:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
@@ -1957,10 +1957,16 @@ class Engine:
         with self.ids_lock:
             return fn(*a)
 
+    @staticmethod
+    def new_turn(M, cont):
+        """What enc and E.encode_ids take besides for messages M: that the reply is a new turn after a last assistant message
+        (continue_final_message false, or a tool call without its result), not the rest of it."""
+        return (True,) if not cont and M and M[-1].get("role") == "assistant" else ()
+
     def rendered(self, M, think, cont):
         """The prompt's text for messages M; cont (continue_final_message): up to the end of the last message, without the token
         that ends the turn (a template that writes none: all of it)."""
-        text, end = self.enc(M, think), self.E.eos_token
+        text, end = self.enc(M, think, *self.new_turn(M, cont)), self.E.eos_token
         return text.rstrip("\n").removesuffix(end) if cont and text.rstrip("\n").endswith(end) else text
 
     def msgs_ids(self, M, think, text, cont):
@@ -1971,7 +1977,7 @@ class Engine:
     def native_prompt(self, M, think, cont):
         """The ids of the prompt for messages M from the model's own encoder; cont (continue_final_message): up to its last
         end-of-turn token, as the text is cut (rendered)."""
-        ids = self.native(self.E.encode_ids, M, think)
+        ids = self.native(self.E.encode_ids, M, think, None, *self.new_turn(M, cont))
         if cont:
             e = self.tok.encode(self.E.eos_token, add_special_tokens=False)
             i = max((j for j in range(len(ids) - len(e) + 1) if ids[j:j + len(e)] == e), default=len(ids))
@@ -2076,7 +2082,7 @@ class Engine:
         full = self.expand(self.msgs_ids(M, think, text, cont), imgs)
         shift = None
         if on and len(full) + (cap or 0) > self.max_len():
-            msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
+            msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full), *self.new_turn(M, cont))
             if shift:
                 M, off = self.with_tools(msgs, tools)
                 text = self.rendered(M, think, cont)

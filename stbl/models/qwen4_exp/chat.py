@@ -197,12 +197,13 @@ class Chat:
         self.S = types.SimpleNamespace(**{k: v for k, v in globals().items() if k.isupper()})  # the special strings (tools.py)
         self.enc = encoder_of(os.path.join(ckpt, "chat_template.jinja"))
 
-    def encode(self, msgs, thinking_mode="chat"):
+    def encode(self, msgs, thinking_mode="chat", new_turn=False):
         """The prompt text for msgs (tools, as serve.py attaches them, in the leading system message's "tools"). A conversation
-        that ends with an assistant turn gets no generation prompt (it is a history, e.g. the multi-turn replay's prefix)."""
+        that ends with an assistant turn gets no generation prompt (it is a history, e.g. the multi-turn replay's prefix), unless
+        new_turn: the model answers after it."""
         tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
         think, effort = mode_of(thinking_mode)
-        gen = not msgs or msgs[-1].get("role") != "assistant"
+        gen = new_turn or not msgs or msgs[-1].get("role") != "assistant"
         return self.enc(msgs, tools=tools or None, enable_thinking=think, effort=effort, add_generation_prompt=gen)
 
     def history(self, msgs, thinking_mode="chat"):
