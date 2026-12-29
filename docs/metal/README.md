@@ -51,6 +51,10 @@ make -C stbl/metal/weights verify CKPT="$CKPT" MODE=full JSON="$PWD/f11-full.jso
 Check `passed` and the coverage counts. The report's `store_bytes.expert.binary_total` includes the layers, index and
 exception list. Resident matrices expand to BF16 on load. The router and shared expert reuse the verified copies.
 
+On macOS, add `UNCACHED=1` to this command for a one-pass comparison with file caching and read-ahead disabled
+on the weight descriptors. The verifier reports `uncached_reads: true` only after applying both settings.
+This may slow a scan, especially on repeated runs. The same bytes are compared, and macOS may still compress memory.
+
 ## Memory
 
 The experts share one buffer with 4,374,528 bytes per slot. Without a cache limit, both `run` and `serve` use these defaults.

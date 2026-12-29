@@ -15,6 +15,7 @@ SAN_ENV := ASAN_OPTIONS=halt_on_error=1:strict_string_checks=1 \
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
 MODE ?= sample
+UNCACHED ?= 0
 SEED ?= 1
 SPEC ?= production
 TAG ?= unknown
@@ -113,8 +114,9 @@ convert: host-tools verify-tool
 
 verify: verify-tool
 	@test -n $(call quote,$(CKPT)) || (echo "CKPT is required" >&2; exit 2)
+	@case $(call quote,$(UNCACHED)) in 0|1) ;; *) echo "UNCACHED must be 0 or 1" >&2; exit 2;; esac
 	"$(BUILD_DIR)/verify" --ckpt $(call quote,$(CKPT)) --f11 $(call quote,$(F11_DIR)) --f11res $(call quote,$(F11RES_DIR)) \
-		--mode "$(MODE)" --seed "$(SEED)" --spec "$(SPEC)" $(REPORT_ARG)
+		--mode "$(MODE)" --seed "$(SEED)" --spec "$(SPEC)" $(if $(filter 1,$(UNCACHED)),--uncached) $(REPORT_ARG)
 
 clean:
 	rm -rf "$(BUILD_DIR)"

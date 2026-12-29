@@ -135,7 +135,7 @@ def independent_layout_audit(ckpt_dir: Path, f11_dir: Path, res_dir: Path, suite
 
 
 def run_verify(
-    verify_bin: Path, ckpt_dir: Path, f11_dir: Path, res_dir: Path, mode: str, seed: int = 1
+    verify_bin: Path, ckpt_dir: Path, f11_dir: Path, res_dir: Path, mode: str, seed: int = 1, *, uncached: bool = False
 ) -> tuple[int, dict[str, object], str]:
     r = subprocess.run(
         [
@@ -148,6 +148,7 @@ def run_verify(
             str(res_dir),
             "--mode",
             mode,
+            *(["--uncached"] if uncached else []),
             "--seed",
             str(seed),
             "--spec",
@@ -487,6 +488,22 @@ def test_suite(build_dir: Path, suite: str) -> None:
         # 3) Full verification mode
         rc, full, stderr = run_verify(verify_bin, ckpt, f11_dir, res_dir, "full")
         assert rc == 0 and full["passed"], f"full failed: {stderr}"
+        assert full["uncached_reads"] is False
+        if suite == "small":
+            for mode in ("metadata", "preflight"):
+                rc, _, error = run_verify(verify_bin, ckpt, f11_dir, res_dir, mode, uncached=True)
+                assert rc == 2 and "--uncached requires --mode" in error, error
+            for mode in ("full", "sample"):
+                rc, uncached, error = run_verify(verify_bin, ckpt, f11_dir, res_dir, mode, uncached=True)
+                if sys.platform != "darwin":
+                    assert rc == 2 and "--uncached requires macOS" in error, error
+                    continue
+                assert rc == 0 and uncached["passed"] and uncached["uncached_reads"], error
+                rc, baseline, error = run_verify(verify_bin, ckpt, f11_dir, res_dir, mode)
+                assert rc == 0 and not baseline["uncached_reads"], error
+                for key in ("store_bytes", "expert_blocks_compared", "resident_mats_compared", "sampled_items",
+                            "expert_raw_bytes_compared", "resident_raw_bytes_compared"):
+                    assert uncached[key] == baseline[key], key
         assert full["store_bytes"] == sizes
         assert full["expert_packed_bytes_read"] == sizes["expert"]["layer_files"]
         assert full["expert_exc_bytes_read"] == sizes["expert"]["exc_bin"]

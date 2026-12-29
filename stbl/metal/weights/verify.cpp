@@ -197,7 +197,7 @@ std::string store_bytes_json(const WeightCatalog &cat) {
     return "{\"expert\": " + expert + ", \"resident\": " + resident + "}";
 }
 
-std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Clock::time_point start) {
+std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Clock::time_point start, bool uncached) {
     std::map<std::string, Totals> experts, residents;
     const auto &es = cat.expert_store;
     for (const auto &ly : es.layers) {
@@ -221,6 +221,7 @@ std::string report_to_json(const VerifyReport &r, const WeightCatalog &cat, Cloc
     j += "  \"expert_blocks_by_group\": " + totals_json(experts) + ",\n";
     j += "  \"resident_matrices_by_layout\": " + totals_json(residents) + ",\n";
     j += "  \"mode\": " + json_escape(verify_mode_name(r.mode)) + ",\n";
+    j += "  \"uncached_reads\": " + std::string(uncached ? "true" : "false") + ",\n";
     j += "  \"seed\": " + std::to_string(r.seed) + ",\n";
     j += "  \"passed\": " + std::string(r.passed ? "true" : "false") + ",\n";
     j += "  \"all_shards_sha256_verified\": " + std::string(r.all_shards_sha256_verified ? "true" : "false") + ",\n";
@@ -566,10 +567,11 @@ int run_preflight(const std::string &ckpt, const ExpectedSpec &spec, const SkipS
 void usage() {
     fprintf(stderr,
             "usage: verify --ckpt DIR [--f11 DIR | --no-f11] [--f11res DIR | --no-f11res]\n"
-            "              [--mode metadata|sample|full|preflight] [--seed U64]\n"
+            "              [--mode metadata|sample|full|preflight] [--seed U64] [--uncached]\n"
             "              [--spec registry|production] [--allow-not-bf16-pass]\n"
             "              [--disallow-skip-shapes] [--skip-shape ROWSxK (preflight)] [--json PATH|-]\n"
-            "The default spec is production. Use --spec registry for unpinned fixtures.\n");
+            "The default spec is production. Use --spec registry for unpinned fixtures.\n"
+            "On macOS, --uncached disables file caching and read-ahead for sample or full comparisons.\n");
 }
 
 }  // namespace
@@ -585,6 +587,7 @@ int main(int argc, char **argv) {
     bool explicit_f11 = false;
     bool explicit_f11res = false;
     std::string mode_str = "metadata";
+    bool uncached = false;
     uint64_t seed = 1;
     std::string spec_str = "production";
     bool allow_not_bf16_pass = false;
@@ -625,6 +628,7 @@ int main(int argc, char **argv) {
             use_f11res = true;
         } else if (arg == "--no-f11res") use_f11res = false;
         else if (arg == "--mode") mode_str = need_val("--mode");
+        else if (arg == "--uncached") uncached = true;
         else if (arg == "--seed") {
             const std::string sv = need_val("--seed");
             if (!parse_u64_strict(sv, seed)) {
@@ -677,6 +681,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--skip-shape requires preflight with skip shapes enabled\n");
         return 2;
     }
+    if (uncached && mode_str != "sample" && mode_str != "full") {
+        fprintf(stderr, "--uncached requires --mode sample or full\n");
+        return 2;
+    }
+#if !defined(__APPLE__)
+    if (uncached) {
+        fprintf(stderr, "--uncached requires macOS\n");
+        return 2;
+    }
+#endif
     if (mode_str == "preflight") {
         return run_preflight(ckpt, spec, skip_shapes, json_path, start);
     }
@@ -705,7 +719,8 @@ int main(int argc, char **argv) {
     std::unique_ptr<WeightStore> store;
     Error err;
     CheckpointRevision revision;
-    if (!WeightStore::open(ckpt, paths, spec, store, err, &revision)) {
+    if (!WeightStore::open(ckpt, paths, spec, store, err, &revision) ||
+        (uncached && !store->use_uncached_reads(err))) {
         const std::string formatted = err.format();
         fprintf(stderr, "verify open failed: %s\n", formatted.c_str());
         emit_error_json(json_path, mode_str, formatted, err.file, err.field, revision);
@@ -728,7 +743,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  FAILURE [%s]: %s\n", f.kind.c_str(), f.message.c_str());
     }
 
-    if (!json_path.empty() && !write_json_text(json_path, report_to_json(report, store->catalog(), start))) {
+    if (!json_path.empty() && !write_json_text(json_path, report_to_json(report, store->catalog(), start, uncached))) {
         fprintf(stderr, "cannot write json report: %s\n", json_path.c_str());
         return 2;
     }
