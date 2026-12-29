@@ -618,7 +618,7 @@ def check_fetch(ckpt, root):
     w = World(root, ckpt, "e", shard_kb=384)
     rc, o, err = w.run(["run", REPO, *P], interrupt=(r"fetching", 0.6), STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.02")
     part = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(cache(w)) for f in fs if not os.path.islink(os.path.join(r, f)))
-    say("E.download_stopped", rc == 130 and "resumes the download" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
+    say("E.download_stopped", rc == 130 and "fetch the rest" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
     rc, o, err = w.run(["run", REPO, *P], HF_HUB_OFFLINE="1")
     say("E.part_not_taken_as_whole", rc != 0 and "is only partly here" in err, err.strip().splitlines()[-1][:120] if err.strip() else "")
     rc, o, err = w.run(["run", REPO, *P], FAKE_BROKEN="missing_files", HF_HUB_OFFLINE="1", FAKE_FREE_GB="0.0000001")  # (no room: no copy)

@@ -29,10 +29,12 @@ without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `
 """
 
 import argparse
+import glob
 import json
 import math
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -113,6 +115,25 @@ def file_bytes(path):
             except OSError:
                 pass
     return n
+
+
+def drop_parts(blobs):
+    """Remove the parts of files that this process is downloading into blobs and that no later run goes on from: huggingface_hub
+    names those ETAG.RANDOM.incomplete and removes them itself when a download fails (it goes on from an ETAG.incomplete)."""
+    mine = set()
+    for fd in os.listdir("/dev/fd"):
+        try:
+            st = os.fstat(int(fd))
+            mine.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    for p in glob.glob(os.path.join(glob.escape(blobs), "*.*.incomplete")):
+        try:
+            st = os.stat(p)
+            if (st.st_dev, st.st_ino) in mine:
+                os.remove(p)
+        except OSError:  # whole and renamed since
+            pass
 
 
 def free_gb(path):
@@ -281,6 +302,7 @@ def resolve(model, revision=None, copies=True, sub="run"):
     offline = os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE")
     v, pinned = pin(model)
     rev = revision or pinned
+    stopped = f"\nstblarge: stopped (Ctrl+C); run the same command again to fetch the rest of {model}"
     try:
         if offline:  # what is here is not whole: no download can be tried
             raise errors.LocalEntryNotFoundError("offline")
@@ -317,9 +339,21 @@ def resolve(model, revision=None, copies=True, sub="run"):
             + (f", revision {rev[:7]}" if rev else "") + (f"; {partial[0]} is there in part" if partial else ""))
         blobs, t0 = os.path.join(repo_cache(model), "blobs"), time.monotonic()
         tk = Ticker(lambda: f"downloading {model}: " + meter(file_bytes(blobs), total, t0, have))
+
+        def stop(*_):  # a KeyboardInterrupt would only leave snapshot_download once the files its threads are fetching are whole
+            tk.stop()
+            drop_parts(blobs)
+            print(stopped, file=sys.stderr, flush=True)
+            os._exit(130)
+        old = signal.getsignal(signal.SIGINT)
+        ours = old is signal.default_int_handler and threading.current_thread() is threading.main_thread()  # (serve has its own)
+        if ours:
+            signal.signal(signal.SIGINT, stop)
         try:
             got = snapshot_download(model, revision=rev)
         finally:
+            if ours:
+                signal.signal(signal.SIGINT, old)
             tk.stop()
         say(f"{model}: downloaded in {eta(time.monotonic() - t0)} to {got}")
         newer = remote_sha(model) if pinned and not revision else None
@@ -328,7 +362,7 @@ def resolve(model, revision=None, copies=True, sub="run"):
                 f"--revision {newer[:7]} takes the newer one")
         return got, model
     except KeyboardInterrupt:
-        print(f"\nstblarge: stopped (Ctrl+C); the same command again resumes the download of {model}", file=sys.stderr)
+        print(stopped, file=sys.stderr)
         sys.exit(130)
     except Exception as e:  # noqa: BLE001  (huggingface_hub's errors, said in one line)
         if isinstance(e, errors.HFValidationError):
