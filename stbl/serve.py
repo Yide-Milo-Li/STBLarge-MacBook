@@ -2479,12 +2479,15 @@ def anthropic_messages(req, images=False):
         if calls:
             a["tool_calls"] = calls
         msgs.append(a)
-    for t in req.get("tools") or []:  # (a tool without input_schema is one Anthropic's servers run: skipped)
+    for t in req.get("tools") or []:  # (a tool without input_schema is one Anthropic's servers run: skipped, beside others)
         if isinstance(t, dict) and t.get("type") == "function" and "function" in t:
             raise ValueError(f"tools: {json.dumps(t)[:80]} is chat's form; /v1/messages takes a tool as {{\"name\", \"description\", "
                              '"input_schema"}')
     tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["input_schema"]}}
              for t in req.get("tools") or [] if "input_schema" in t]
+    if req.get("tools") and not tools:  # with none of them left the model would answer as if it had used one
+        raise ValueError(f"tools: {', '.join(str(t.get('type') or t.get('name')) for t in req['tools'])} not supported: this server runs no tools "
+                         "itself (web search, web fetch, ...); give tools with an input_schema, which the client runs")
     return msgs, tools or None
 
 

@@ -10304,6 +10304,44 @@ def regex_names_checks(engs):
     caught("regex_names.ignored", len(bad) == 18, f"{len(bad)} of 18 not held to it; {bad[:1]}")
 
 
+def check_server_tools(ckpt):
+    on_three(server_tools_checks, ckpt)
+
+
+def server_tools_checks(engs):
+    import serve
+    web = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}, {"type": "web_fetch_20250910", "name": "web_fetch"}]
+    own = {"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    q = {"messages": [{"role": "user", "content": "what is new?"}]}
+                    alone = [h.post(p, {**q, **x, "tools": w}) for w in (web[:1], web[1:], web) for p, x in
+                             (("/v1/messages", {"max_tokens": 4}), ("/v1/messages/count_tokens", {}))]
+                    n = lambda ts: h.post("/v1/messages/count_tokens", {**q, "tools": ts})[1]  # noqa: E731,B023
+                    beside = h.post("/v1/messages", {**q, "max_tokens": 4, "tools": [web[0], own]})[0], n([web[0], own]) == n([own]) != n([])
+                    if any(c != 400 or "not supported" not in r["error"]["message"] or "web_" not in r["error"]["message"] for c, r in alone):
+                        bad.append((t, "alone", [c for c, _ in alone]))
+                    if beside != (200, True) or h.post("/v1/messages", {**q, "max_tokens": 4, "tools": []})[0] != 200:
+                        bad.append((t, "beside another", beside))
+                finally:
+                    h.close()
+        return bad
+    bad = rows()
+    say("server_tools.refused_alone", not bad, f"3 formats; {bad}")
+    real = serve.anthropic_messages
+
+    def earlier(req, images=False):
+        return real({**req, "tools": [t for t in req.get("tools") or [] if "input_schema" in t]}, images)
+    with put(serve, anthropic_messages=earlier):
+        bad = rows()
+    caught("server_tools.dropped", bool(bad), f"{bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10330,7 +10368,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
