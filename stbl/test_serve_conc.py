@@ -2207,6 +2207,370 @@ def check_give_back(ckpt):
         RESULTS[k] += v
 
 
+def holders(eng):
+    """The conversations with saved memory: a checkpoint, or a state outside the slots."""
+    with eng.slk:
+        return {sid for sid, s in eng.store.items.items() if s.ckpt is not None or s.state is not None or s.marks}
+
+
+def budget_after(ckpt, patch=None):
+    """Four conversations at once on four slots, each holding its checkpoint until it ends, with a budget of two checkpoints; no request
+    after them. Then a budget of one byte: a short request ends while a long one runs; at the end of each its own checkpoint stays."""
+    import serve
+    keep_log, logs = serve.log, []
+    serve.log = lambda m: logs.append(m)
+    eng = make_conc(ckpt, 4)
+    eng.fake.step_delay = 0.01
+    srv = Server(eng)
+    ask = lambda sid, n: http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"question {sid}"}],  # noqa: E731
+                                                                 "max_tokens": n, "min_tokens": n, "conversation_id": sid})[0]
+
+    def until(f):
+        end = time.monotonic() + TIMEOUT
+        while not f() and time.monotonic() < end:
+            time.sleep(0.005)
+        return f()
+    try:
+        ask("one", 4)
+        until(lambda: not eng.active)
+        size = eng.store.stored_bytes()
+        eng.store.budget = 2 * size
+        with contextlib.ExitStack() as stack:
+            if patch:
+                patch(stack, eng)
+            most, codes = [0], []
+            T = [threading.Thread(target=lambda k=k: codes.append(ask(f"c{k}", 60))) for k in range(4)]
+            for t in T:
+                t.start()
+            until(lambda: most.append(eng.store.stored_bytes()) or eng.active == 4)
+            for t in T:
+                while t.is_alive():
+                    most.append(eng.store.stored_bytes())
+                    t.join(0.005)
+            idle = until(lambda: not eng.active)
+            left = eng.store.stored_bytes()
+            codes.append(ask("next", 4))
+            idle = idle and until(lambda: not eng.active)
+            eng.store.budget = 1
+            t = threading.Thread(target=lambda: codes.append(ask("long", 150)))
+            t.start()
+            until(lambda: getattr(eng.store.items.get("long"), "ckpt", None) is not None)
+            codes.append(ask("short", 4))
+            until(lambda: eng.active == 1)
+            held = t.is_alive() and holders(eng) == {"long", "short"}
+            t.join(TIMEOUT)
+            held = held and until(lambda: not eng.active) and holders(eng) == {"long"}
+    finally:
+        srv.close()
+        serve.log = keep_log
+    return {"codes": codes, "size": size, "most": max(most), "left": left, "idle": idle, "held": held, "said": [x for x in logs if "past the budget" in x]}
+
+
+def budget_small(ckpt, sids, patch=None):
+    """A budget below one checkpoint: the conversations of sids asked in that order, one request at a time, each on from its last answer.
+    alone: after each answer no other conversation has a checkpoint or a saved state; whole: that one has its checkpoint."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    srv, said = Server(eng), {}
+    r = {"codes": [], "hows": [], "alone": [], "whole": []}
+    try:
+        with contextlib.ExitStack() as stack:
+            if patch:
+                patch(stack, eng)
+            for sid in sids:
+                msgs = said.setdefault(sid, [])
+                msgs.append({"role": "user", "content": "and then?" if msgs else f"question {sid}: " + "a long story " * 8})
+                code, b = http(srv.port, "/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "min_tokens": 8, "conversation_id": sid})
+                j = json.loads(b)
+                msgs.append(j["choices"][0]["message"])
+                end = time.monotonic() + TIMEOUT
+                while eng.active and time.monotonic() < end:
+                    time.sleep(0.002)
+                r["codes"].append(code)
+                r["hows"].append((j["stbl"]["how"], j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"]))
+                r["alone"].append(holders(eng) <= {sid})
+                r["whole"].append(getattr(eng.store.items.get(sid), "ckpt", None) is not None)
+    finally:
+        srv.close()
+    return r
+
+
+def budget_idle(ckpt, event):
+    """A budget below one checkpoint, conversation a answered and idle; then event(post), post(path, body) -> the status. The words read
+    of a's next prompt, and all of them."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    srv = Server(eng)
+
+    def post(path, body):
+        code, b = http(srv.port, path, body)
+        end = time.monotonic() + TIMEOUT
+        while eng.active and time.monotonic() < end:
+            time.sleep(0.002)
+        return code, json.loads(b)
+    msgs = [{"role": "user", "content": "question a: " + "a long story " * 30}]
+    ask = lambda: post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "min_tokens": 8, "conversation_id": "a"})[1]  # noqa: E731
+    try:
+        msgs += [ask()["choices"][0]["message"], {"role": "user", "content": "and then?"}]
+        code = event(lambda path, body: post(path, body)[0])
+        j = ask()
+        return code, j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"], j["usage"]["prompt_tokens"]
+    finally:
+        srv.close()
+
+
+def budget_memory(ckpt):
+    """Five conversations in turn on four slots, a budget of one and a half checkpoints: (the budget, the saved bytes reported, the bytes
+    of the saved states still alive)."""
+    import gc
+    import weakref
+    eng, live = make_conc(ckpt, 4), []
+    real = eng.save_state
+
+    def save(sess=None):
+        b = real(sess)
+        live.append((weakref.ref(b), b.nbytes))
+        return b
+    eng.save_state = save
+    srv = Server(eng)
+    try:
+        for sid in "abcde":
+            http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"question {sid}"}], "max_tokens": 8, "conversation_id": sid})
+            end = time.monotonic() + TIMEOUT
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+            if sid == "a":
+                eng.store.budget = int(eng.store.stored_bytes() * 1.5)
+        gc.collect()
+        return eng.store.budget, eng.store.stored_bytes(), sum(n for b, n in live if b() is not None)
+    finally:
+        srv.close()
+
+
+def budget_new(ckpt):
+    """A trim of everything no request holds, from another thread, between a new conversation's start and its slot: whether the store has
+    the conversation once it is answered."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = -1
+    real = eng.switch_to
+
+    def switch_to(sess, at_checkpoint=False):
+        t = threading.Thread(target=eng.trim)
+        t.start()
+        t.join(TIMEOUT)
+        return real(sess, at_checkpoint)
+    eng.switch_to = switch_to
+    srv = Server(eng)
+    try:
+        code, _ = http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8, "conversation_id": "n"})
+        return code, "n" in eng.store.items
+    finally:
+        srv.close()
+
+
+def budget_pair(ckpt, rounds=4):
+    """A budget below one checkpoint, two conversations asked at the same time, round after round: [(words read, words of the prompt)]
+    from the second round on."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    eng.fake.step_delay = 0.005
+    srv, said, rows = Server(eng), {"a": [], "b": []}, []
+    try:
+        for k in range(rounds):
+            gate = threading.Barrier(2)
+
+            def one(sid, n):
+                m = said[sid]
+                m.append({"role": "user", "content": "and then?" if m else f"question {sid}: " + "a long story " * 30})
+                gate.wait()
+                j = json.loads(http(srv.port, "/v1/chat/completions", {"messages": m, "max_tokens": n, "min_tokens": n, "conversation_id": sid})[1])
+                m.append(j["choices"][0]["message"])
+                if k:
+                    rows.append((j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"], j["usage"]["prompt_tokens"]))
+            T = [threading.Thread(target=one, args=x) for x in (("a", 40), ("b", 50))]
+            for t in T:
+                t.start()
+            for t in T:
+                t.join(TIMEOUT)
+            end = time.monotonic() + TIMEOUT
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+    finally:
+        srv.close()
+    return rows
+
+
+def budget_from_checkpoint(ckpt, patch=None, rounds=4):
+    """A budget below one checkpoint and a history without the thoughts, so that a next prompt goes on from the checkpoint alone: two long
+    conversations a and b, b asked while a runs and answered last, round after round. The prompts read again from their start, the first
+    round apart: one of the two each round (the budget holds no two checkpoints)."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    eng.fake.step_delay = 0.005
+    srv, said, again = Server(eng), {"a": [], "b": []}, []
+
+    def one(sid, n, k):
+        m = said[sid]
+        m.append({"role": "user", "content": "and then?" if m else f"question {sid}: " + "a long story " * 30})
+        j = json.loads(http(srv.port, "/v1/chat/completions", {"messages": m, "max_tokens": n, "min_tokens": n, "conversation_id": sid,
+                                                               "thinking_mode": "thinking"})[1])
+        m.append({"role": "assistant", "content": "an answer"})
+        if k and j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"] > j["usage"]["prompt_tokens"] / 2:
+            again.append(f"{sid}{k}")
+    stack = contextlib.ExitStack()
+    if patch:
+        patch(stack, eng)
+    try:
+        for k in range(rounds):
+            T = [threading.Thread(target=one, args=(sid, n, k)) for sid, n in (("a", 60), ("b", 120))]  # b: answered last
+            T[0].start()
+            end = time.monotonic() + TIMEOUT
+            while not (eng.active and getattr(eng.store.items.get("a"), "lane", None) is not None) and time.monotonic() < end:
+                time.sleep(0.001)
+            time.sleep(0.05)  # (a decodes)
+            T[1].start()
+            for t in T:
+                t.join(TIMEOUT)
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+    finally:
+        stack.close()
+        srv.close()
+    return again
+
+
+def budget_cut_in(ckpt, leaves=False, patch=None):
+    """A budget of one byte, an idle conversation; a long prompt is being read when a short one cuts in and ends: the idle one's checkpoint
+    goes, the short one's own stays, the long one reads on. Then the long one ends (leaves: its client goes while it is read): no saved
+    memory but its own; every conversation is still there, the short one in its slot. (ok, detail)."""
+    import serve
+    import serve_conc
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    ask = lambda t: {"messages": [{"role": "user", "content": t}], "max_tokens": 8, "temperature": 0, "stream": True}  # noqa: E731
+    long = ask(" ".join(f"line {i}: the keeper logs the weather at dawn." for i in range(200)))
+    keep_log, serve.log, stack = serve.log, lambda m: None, contextlib.ExitStack()
+    try:
+        alone = ts.make_engine(ckpt, model=model, ctx=16384).chat(long, "long", None, True, lambda: True)[0]
+        eng = make_conc(ckpt, 3, model=model, ctx=16384)
+        if patch:
+            patch(stack, eng)
+        eng.store.budget, eng.fake.prefill_delay = 1, 0.03
+        if leaves:  # the long prompt in pieces: its client is asked for between them
+            eng.fake.leaf_every, eng.chunk_s = 2, 1e-9
+        gone, got, st = threading.Event(), {}, {}
+
+        def go(k, req):
+            try:
+                with eng.exclusive():
+                    got[k], st[k] = eng.chat(req, k, None, True, lambda: k != "long" or not gone.is_set())
+            except Exception as e:  # noqa: BLE001
+                got[k] = repr(e)
+        go("idle", ask("the first question"))
+        before, other = holders(eng), serve_conc.Lane(99, time.time())
+        other.reading, other.phase = False, "between"
+        eng.sched.join(other)  # another request decodes: the long prompt goes in chunks
+        t = threading.Thread(target=go, args=("long", long), daemon=True)
+        t.start()
+        end = time.time() + 10
+        while sum(e[0] == "prefill" and e[2] == eng.sched.chunk for e in list(eng.events)) < 3 and time.time() < end:
+            time.sleep(0.001)
+        go("short", ask("a question"))
+        reading, middle = "long" not in got and eng.lane() is None and eng.active == 1, holders(eng)
+        if leaves:
+            gone.set()
+        t.join(TIMEOUT)
+        after, there, dropped = holders(eng), set(eng.store.items), eng.counters["dropped"]
+        left = [s.sid for s in eng.store.items.values() if getattr(s, "lane", None) is not None] + list(eng.sid_owner)
+        slot = getattr(eng.store.items.get("short"), "slot", None)
+    finally:
+        stack.close()
+        serve.log = keep_log
+    own = set() if leaves else {"long"}  # (one that leaves while it is read has no checkpoint yet)
+    whole = "prefill_stopped" in st.get("long", {}) if leaves else got.get("long") == alone
+    ok = (before == {"idle"} and reading and middle == {"short"} and after == own and there == {"idle", "long", "short"} and dropped == 0
+          and not left and slot is not None and whole)
+    return ok, (f"saved memory of {before}, after the short one {middle} (the long one still read: {reading}), at the end {after}; conversations "
+                f"{sorted(there)}, dropped {dropped}, still held {left}; {'stopped while read' if leaves else 'the long answer as alone'}: {whole}")
+
+
+def budget_kept(ckpt, in_slot):
+    """What a trim leaves of the conversation answered last, three message checkpoints and a checkpoint of 100 bytes each, the least recently
+    used of two: (its message checkpoints, whether it has its checkpoint) with a budget of 450 bytes, then of one."""
+    import serve
+    eng, r = make_conc(ckpt, 2), []
+    for sid in "ab":
+        s = eng.store.put(serve.Session(sid))
+        s.slot, s.ckpt, s.ckpt_ids = None, np.zeros(100, np.uint8), array("i", [1])
+    a = eng.store.items["a"]
+    a.marks = [(array("i", [k]), np.zeros(100, np.uint8), []) for k in range(3)]
+    a.slot, eng.answered_sid = 0 if in_slot else None, "a"
+    for eng.store.budget in (450, 1):
+        eng.trim()
+        r.append((len(a.marks), eng.store.items.get("a") is a and a.ckpt is not None))
+    return r
+
+
+def check_budget_after(ckpt):
+    ok = lambda r: r["codes"] == [200] * 7 and r["idle"] and r["most"] > 2 * r["size"] and 0 < r["left"] <= 2 * r["size"] and r["held"]  # noqa: E731
+    r = budget_after(ckpt)
+    say("conc.budget_after_the_last_request", ok(r) and not r["said"], str(r))
+
+    def off(fn):  # eng.trim replaced where no request is asking: at a request's end
+        def patch(stack, eng):
+            real = eng.trim
+            setattr_ctx(stack, eng, "trim", lambda keep=None: real(keep) if eng.lane() is not None else fn())
+        return patch
+
+    def broken():
+        raise RuntimeError("the trim failed")
+    r = budget_after(ckpt, off(broken))
+    say("conc.budget_trim_fails", r["codes"] == [200] * 7 and r["idle"] and len(r["said"]) >= 7, f"every slot given back, said {len(r['said'])} times")
+    r = budget_after(ckpt, off(lambda: None))
+    caught("conc.mutant: nothing dropped at a request's end", not ok(r), str(r))
+
+    def none_kept(stack, eng):
+        real = eng.store.trim
+        setattr_ctx(stack, eng.store, "trim", lambda keep: real(None))
+    for name, sids in (("one_long_conversation", "aaa"), ("two_long_conversations", "abab")):
+        fine = lambda r: r["codes"] == [200] * len(sids) and all(r["alone"]) and all(r["whole"])  # noqa: E731
+        r = budget_small(ckpt, sids)
+        say(f"conc.budget_{name}", fine(r) and (sids != "aaa" or all(h == "resumed" and n < 60 for h, n in r["hows"][1:])), str(r))
+        r = budget_small(ckpt, sids, none_kept)
+        caught(f"conc.mutant: {name}: the conversation just answered is dropped", not fine(r), str(r))
+
+    user = lambda text: [{"role": "user", "content": text}]  # noqa: E731
+    image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+    chat = "/v1/chat/completions"
+    for name, want, path, body in (("bad_parameter", 400, chat, {"messages": user("x"), "temperature": -1}),
+                                   ("prompt_too_long", 400, chat, {"messages": user("word " * 9000)}),
+                                   ("its_own_bad_request", 400, chat, {"messages": image, "conversation_id": "a"}),
+                                   ("drop_of_no_conversation", None, "/v1/stbl/drop", {"conversation_id": "zz"})):
+        code, read, n = budget_idle(ckpt, lambda post: post(path, body))  # noqa: B023
+        say(f"conc.budget_idle_conversation_after_{name}", (code == want or want is None and code < 500) and read < n / 2, f"{code}; read {read} of {n}")
+    budget, told, real = budget_memory(ckpt)
+    say("conc.budget_is_of_the_memory_held", 0 < told <= budget and real == told, f"budget {budget}, reported {told}, held {real}")
+    r = budget_kept(ckpt, True)
+    say("conc.budget_answered_last_loses_the_earliest_first", r == [(2, True), (0, True)], str(r))
+    r = budget_kept(ckpt, False)
+    say("conc.budget_answered_last_out_of_its_slot", r[1] == (0, False), str(r))
+    r = budget_new(ckpt)
+    say("conc.budget_new_conversation_not_dropped", r == (200, True), str(r))
+    rows = budget_pair(ckpt)
+    say("conc.budget_two_long_conversations_at_once", len(rows) == 6 and all(a < b / 2 for a, b in rows), str(rows))
+    again = budget_from_checkpoint(ckpt)
+    say("conc.budget_two_conversations_from_their_checkpoints", len(again) <= 3, f"read again from the start: {again}")
+
+    def own_only(stack, eng):  # a trim that names no session keeps none
+        setattr_ctx(stack, eng, "trim", lambda keep=None: eng.store.trim(keep))
+    again = budget_from_checkpoint(ckpt, own_only)
+    caught("conc.mutant: a new request drops the checkpoint of the conversation answered last", len(again) > 3, f"read again from the start: {again}")
+    say("conc.budget_short_prompt_cuts_in", *budget_cut_in(ckpt))
+    say("conc.budget_long_prompt_left", *budget_cut_in(ckpt, leaves=True))
+    ok, detail = budget_cut_in(ckpt, patch=off(lambda: None))
+    caught("conc.mutant: nothing dropped when a short prompt that cut in ends", not ok, detail)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -2226,6 +2590,8 @@ def main():
         check_prefill_order(a.ckpt)
     if a.only in ("", "time_parts"):
         check_time_parts(a.ckpt)
+    if a.only in ("", "budget"):
+        check_budget_after(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):

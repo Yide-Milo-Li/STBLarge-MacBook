@@ -614,8 +614,8 @@ def conc_engine(srv):
                     self.prefixes.popitem(last=False)
                 while self.stored_bytes() > self.budget:
                     # message checkpoints first: all of the least recently used session's that no other request holds, then this
-                    # request's own, earliest first (as serve.Sessions.trim)
-                    mk = next((s for s in self.items.values() if s.marks and getattr(s, "lane", None) is None), None)
+                    # request's own (keep's too), earliest first (as serve.Sessions.trim)
+                    mk = next((s for s in self.items.values() if s.marks and s is not keep and getattr(s, "lane", None) is None), None)
                     if mk is not None:
                         mk.marks = []
                         continue
@@ -623,8 +623,13 @@ def conc_engine(srv):
                     if mk is not None:
                         mk.marks.pop(0)
                         continue
-                    old = next((s for s in self.items.values() if s is not keep and getattr(s, "lane", None) is None), None)
-                    if old is not None:
+                    # then the least recently used session: one in no slot goes whole; one in an idle slot loses its checkpoint, all
+                    # it holds here, and goes on from the slot (dropped whole, the slot would still hold the checkpoint)
+                    old = next((s for s in self.items.values() if s is not keep and getattr(s, "lane", None) is None
+                                and (getattr(s, "slot", None) is None or s.ckpt is not None)), None)
+                    if old is not None and getattr(old, "slot", None) is not None:
+                        old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, array("i"), []
+                    elif old is not None:
                         del self.items[old.sid]
                         dropped += 1
                     elif self.prefixes:
@@ -673,6 +678,7 @@ def conc_engine(srv):
             self.slk = threading.RLock()
             self.scv = threading.Condition(self.slk)
             self.slot_sess, self.slot_claim, self.slot_used = [None] * n, [None] * n, [0.0] * n
+            self.answered_sid = None  # the conversation answered last: trim keeps its checkpoint while it is in its slot
             self.sid_owner = {}
             self.store.__class__ = ConcSessions
             self.store.eng = self
@@ -820,6 +826,16 @@ def conc_engine(srv):
                 if lane.slot is not None:
                     self.slot_claim[lane.slot], self.slot_used[lane.slot] = None, time.time()
                 self.scv.notify_all()
+                # What the requests held past the budget goes now, not when a next request comes: all but the session this one
+                # leaves in its slot, as with one request at a time. A request that left none there (refused, a drop) changes
+                # nothing. (Under scv still: no other request takes the session in between.)
+                last = self.slot_sess[lane.slot] if lane.slot is not None else None
+                try:
+                    if last is not None and last in lane.sessions:
+                        self.answered_sid = last.sid
+                        self.trim(last)
+                except Exception as e:  # (its slot is given back whatever happens here)
+                    srv.log(f"the saved sessions past the budget could not be dropped: {type(e).__name__}: {e}")
 
         # ---- sessions and slots
         @contextmanager
@@ -953,7 +969,9 @@ def conc_engine(srv):
                     old = self.store.get(sid)
                 if fresh or old is None:
                     self.vacate(old)  # before old goes: if this fails, so does the request, and old is still there
-                    return self.store.put(srv.Session(sid))
+                    old = srv.Session(sid)
+                old.lane = self.lane()  # this request's from here: until switch_to another one's trim could drop it from the store
+                old.lane.sessions.add(old)
                 return self.store.put(old)
 
         def drop(self, sid):
@@ -964,9 +982,14 @@ def conc_engine(srv):
                     self.slot_sess[k], s.slot = None, None
                 return s is not None
 
-        def trim(self):
+        def trim(self, keep=None):
+            """keep: the session whose checkpoint stays; by default the one answered last, while it is in its slot (its next prompt may go
+            on from the checkpoint alone)."""
             with self.slk:
-                self.counters["dropped"] += self.store.trim(None)
+                if keep is None:
+                    s = self.store.items.get(self.answered_sid)
+                    keep = s if getattr(s, "slot", None) is not None else None
+                self.counters["dropped"] += self.store.trim(keep)
 
         def start(self, sess, ids, prefix):
             self.switch_to(sess)
