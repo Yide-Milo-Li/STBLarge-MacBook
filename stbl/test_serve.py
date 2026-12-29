@@ -10351,7 +10351,9 @@ FILE_PARTS = ({"type": "document", "source": {"type": "text", "media_type": "tex
 
 
 def file_parts_checks(engs):
+    import serve
     ask = {"type": "text", "text": "what does it say?"}
+    said = "The PDF specified was not valid"  # the words of Anthropic's API that Claude Code knows: it then leaves the PDF out
 
     def rows():
         bad = []
@@ -10366,10 +10368,15 @@ def file_parts_checks(engs):
                                 c, r = h.post(path, {"messages": [{"role": "user", "content": [ask, p]}], "max_tokens": 4, "stream": stream}, raw=stream)
                                 if c != 400 or t == "deepseek_v41" and f"{p['type']} parts: the server takes text and images" not in r["error"]["message"]:
                                     bad.append((t, p["type"], path, stream, c))
+                                if (said in str(r)) != (p is FILE_PARTS[1] and path == "/v1/messages"):
+                                    bad.append((t, "the PDF's words", p["type"], path, stream))
                     inside = [{"role": "user", "content": "read it"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c0", "name": "get_weather", "input": {}}]},
                               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c0", "content": [ask, FILE_PARTS[0]]}]}]
                     if (c := h.post("/v1/messages", {"messages": inside, "max_tokens": 4})[0]) != 400:
                         bad.append((t, "in a tool_result", "/v1/messages", c))
+                    c, r = h.post("/v1/messages", {"messages": [*inside[:2], {"role": "user", "content": [{**inside[2]["content"][0], "content": [ask, FILE_PARTS[1]]}]}], "max_tokens": 4})
+                    if c != 400 or said not in r["error"]["message"]:
+                        bad.append((t, "the PDF's words", "in a tool_result", c))
                     if t == "deepseek_v41" and (c := h.post("/v1/chat/completions", {"messages": [inside[2]], "max_tokens": 4})[0]) != 400:
                         bad.append((t, "in a tool_result", "/v1/chat/completions", c))
                     for name, path, q in (("text", "/v1/chat/completions", {"messages": [{"role": "user", "content": [ask]}], "max_tokens": 4}),
@@ -10382,6 +10389,9 @@ def file_parts_checks(engs):
         return bad
     bad = rows()
     say("file_parts.refused", not bad, f"3 formats; {bad}")
+    with put(serve, has_pdf=lambda c: False):
+        bad = rows()
+    caught("file_parts.a_pdf_as_any_file", {x[1] for x in bad} == {"the PDF's words"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:2]}")
     fmt = type(engs["deepseek_v41"][0].E.chat).encode.__globals__
     real = fmt["_normalize_blocks"]
     fmt["_normalize_blocks"] = lambda blocks, results: blocks

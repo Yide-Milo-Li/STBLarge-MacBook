@@ -2488,6 +2488,13 @@ def tool_results(blocks, calls, images=False):
     return out + ([{"role": "user", "content": rest}] if rest else [])
 
 
+def has_pdf(c):
+    """Whether an Anthropic message's content has a PDF document block, in a tool_result too."""
+    return isinstance(c, list) and any(isinstance(b, dict) and (
+        b.get("type") == "document" and isinstance(b.get("source"), dict) and b["source"].get("media_type") == "application/pdf"
+        or b.get("type") == "tool_result" and has_pdf(b.get("content"))) for b in c)
+
+
 def from_anthropic(req, images=False):
     """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
     try:
@@ -2503,6 +2510,8 @@ def anthropic_messages(req, images=False):
     and tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
+    if any(has_pdf(m.get("content")) for m in req["messages"]):  # (a client that knows the API's own words sends the PDF no more)
+        raise ValueError("document parts: the server takes text and images, not files. The PDF specified was not valid for this server.")
     if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
         raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
     msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
