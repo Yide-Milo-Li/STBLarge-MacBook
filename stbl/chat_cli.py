@@ -787,7 +787,10 @@ class Chat:
             return print(f"Couldn't save session '{name}': only a part of the loaded session was read, for want of memory. Send a message, then save it.")
         if self.unread:  # as above: the file it came from has a state, this conversation none
             return print(f"Couldn't save session '{name}': the loaded session's engine state was not read ({self.unread}). Send a message, then save it.")
-        n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        try:
+            n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        except (OSError, ValueError, RuntimeError, MemoryError) as e:  # an earlier save of that name is still there
+            return print(f"Couldn't save session '{name}': {getattr(e, 'strerror', None) or e}")
         print(f"Saved session '{name}' ({len(self.msgs)} messages, {n} tokens) in {d}")
 
     def load(self, name):

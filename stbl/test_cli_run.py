@@ -36,6 +36,7 @@ import sys
 import tempfile
 import termios
 import time
+import unittest.mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1767,6 +1768,60 @@ def check_load_part(ckpt, root):
         said = do(c, "/save a")
         rows[what] = "Saved session 'a'" in said and list(files(d)) == (["a.json", "a.state"] if text else ["a.json"])
     say("load_part.others_saved", all(rows.values()), f"{rows}")
+
+    # a save that fails: the reason said, the earlier save of that name as it was and loadable, the conversation goes on
+    import session_files
+
+    def full(at):  # the disk full at the sync of the at-th file written (1: the state, 2: the .json)
+        n, real = [0], os.fsync
+
+        def fsync(fd):
+            n[0] += 1
+            if n[0] == at:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(fd)
+        return lambda c: unittest.mock.patch.object(session_files.os, "fsync", fsync)
+
+    def gone(c):  # its state on disk (--session-disk-gib), and the file is not there
+        s = c.eng.store.get(c.sid)
+        c.eng.cur, s.state, s.disk = None, None, (os.path.join(root, "no-such-file"), 1)
+        return contextlib.nullcontext()
+
+    def refused(c):  # the engine does not give its state
+        return unittest.mock.patch.object(c.eng, "save_state", unittest.mock.Mock(side_effect=RuntimeError("state save: refused")))
+
+    def failing():
+        rows = {}
+        for what, how, why in (("full_at_the_state", full(1), "No space left"), ("full_at_the_json", full(2), "No space left"),
+                               ("state_file_gone", gone, "state on disk is missing"), ("engine_refuses", refused, "state save: refused")):
+            d, old = saved()
+            c = new(d)
+            do(c, "/load a")
+            do(c, "second question")
+            with how(c):
+                try:
+                    said = do(c, "/save a")
+                except Exception as e:  # noqa: BLE001  (it ends the chat)
+                    rows[what] = repr(e)
+                    continue
+            kept = files(d) == old and "it goes on from its saved state" in do(new(d), "/load a")
+            c.eng.sessions[c.sid].disk = None
+            n = len(c.msgs)
+            do(c, "more")
+            ok = "Couldn't save session 'a'" in said and why in said and kept and len(c.msgs) == n + 2 and "Saved session" in do(c, "/save a")
+            rows[what] = ok or said[:120]
+        return rows
+    rows = failing()
+    say("save_fails.said", all(v is True for v in rows.values()), f"{rows}")
+    src = inspect.getsource(chat_cli.Chat.save).replace("except (OSError, ValueError, RuntimeError, MemoryError) as e", "except () as e")
+    names = dict(vars(chat_cli))
+    exec("class Before(Chat):\n" + src, names)
+    chat_cli.Chat.save = names["Before"].save
+    try:
+        rows = failing()
+        caught("save_fails.ends_the_chat", all(isinstance(v, str) and "Error" in v for v in rows.values()), f"{rows}")
+    finally:
+        chat_cli.Chat.save = real
 
 
 def main():
