@@ -270,7 +270,7 @@ class Session:
     (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
     ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
     (vision_serve.py). disk, ckpt_disk: (path, bytes) of its state and of its checkpoint on disk (--session-disk-gib; state, ckpt
-    None then), else None."""
+    None then), else None. ckpt_shared: ckpt may be another Session's too (Engine.lose): not to be written over."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
@@ -278,6 +278,7 @@ class Session:
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = self.ckpt_disk = None
+        self.ckpt_shared = False
         self.prefix_s = 0.0  # the seconds Engine.start fed its system prompt in (a new prefix snapshot)
         self.ckpt_wait = 0.0  # of the last turn's checkpoint_s, the wait for other requests (Engine.waited)
 
@@ -1126,10 +1127,21 @@ class Engine:
     def pos(self):
         return self.lib.stbl_pos(self.m)
 
-    def save_state(self):
-        t0 = time.time()
+    def save_state(self, sess=None):
+        """The engine's state, in new memory. sess: as its next checkpoint, its last one let go of: in that one's block of memory when
+        it fits there and fills half of it, else in a new block of twice its size, so that the next ones fit too (only the part
+        written takes memory), or of just its size when twice is not to be had (that one is not written over)."""
+        t0, room = time.time(), None
+        if sess is not None:  # let go of first: a save that fails leaves no checkpoint. base: the block (none for one read from a file)
+            room, sess.ckpt, sess.ckpt_shared = None if sess.ckpt_shared else getattr(sess.ckpt, "base", None), None, False
         n = self.lib.stbl_state_size(self.m)
-        buf = np.empty(n, np.uint8)
+        if sess is not None and (room is None or not n <= room.nbytes <= 2 * n):
+            room = None  # gone before the new one is taken
+            try:
+                room = np.empty(2 * n, np.uint8)
+            except MemoryError:
+                pass
+        buf = np.empty(n, np.uint8) if room is None else room[:n]
         self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))
         self.counters["state_save_s"] += time.time() - t0
         self.counters["saves"] += 1
@@ -1361,7 +1373,7 @@ class Engine:
         if sess.ckpt is not None or file or sess.marks:
             kept = self.store.put(Session(sess.sid))
             kept.ckpt, kept.ckpt_ids, kept.ckpt_imgs, kept.marks = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs, sess.marks
-            kept.ckpt_disk = file
+            kept.ckpt_disk, kept.ckpt_shared, sess.ckpt_shared = file, True, True  # (a request may still go on with sess)
 
     def park(self, to=None, at_checkpoint=False):
         """The current sequence saved to its session, so that another can have the engine: session `to`, at_checkpoint as in switch_to
@@ -1600,8 +1612,8 @@ class Engine:
                     prev, t1, w1, ids_c = c, time.time(), self.waited(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
-                        sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
-                        sess.ckpt = self.save_state()
+                        sess.ckpt_ids, sess.ckpt_imgs = ids_c, imgs_c
+                        sess.ckpt = self.save_state(sess)
                     else:
                         buf = self.save_state()
                         sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf, imgs_c)], key=lambda mk: len(mk[0]))
@@ -1618,9 +1630,9 @@ class Engine:
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
                 t1, w1 = time.time(), self.waited()
-                sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt_ids = sess.hist[:pos0] + array("i", feed[:ckpt_at])
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
-                sess.ckpt = self.save_state()
+                sess.ckpt = self.save_state(sess)
                 self.trim()
                 ck_s, sess.ckpt_wait = time.time() - t1, self.waited() - w1
                 out = [prefill(feed[ckpt_at:])]

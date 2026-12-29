@@ -8511,7 +8511,7 @@ def check_spill_switch(ckpt):
             self.spill = e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-switch-"), "sessions"), disk)
             self.live, self.most, self.msgs = [], 0, {}
             save, read = e.save_state, np.fromfile
-            e.save_state = lambda: self.seen(save())
+            e.save_state = lambda *a: self.seen(save(*a))
             self.read = lambda *a, **k: self.seen(read(*a, **k))
 
         def seen(self, buf):
@@ -8705,6 +8705,212 @@ def check_spill_switch(ckpt):
     open(os.path.join(root, str(os.getppid()), "1.state"), "wb").write(b"x")
     session_files.Spill(root, 1 << 20)
     caught("switch.restart_running", os.path.exists(os.path.join(root, str(os.getppid()), "1.state")), "a running process's files stay")
+
+
+def check_ckpt_room(ckpt):
+    """A conversation's next checkpoint goes into the memory of its last one (Engine.save_state's sess): the same bytes as in new
+    memory, whatever the length before; the memory is given back with the checkpoint, never written while another holds it, and what
+    was read from a file is not written over. Counter-examples: save_state with one thing changed."""
+    import inspect
+    import textwrap
+    import weakref
+    from unittest import mock
+
+    import serve
+    import session_files
+
+    def changed(*pairs, of="save_state"):
+        src = inspect.getsource(getattr(serve.Engine, of))
+        for a, b in pairs:
+            assert src.count(a) == 1, a
+            src = src.replace(a, b)
+        names = dict(vars(serve))
+        exec(textwrap.dedent(src), names)
+        return mock.patch.object(serve.Engine, of, names[of])
+
+    def at(e, n):
+        """The engine at a sequence of n tokens."""
+        e.lib.stbl_reset(e.m)
+        e.prefill([BASE + 32 + (7 * i + n) % 90 for i in range(n)])
+    head = 16  # FakeLib's state: 16 bytes and 4 a token
+    size = lambda n: head + 4 * n  # noqa: E731
+    lens = (100, 101, 204, 205, 300, 398, 320, 200, 398, 100)
+
+    def walk(lens=lens):
+        """One conversation's checkpoints at these lengths: (each the bytes of a state in new memory, its nbytes the state's), which
+        went into the last one's block, the most bytes held past a checkpoint's own."""
+        e, s, last, same, reused, held = make_engine(ckpt), serve.Session("a"), None, True, [], 0
+        for n in lens:
+            at(e, n)
+            want = e.save_state()
+            s.ckpt = e.save_state(s)
+            same = same and s.ckpt.nbytes == size(n) and s.ckpt.tobytes() == want.tobytes() and want.base is None
+            b = weakref.ref(s.ckpt if s.ckpt.base is None else s.ckpt.base)
+            reused.append(last is not None and last() is b())
+            wrote = max(size(n), wrote) if reused[-1] else size(n)
+            last, held = b, max(held, wrote / size(n))
+        return same, reused, held
+    want, block = [], 0  # a block takes the states of half its size to its size
+    for n in lens:
+        want.append(size(n) <= block <= 2 * size(n))
+        block = block if want[-1] else 2 * size(n)
+    same, reused, held = walk()
+    say("ckpt_room.same_bytes", same and reused == want and held <= 2, f"lengths {lens}: each the bytes of one in new memory {same}, in the last one's block {reused}, at most {held:.2f} times its size held")
+    say("ckpt_room.longer_shorter_double", want == [False, True, True, False, True, True, True, False, True, False], want)
+    for name, a, b in (("whole_block", "else room[:n]", "else room"), ("longer_than_the_block", "not n <= room.nbytes <= 2 * n", "not room.nbytes <= 2 * n"),
+                       ("no_look_at_shorter", "not n <= room.nbytes <= 2 * n", "not n <= room.nbytes"), ("always_new", "None if sess.ckpt_shared else getattr(sess.ckpt, \"base\", None)", "None")):
+        with changed((a, b), ("buf.ctypes.data, n))", "buf.ctypes.data, buf.nbytes))")):  # (the library refuses a block too small for it)
+            r = run(walk)
+        caught("ckpt_room." + name, isinstance(r, str) or not (r[0] and r[1] == want and r[2] <= 2), r if isinstance(r, str) else f"bytes {r[0]}, reused {r[1]}, held {r[2]:.2f}")
+
+    def two(n1, n2, shared=None):
+        """A checkpoint at n1 tokens, then one at n2: the engine, the session, a weak reference to the first's block."""
+        e, s = make_engine(ckpt), serve.Session("a")
+        e.store.put(s)
+        at(e, n1)
+        s.ckpt, s.ckpt_ids = e.save_state(s), array_i(range(n1))
+        first = weakref.ref(s.ckpt.base)
+        if shared:
+            shared(e, s)
+        at(e, n2)
+        return e, s, first
+
+    # the last one's memory: gone before a longer one's is taken
+    def grown():
+        e, s, first = two(100, 400)
+        real, seen = np.empty, []
+        with mock.patch.object(np, "empty", lambda *a, **k: (seen.append(first() is not None), real(*a, **k))[1]):
+            s.ckpt = e.save_state(s)
+        return seen
+    r = grown()
+    say("ckpt_room.never_both", r == [False], f"the last one's block still there as the next is taken: {r}")
+    with changed(("            room = None  # gone before the new one is taken\n", "")):
+        r = grown()
+    caught("ckpt_room.both_at_once", r == [True], r)
+
+    # no room for twice the size: one of its size, not written over
+    def tight(n2):
+        real = np.empty
+
+        def small(n, *a, **k):
+            if n > size(100):
+                raise MemoryError()
+            return real(n, *a, **k)
+        e, s, _ = two(100, 100)
+        with mock.patch.object(np, "empty", small):
+            s.ckpt = None
+            s.ckpt = e.save_state(s)
+        held = s.ckpt
+        before = held.tobytes()
+        at(e, n2)
+        want = e.save_state()
+        s.ckpt = e.save_state(s)
+        return held.nbytes == size(100) and held.base is None and held.tobytes() == before and s.ckpt.tobytes() == want.tobytes()
+    r = run(lambda: tight(90))
+    say("ckpt_room.not_twice", r is True, f"no memory for twice its size: just its size {r}")
+    with changed(("            except MemoryError:\n                pass\n", "            finally:\n                pass\n")):
+        r = run(lambda: tight(90))
+    caught("ckpt_room.not_twice_fails", r is not True, r)
+
+    # a checkpoint read from a file (from disk, from /slots) is not written over
+    def from_file():
+        e, s, _ = two(100, 90)
+        path = os.path.join(e.state_dir, "x.state")
+        os.makedirs(e.state_dir, exist_ok=True)
+        s.ckpt.tofile(path)
+        s.ckpt = held = np.fromfile(path, np.uint8)
+        before = held.tobytes()
+        s.ckpt = e.save_state(s)
+        return held.tobytes() == before
+    r = from_file()
+    say("ckpt_room.from_file", r is True, r)
+    with changed(('getattr(sess.ckpt, "base", None), None, False', '(sess.ckpt if getattr(sess.ckpt, "base", None) is None else sess.ckpt.base), None, False')):
+        r = from_file()
+    caught("ckpt_room.from_file_written", r is False, r)
+
+    # lose(): the old Session and the one kept under its id hold one checkpoint: neither writes over the other's
+    def lost(writer):
+        e, s, _ = two(100, 120, lambda e, s: e.lose(s))
+        kept = e.store.get("a")
+        assert kept is not s and kept.ckpt is s.ckpt
+        w, other = (s, kept) if writer == "old" else (kept, s)
+        before = other.ckpt.tobytes()
+        w.ckpt = e.save_state(w)
+        ok = other.ckpt.tobytes() == before
+        b = weakref.ref(w.ckpt.base)
+        at(e, 121)
+        w.ckpt = e.save_state(w)
+        return ok, w.ckpt.base is b()  # (and from then on its own is its own)
+    r = [lost("old"), lost("kept")]
+    say("ckpt_room.lost", r == [(True, True)] * 2, f"written by the old one, by the one kept: the other's bytes unchanged, then its own block: {r}")
+    with changed(("None if sess.ckpt_shared else ", "")):
+        r = [lost("old"), lost("kept")]
+    caught("ckpt_room.lost_written", r == [(False, True)] * 2, r)
+
+    # a save that fails: no checkpoint, its block given back, the next save as any
+    def fails():
+        e, s, first = two(100, 120)
+        with mock.patch.object(e.lib, "stbl_state_save", lambda *a: (ctypes.memset(a[1], 0, 50), e.fake._fail("copy failed"))[1]):
+            err = run(lambda: e.save_state(s))
+        none, gone = s.ckpt is None, first() is None
+        s.ckpt = e.save_state(s)
+        return err, none, gone, s.ckpt.tobytes() == e.save_state().tobytes()
+    r = fails()
+    say("ckpt_room.save_fails", r == ("RuntimeError: stbl: copy failed", True, True, True), r)
+    with changed(("room, sess.ckpt, sess.ckpt_shared = ", "room, _, sess.ckpt_shared = ")):
+        r = fails()
+    caught("ckpt_room.save_fails_kept", r[1:3] == (False, False), f"the one written over in part still there: {r}")
+
+    # conversations: turns that grow past twice the length, a history cut back, another one and back (in memory, from disk, and with
+    # the state's save failing between them): the ids of the whole prompt fed; what is let go of is free
+    def talk(disk, fail=False, ends=None):
+        e = make_engine(ckpt, budget_gib=(64 if disk else 1 << 20) / 2**30, prefix_min=10**6)
+        if disk:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-room-"), "sessions"), 1 << 20)
+        blocks, reused, equal, hows, real = [], 0, True, [], e.save_state
+
+        def save(sess=None):
+            nonlocal reused
+            old = id(sess.ckpt.base) if sess is not None and sess.ckpt is not None and sess.ckpt.base is not None else None
+            buf = real(*(() if sess is None else (sess,)))
+            if sess is not None:
+                reused += old == id(buf.base)
+                blocks.append(weakref.ref(buf if buf.base is None else buf.base))
+            return buf
+        e.save_state = save
+        user = lambda t: {"role": "user", "content": t}  # noqa: E731
+        msgs = {s: [SYS, user(f"{s}: a question " * 4)] for s in "ab"}
+
+        def ask(sid):
+            req = {"messages": msgs[sid], "max_tokens": 16, "thinking_mode": "thinking", "tools": TOOLS}
+            o, st = e.chat(dict(req), sid, None)
+            hows.append(st["how"])
+            return o == fresh_ids(ckpt, req)
+        for sid, more in (("a", 0), ("a", 30), ("a", 30), ("a", 900), ("a", 30), ("b", 0), ("a", 30), ("b", 30), ("a", None), ("a", 30)):
+            if more is None:  # the history cut back to its first question
+                msgs[sid] = msgs[sid][:2] + [{"role": "assistant", "content": "Short."}, user("again")]
+            elif more:
+                msgs[sid] += [{"role": "assistant", "content": "An answer."}, user("w" * more)]
+            if fail and sid == "b" and not more:
+                with mock.patch.object(e.lib, "stbl_state_save", lambda *a: e.fake._fail("copy failed")):
+                    run(lambda: ask("b"))
+            equal = ask(sid) and equal
+        live = {id(b()) for b in blocks if b() is not None}
+        held = {id(s.ckpt if s.ckpt.base is None else s.ckpt.base) for s in e.store.items.values() if s.ckpt is not None}
+        for sid in "ab":
+            e.drop(sid)
+        return equal, reused, live == held, all(b() is None for b in blocks), hows
+    for name, kw in (("memory", dict(disk=False)), ("disk", dict(disk=True)), ("disk_save_fails", dict(disk=True, fail=True))):
+        r = talk(**kw)
+        say(f"ckpt_room.talk_{name}", r[0] and r[1] >= 2 and r[2] and r[3] and "resumed at checkpoint" in r[4],
+            f"ids equal {r[0]}, {r[1]} written into the last one's block; blocks held are the checkpoints' alone {r[2]}, none after a drop {r[3]}; {r[4]}")
+    with changed(("        buf = np.empty(n, np.uint8) if room is None else room[:n]\n", "        buf = np.empty(n, np.uint8) if room is None else room[:n]\n        self.held = getattr(self, 'held', []) + [room]\n")):
+        r = talk(disk=True)
+    caught("ckpt_room.block_held_elsewhere", not r[2] and not r[3], f"blocks held are the checkpoints' alone {r[2]}, none after a drop {r[3]}")
+    with changed(("        self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))\n",
+                  "        if room is None or room.nbytes == 2 * n:\n            self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))\n")):
+        r = run(lambda: talk(disk=False))
+    caught("ckpt_room.last_bytes_left", isinstance(r, str) or not r[0], f"a block taken again and not written: {r if isinstance(r, str) else r[0]}")
 
 
 def without_line(switch_to, names, *lines):
@@ -9955,7 +10161,7 @@ def main():
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
-              "switch_fails": check_switch_fails,
+              "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
               "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
