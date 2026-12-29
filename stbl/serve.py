@@ -89,7 +89,8 @@ POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
 or vLLM's "prompt" / "messages"), POST /v1/stbl/drop {"conversation_id"}. With --server-dev-mode, for tests, not on a server
 others can reach (without it: a 404, as any path that is not there): GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id",
-"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py).
+"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py): "new" starts the conversation, without
+it a conversation_id whose engine state is not there is a 404.
 The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
 "listening on" is logged once it is ready. --api-key KEY: every endpoint but /health wants "Authorization: Bearer KEY"
 (or "x-api-key: KEY", as Anthropic clients send). Binds 127.0.0.1 unless --host says otherwise.
@@ -3014,8 +3015,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.worked = eng.drop(sid)
                 return self.reply(200, {"dropped": self.worked})
             if path == "/v1/stbl/turn":
-                sess = eng.session(sid, bool(req.get("new")))
-                eng.switch_to(sess)
+                goes_on = given and not req.get("new")
+                if goes_on:  # the ids alone do not say what came before them: its state has to be there
+                    eng.hold(sid)
+                    s = eng.store.get(sid)
+                    self.worked = s is not None and (eng.cur is s or s.state is not None or bool(s.disk))
+                if self.worked:
+                    sess = eng.session(sid, bool(req.get("new")))
+                    eng.switch_to(sess)
+                    if goes_on and not sess.hist:  # its file on disk could not be read
+                        eng.drop(sid)
+                if goes_on and not (self.worked and sess.hist):
+                    return self.fail(404, f"no conversation {sid!r} with an engine state to go on from: send its ids from the start, with \"new\": true")
                 out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
                 log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
                 return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})

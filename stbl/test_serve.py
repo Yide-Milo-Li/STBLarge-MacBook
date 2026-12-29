@@ -9424,7 +9424,7 @@ def check_dev_mode(ckpt):
                 caught("dev_mode.always_there", not all(a == b for a, b in rows(h)[0]), "with the switch, not as a path that is not there")
                 ask(h, "POST", "/v1/chat/completions", {"messages": m, "max_tokens": 6, "conversation_id": "a-secret-id"})
                 c, _, stats = ask(h, "GET", "/v1/stbl/stats")
-                t = json.loads(ask(h, "POST", "/v1/stbl/turn", {"ids": [BASE + 97], "max_tokens": 4, "conversation_id": "a-secret-id"})[2])
+                t = json.loads(ask(h, "POST", "/v1/stbl/turn", {"ids": [BASE + 97], "max_tokens": 4, "conversation_id": "a-secret-id", "new": True})[2])
                 empty = (e.drop("a-secret-id"), json.loads(ask(h, "GET", "/v1/stbl/stats")[2])["current"])[1]
             say("dev_mode.on", c == 200 and json.loads(stats)["current"] is True and b"a-secret-id" not in stats and empty is False and t["conversation_id"] == "a-secret-id" and t["ids"],
                 f"stats {c}, current {json.loads(stats)['current']}, none held {empty}, its id in them {b'a-secret-id' in stats}; turn {len(t['ids'])} tokens")
@@ -9452,6 +9452,76 @@ def check_dev_mode(ckpt):
         setattr(H, k, v)
     say("dev_mode.option", seen[False] == (False, []) and seen[True][0] is True and len(seen[True][1]) == 1 and seen["env", False] == seen["env", True],
         f"default {seen[False]}; given {seen[True]}; no STBL_ variable of its own {seen['env', False] == seen['env', True]}")
+
+
+def check_turn_gone(ckpt):
+    """/v1/stbl/turn on a conversation whose engine state is gone (dropped, its file on disk removed or cut, taken back to its checkpoint by another
+    request that could not load it): 404, nothing fed, no empty conversation left; the others and one that is there go on."""
+    import serve
+    import session_files
+    from unittest import mock
+    ids, more, keep = [BASE + 97 + i % 20 for i in range(60)], [BASE + 70, BASE + 71], serve.Handler.dev_mode
+    user = lambda t: {"role": "user", "content": t}  # noqa: E731
+
+    def turn(h, sid, x, **kw):
+        c, r = h.post("/v1/stbl/turn", {"ids": x, "max_tokens": 5, **({"conversation_id": sid} if sid else {}), **kw})
+        return c, r.get("ids"), (r.get("stats") or {}).get("prompt_tokens"), (r.get("error") or {}).get("message", "")
+
+    def two(budget=0.5):
+        e = make_engine(ckpt, budget_gib=budget, prefix_min=10 ** 6)
+        if budget < 0.1:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-turn-"), "sessions"), 1 << 20)
+        h = Http(e)
+        return e, h, [turn(h, "a", ids, new=True), turn(h, "b", ids[:30], new=True)]
+
+    def there():
+        """The reference: a and b gone on with, both states there; and without an id."""
+        e, h, first = two()
+        got = turn(h, "a", more), turn(h, "b", more), turn(h, None, more), turn(h, None, more, new=True)
+        h.close()
+        return first, got
+
+    def case(how):
+        e, h, _ = two(64 / 2 ** 30 if how.startswith("file") else 0.5)
+        try:
+            if how == "dropped":
+                h.post("/v1/stbl/drop", {"conversation_id": "a"})
+            elif how == "never there":
+                e.drop("a")
+            elif how.startswith("file"):
+                path = e.store.get("a").disk[0]
+                os.remove(path) if how == "file gone" else os.truncate(path, 8)
+            else:  # a conversation of messages, its checkpoint not loaded for a request without an id
+                m = [SYS, user("the weather? " * 20)]
+                h.post("/v1/chat/completions", {"messages": m, "max_tokens": 24, "conversation_id": "a"})
+                real = e.load_state
+
+                def once(*_):
+                    e.load_state = real
+                    e.lib.stbl_reset(e.m)
+                    raise RuntimeError("stbl: load_state failed")
+                e.load_state = once
+                code = h.post("/v1/chat/completions", {"messages": [*m, {"role": "assistant", "content": "An answer."}, user("and then?")], "max_tokens": 4})[0]
+                assert code == 500 and e.load_state == real
+            before = {s: len(x.hist) for s, x in e.sessions.items()}
+            n = len(e.fake.seq)
+            got = turn(h, "a", more)
+            left = {s: len(x.hist) for s, x in e.sessions.items()}
+            fed = e.cur is not None and e.cur.sid == "a" and len(e.fake.seq) > n
+            again = turn(h, "a", ids, new=True), turn(h, "b", more)
+            return got, not fed and "a" not in {s for s, k in left.items() if s not in before or not k and before[s]}, again
+        finally:
+            h.close()
+    serve.Handler.dev_mode = True
+    try:
+        first, (a, b, none, none_new) = there()
+        say("turn_gone.there", {x[0] for x in (*first, a, b, none, none_new)} == {200} and a[2] == len(ids) + 5 + 1 + 2 and b[2] == 30 + 5 + 1 + 2 and none[2] == none_new[2] == 2, f"prompt tokens {a[2]}, {b[2]}, without an id {none[2]}")
+        hows = ("dropped", "never there", "file gone", "file cut", "checkpoint not loaded")
+        got = {how: case(how) for how in hows}
+        bad = [(k, x) for k, x in got.items() if not (x[0][0] == 404 and '"new": true' in x[0][3] and x[1] and x[2][0][:3] == first[0][:3] and (k == "checkpoint not loaded" or x[2][1][:3] == b[:3]))]
+        say("turn_gone.refused", not bad, f"{len(hows)} ways; {bad[:2]}; {got['dropped'][0][3]}")
+    finally:
+        serve.Handler.dev_mode = keep
 
 
 # ---- freed memory handed back (Handler.trim): once by each POST that worked on the engine, not at all by the others
@@ -9530,7 +9600,8 @@ def give_back_rows(ckpt, eng, httpd, tag):
         row("messages", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6})
         row("messages_stream", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6, "stream": True})
         row("responses", 1, 200, "/v1/responses", {"input": "hello", "max_output_tokens": 6})
-        row("turn", 1, 200, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g2"})
+        row("turn", 1, 200, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g2", "new": True})
+        row("turn_not_there", 0, 404, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g-none"})
         # the client leaves while its prompt is prefilled, or in the middle of its answer
         eng.model.bias[0] = -50.0  # (no end token)
         for name, delay in (("left_in_prefill", ("prefill_delay", 0.6)), ("left_in_answer", ("step_delay", 0.02))):
@@ -9887,7 +9958,7 @@ def main():
               "switch_fails": check_switch_fails,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "dev_mode": check_dev_mode, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
