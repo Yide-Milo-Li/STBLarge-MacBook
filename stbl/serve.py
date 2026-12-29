@@ -637,14 +637,21 @@ class TopRow:
         return self.v[t]
 
 
+ANY = object()  # a Constraint's state from which any token is allowed (a tool call was opened)
+
+
 class Constraint:
     """A response_format's Grammar (json_constraint.py) over tokens: allowed(state, t), next(state, t). The state is None
     while the model reasons (thinking mode: the grammar starts after the end-of-thinking token, as vLLM's reasoning parser
-    has it); `state` is the one after the tokens kept so far."""
+    has it); `state` is the one after the tokens kept so far.
+    opens (the string the model's tool calls open with; None: no tools): the reply is the grammar's, or it opens with this string
+    and is free from there on (where the model picks that string by itself: Choice.pick). While it may still open so, the state is
+    (the grammar's, the text so far); `begin`: the first one."""
 
-    def __init__(self, grammar, tok, eos_ids, think_end=None):
-        self.g, self.tok, self.eos, self.think_end = grammar, tok, eos_ids, think_end
-        self.state = None if think_end is not None else grammar.start
+    def __init__(self, grammar, tok, eos_ids, think_end=None, opens=None):
+        self.g, self.tok, self.eos, self.think_end, self.opens = grammar, tok, eos_ids, think_end, opens and opens.encode()
+        self.begin = (grammar.start, b"") if opens else grammar.start
+        self.state = None if think_end is not None else self.begin
         self.bytes = {}
 
     def tb(self, t):
@@ -652,9 +659,25 @@ class Constraint:
             self.bytes[t] = json_constraint.token_bytes(self.tok, t)
         return self.bytes[t]
 
+    def opening(self, state, t):
+        """The state after token t from one where the reply may still open a tool call (falsy: t is not allowed)."""
+        b = self.tb(t)
+        js, text = b and state[0] and self.g.advance(state[0], b), state[1] + (self.tok.decode([t]).encode() if b is None else b)
+        rest, mark = text.lstrip(), self.opens.lstrip()
+        if not rest:
+            return (js, text) if js or self.opens.startswith(text) else None
+        if text[:-len(rest)].endswith(self.opens[:-len(mark)]):  # (the line breaks the string begins with)
+            if rest.startswith(mark):
+                return ANY
+            if mark.startswith(rest):
+                return None, text
+        return js
+
     def allowed(self, state, t):
-        if state is None:
+        if state is None or state is ANY:
             return True
+        if isinstance(state, tuple):
+            return t not in self.eos and bool(self.opening(state, t))
         if t in self.eos:
             return self.g.done(state)
         b = self.tb(t)
@@ -662,8 +685,10 @@ class Constraint:
 
     def next(self, state, t):
         if state is None:
-            return self.g.start if t == self.think_end else None
-        return state if t in self.eos else self.g.advance(state, self.tb(t))
+            return self.begin if t == self.think_end else None
+        if state is ANY or t in self.eos:
+            return state
+        return self.opening(state, t) if isinstance(state, tuple) else self.g.advance(state, self.tb(t))
 
 
 class Choice:
@@ -696,9 +721,13 @@ class Choice:
         return rows, [int(np.argmax(r)) for r in rows]
 
     def pick(self, logits, t, greedy, state=None):
-        if self.cons is None or state is None:
+        if self.cons is None or state is None or state is ANY:
             return self.s.pick(logits, t) if self.s else greedy
         ok = lambda x: self.cons.allowed(state, x)  # noqa: E731
+        if isinstance(state, tuple):  # a tool call may open here: when it is what is picked freely, else the grammar's token
+            if ok(own := self.s.pick(logits, t) if self.s else greedy):
+                return own
+            state = state[0] or state
         if self.s is None:  # greedy among the allowed: the engine's token when allowed, else the next best allowed
             if ok(greedy):
                 return greedy
@@ -2002,7 +2031,8 @@ class Engine:
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
             gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
-        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(self.reply_think(req, think) if forced else think) else None) if gram else None
+        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(self.reply_think(req, think) if forced else think) else None,
+                          getattr(self.E.tools, "opens", None) if held and not forced and getattr(gram, "json", False) else None) if gram else None
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
@@ -2099,7 +2129,7 @@ class Engine:
             st.update(stopped=None, think_budget={**info, "closed": False})
             return out, st
         if ch is not None and ch.cons is not None:
-            ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
+            ch.cons.state = ch.cons.begin  # the end of the thinking is in: a response_format starts here
         if stopper and stopper.after == self.E.thinking_end:  # (not a marker the model is still to open its answer with)
             stopper.answer()
         head = out + close

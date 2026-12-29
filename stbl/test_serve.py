@@ -10609,6 +10609,105 @@ def goes_on_checks(engs):
         E.encode_messages = keep_enc
 
 
+def check_json_or_call(ckpt):
+    on_three(json_or_call_checks, ckpt)
+
+
+def json_or_call_checks(engs):
+    """JSON asked for beside tools: the reply is a tool call when it opens with one, JSON when it does not."""
+    import serve
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+    kinds = {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, "json_schema": schema, "guided_json": schema, "structured_outputs": {"json": schema}}
+    m = [{"role": "user", "content": "the weather, as JSON"}]
+    want = [("get_weather", {"city": "Rome", "days": 2})]
+
+    def ask(h, stream=False, **kw):
+        """(the content, the calls, the reasoning) of a chat reply, or its status"""
+        c, r = h.post("/v1/chat/completions", {"messages": m, "tools": TOOLS, "max_tokens": 300, "stream": stream, **kw}, raw=stream)
+        if c != 200:
+            return c
+        if not stream:
+            r = r["choices"][0]
+            calls, texts = r["message"].get("tool_calls") or [], [r["message"].get(k) or "" for k in ("content", "reasoning_content")]
+        else:
+            ds = [d["choices"][0]["delta"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")]
+            calls, texts = [x for d in ds for x in d.get("tool_calls") or []], ["".join(d.get(k) or "" for d in ds) for k in ("content", "reasoning_content")]
+        return texts[0], [(x["function"]["name"], json.loads(x["function"]["arguments"])) for x in calls], texts[1]
+
+    def is_json(t):
+        try:
+            return isinstance(json.loads(t)["a"], int)
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            keep = e.fake.leaf_every
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    call = written_calls(e, want)
+                    end = e.E.thinking_end
+                    for leaf in (keep, 2):  # (with a leaf in the rounds: rows of drafts and of leaves)
+                        e.fake.leaf_every = leaf
+                        for k, v in kinds.items():
+                            for stream in (False, True):
+                                script(e, call)
+                                if ask(h, stream, **{k: v}) != ("", want, ""):
+                                    bad.append((t, "a call", k, stream, ask(h, stream, **{k: v})))
+                                script(e, '{"a": 12}')
+                                if ask(h, stream, **{k: v}) != ('{"a": 12}', [], ""):
+                                    bad.append((t, "JSON", k, stream))
+                        script(e, "plan" + end + call)
+                        if ask(h, chat_template_kwargs={"enable_thinking": True}, response_format=kinds["response_format"]) != ("", want, "plan"):
+                            bad.append((t, "a call after the thinking"))
+                        script(e, call)
+                        if ask(h, temperature=0.8, top_p=0.9, seed=5, guided_json=schema) != ("", want, ""):
+                            bad.append((t, "a call", "sampled"))
+                        script(e, '{"a": 12}' + call)
+                        if (got := ask(h, guided_json=schema))[0].strip() != '{"a": 12}' or got[1]:
+                            bad.append((t, "JSON, then a call", got))
+                        for text, kw in (("Hello, it is warm there.", {}), (call, {"tool_choice": "none"}), (call, {"tools": None})):
+                            script(e, text)
+                            if not is_json((got := ask(h, guided_json=schema, **kw))[0]) or got[1]:
+                                bad.append((t, "held to JSON", kw and list(kw), got))
+                        script(e, call)
+                        if (got := ask(h, regex="[0-9]{3}"))[1] or len(got[0]) != 3:
+                            bad.append((t, "a regex", got))
+                    script(e, call)
+                    if ask(h, guided_json=schema, tool_choice="required") != 400:
+                        bad.append((t, "a call that is asked for"))
+                    atools = [{"name": x["function"]["name"], "input_schema": x["function"]["parameters"]} for x in TOOLS]
+                    r = h.post("/v1/messages", {"messages": m, "tools": atools, "max_tokens": 300, "guided_json": schema})[1]
+                    if [(x["name"], x["input"]) for x in r["content"] if x["type"] == "tool_use"] != want:
+                        bad.append((t, "/v1/messages", r["content"]))
+                    r = h.post("/v1/responses", {"input": m[0]["content"], "tools": [{"type": "function", **x["function"]} for x in TOOLS], "max_output_tokens": 300, "guided_json": schema})[1]
+                    if [(x["name"], json.loads(x["arguments"])) for x in r["output"] if x["type"] == "function_call"] != want:
+                        bad.append((t, "/v1/responses", r["output"]))
+                finally:
+                    e.fake.leaf_every = keep
+                    script(e, None)
+                    h.close()
+        return bad
+
+    def plain_ids():
+        """The replies to requests with JSON and no tools, greedy and sampled."""
+        out = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                out += [chat(e, {"messages": m, "max_tokens": 40, "guided_json": schema, "tools": None, "conversation_id": f"p{i}", **q})[0]
+                        for i, q in enumerate(({}, {"temperature": 1.0, "seed": 3}, {"chat_template_kwargs": {"enable_thinking": True}}))]
+        return out
+    bad, ids = rows(), plain_ids()
+    say("json_or_call.either", not bad, f"3 formats, 4 names, streamed or not, with leaves or without; {bad[:3]}")
+    real = serve.Constraint.__init__
+    with put(serve.Constraint, __init__=lambda self, g, tok, eos, end=None, opens=None: real(self, g, tok, eos, end)):
+        bad, was = rows(), plain_ids()
+    say("json_or_call.no_tools_the_same", ids == was, f"{len(ids)} replies")
+    caught("json_or_call.never_a_call", {x[1] for x in bad} == {"a call", "a call after the thinking", "/v1/messages", "/v1/responses"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10635,7 +10734,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_or_call": check_json_or_call, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

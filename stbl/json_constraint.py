@@ -337,6 +337,8 @@ class Grammar:
     """The automaton of one root node; a state is a frozenset of stacks. advance(state, data) -> the state after the bytes
     (empty: not allowed); done(state): the value is complete. Steps are cached by (state, bytes)."""
 
+    json = True  # a JSON value (choice_grammar: not one)
+
     def __init__(self, root):
         self.start = frozenset([(("V", root, 0),)])
         self.cache = {}
@@ -363,7 +365,7 @@ class Grammar:
 def choice_grammar(strings):
     """The Grammar of a reply that is exactly one of these strings (no whitespace around)."""
     g = Grammar(Node("lits", lits=[s.encode() for s in strings]))
-    g.start = frozenset((f,) for f in _start(Node("lits", lits=[s.encode() for s in strings])))
+    g.json, g.start = False, frozenset((f,) for f in _start(Node("lits", lits=[s.encode() for s in strings])))
     return g
 
 
