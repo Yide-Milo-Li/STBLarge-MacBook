@@ -10733,10 +10733,10 @@ def json_or_call_checks(engs):
                         script(e, '{"a": 12}' + call)
                         if (got := ask(h, guided_json=schema))[0].strip() != '{"a": 12}' or got[1]:
                             bad.append((t, "JSON, then a call", got))
-                        for text, kw in (("Hello, it is warm there.", {}), (call, {"tool_choice": "none"}), (call, {"tools": None})):
+                        for text, kw in (("Hello, it is warm there.", {}), ("<b>Rome</b> is warm.", {}), ("<table><tr>", {"stream": True}), (call, {"tool_choice": "none"}), (call, {"tools": None})):
                             script(e, text)
                             if not is_json((got := ask(h, guided_json=schema, **kw))[0]) or got[1]:
-                                bad.append((t, "held to JSON", kw and list(kw), got))
+                                bad.append((t, "a tag" if text[0] == "<" and text != call else "held to JSON", kw and list(kw), got))
                         script(e, call)
                         if (got := ask(h, regex="[0-9]{3}"))[1] or len(got[0]) != 3:
                             bad.append((t, "a regex", got))
@@ -10770,6 +10770,12 @@ def json_or_call_checks(engs):
     with put(serve.Constraint, __init__=lambda self, g, tok, eos, end=None, opens=None: real(self, g, tok, eos, end)):
         bad, was = rows(), plain_ids()
     say("json_or_call.no_tools_the_same", ids == was, f"{len(ids)} replies")
+    def by_pieces(self, *a):
+        real(self, *a)
+        self.whole = False
+    with put(serve.Constraint, __init__=by_pieces):
+        tags = rows()
+    caught("json_or_call.a_tag_taken_for_a_call", {x[1] for x in tags} == {"a tag"} and {x[0] for x in tags} == set(engs) - {"deepseek_v41"}, f"{len(tags)}; {tags[:1]}")
     caught("json_or_call.never_a_call", {x[1] for x in bad} == {"a call", "a call after the thinking", "/v1/messages", "/v1/responses"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
 
 

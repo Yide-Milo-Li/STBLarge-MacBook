@@ -646,10 +646,12 @@ class Constraint:
     has it); `state` is the one after the tokens kept so far.
     opens (the string the model's tool calls open with; None: no tools): the reply is the grammar's, or it opens with this string
     and is free from there on (where the model picks that string by itself: Choice.pick). While it may still open so, the state is
-    (the grammar's, the text so far); `begin`: the first one."""
+    (the grammar's, the text so far); `begin`: the first one. Where the tokenizer has the string as one token, only that token
+    opens a call: a reply that begins with another tag is held to the grammar from its "<" on."""
 
     def __init__(self, grammar, tok, eos_ids, think_end=None, opens=None):
         self.g, self.tok, self.eos, self.think_end, self.opens = grammar, tok, eos_ids, think_end, opens and opens.encode()
+        self.whole = bool(opens) and len(tok.encode(opens.lstrip(), add_special_tokens=False)) == 1
         self.begin = (grammar.start, b"") if opens else grammar.start
         self.state = None if think_end is not None else self.begin
         self.bytes = {}
@@ -669,7 +671,7 @@ class Constraint:
         if text[:-len(rest)].endswith(self.opens[:-len(mark)]):  # (the line breaks the string begins with)
             if rest.startswith(mark):
                 return ANY
-            if mark.startswith(rest):
+            if mark.startswith(rest) and not self.whole:
                 return None, text
         return js
 
