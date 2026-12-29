@@ -55,7 +55,7 @@ void qw_ng_pool(const std::vector<QwNgItem> &items) {
 void qw_ng_early(stbl_model *m, int64_t tok, bool first) {
     QwState &s = *qw_of(m);
     RowRing &rr = s.ng_ring;
-    if (first) row_reap(rr, -1), s.ng_pre_pos = m->pos, s.ng_pre_n = 0;
+    if (first) s.ng_pre_pos = -1, row_drop(rr), s.ng_pre_pos = m->pos, s.ng_pre_n = 0;
     const int j = s.ng_pre_n;
     if (s.ng_pre_pos != m->pos || j >= kMaxPos || m->pos < 2 || (int64_t)s.hist.size() < m->pos) return;
     s.ng_pre_tok[j] = tok;
@@ -114,8 +114,9 @@ void qw_ng_read(stbl_model *m, int n) {
     }
     if (s.ng_ring.ur) {
         RowRing &rr = s.ng_ring;
-        if (!pre || late) row_reap(rr, -1);  // the last forward's reads (its PLE layer has reaped them unless it failed); with pre the round's,
-                                     // which the PLE layer reaps with these
+        if (!pre) row_drop(rr);  // the last forward's reads (its PLE layer has reaped them unless it failed); with pre the round's, which the
+                                 // PLE layer reaps with these
+        else if (late) row_reap(rr, -1);  // (the round's, pre of them kept: one that failed fails this forward)
         unsigned tail = *rr.ur->sq_tail, queued = 0;
         for (size_t i = 0; i < items->size(); i++) {
             const QwNgItem &it = (*items)[i];

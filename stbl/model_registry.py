@@ -3,10 +3,13 @@ architectures[0]) names the model, as it names the engine's recipe (stbl/core/re
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
 download size; "default": true for the model without --model / a MODEL argument; "files": the checkpoint's files besides the
 weights that its chat.py reads, checked before a load (missing_files); "images_checked": true where images are taken
-(images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor);
+(images_refused); "verify_table": true: the slope of its verify cost is not below the measured table's (run.verify_floor); "efforts": the
+reasoning efforts its chat template takes, lowest first, by EFFORTS' names (serve.template_effort), none without it;
+"fast_prefill": true: its recipe takes STBL_PF_FAST (run.use_fast_prefill);
 one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
-tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
+tools.py (Tools: a completion's reasoning, content and tool calls), and, for a model with a draft head, draft.py (refused():
+which draft heads its recipe loads; no_draft()); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
 
 import importlib.util
@@ -21,6 +24,49 @@ import ckpt_native  # Mistral native checkpoints (params.json, no config.json)
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+NEEDED = {"architecture": 'the "architectures" entry of the checkpoint\'s config.json, e.g. "Qwen4MoeForConditionalGeneration"',
+          "dir": 'where the checkpoint goes on this machine, e.g. "~/models/Qwen4-35B-A3B"',
+          "repo": 'the checkpoint\'s Hugging Face repo id, e.g. "Qwen/Qwen4-35B-A3B"', "download": 'the size of its download, e.g. "about 114 GB"'}
+NEEDED_STEP = {"name": (str, "the copy's name, as stblarge convert prints it"), "copy": (str, 'what the copy\'s directory adds to the checkpoint\'s, e.g. ".f11"'),
+               "run": (list, "the command that makes the copy, a list of its words"), "gb": ((int, float), "the copy's size in GB, a number"),
+               "need_gb": ((int, float), "the free space that making it takes in GB, a number")}
+
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the names of reasoning efforts, lowest first
+
+
+def check_entry(path, v):
+    """SystemExit with one line when a model.json (v, read from path) lacks a key the engine needs: which key, and what goes there.
+    With "variants", each of them has its own dir, repo and download. "convert" may be left out; each step in it has NEEDED_STEP's
+    keys, and "done" or "check"."""
+    def need(o, k, kind, what, where):
+        if not isinstance(o, dict) or not isinstance(o.get(k), kind) or o[k] in ("", []):
+            raise SystemExit(f'stbl: {path}{where}: "{k}" is missing or of the wrong kind; it is {what}')
+
+    def lists(o, k, where):
+        if not isinstance(o.get(k, []), list) or o.get(k) == [] and k == "variants":
+            raise SystemExit(f'stbl: {path}{where}: "{k}" is not a list of entries; leave it out when there are none')
+        return o.get(k, [])
+
+    def checkpoint(o, where):
+        for k in ("dir", "repo", "download"):
+            need(o, k, str, NEEDED[k], where)
+        for i, s in enumerate(lists(o, "convert", where), 1):
+            at = f'{where}, "convert" step {i}'
+            for k, (kind, what) in NEEDED_STEP.items():
+                need(s, k, kind, what, at)
+            if not s.get("done") and not s.get("check"):
+                raise SystemExit(f'stbl: {path}{at}: it needs "done", the file whose presence says the copy is whole, or "check", a command')
+
+    need(v, "architecture", str, NEEDED["architecture"], "")
+    if [e for e in EFFORTS if e in lists(v, "efforts", "")] != v.get("efforts", []):
+        raise SystemExit(f'stbl: {path}: "efforts" lists the chat template\'s reasoning efforts, lowest first, out of {", ".join(EFFORTS)}')
+    for i, x in enumerate(lists(v, "variants", ""), 1):
+        checkpoint(x, f', "variants" entry {i}')
+    if "variants" not in v:
+        checkpoint(v, "")
+
+
 def _models():
     """model_type -> its model.json, the directories in name order."""
     found, root = {}, os.path.join(HERE, "models")
@@ -28,7 +74,11 @@ def _models():
         path = os.path.join(root, t, "model.json")
         if os.path.isfile(path):
             with open(path) as f:
-                found[t] = json.load(f)
+                try:
+                    found[t] = json.load(f)
+                except ValueError as e:
+                    raise SystemExit(f"stbl: {path} is not valid JSON: {e}") from None
+            check_entry(path, found[t])
     return found
 
 
@@ -115,6 +165,29 @@ def _module(t, name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def no_draft(ckpt):
+    """Why the engine cannot draft on ckpt: its model has no draft.py here, or draft.py's refused(ckpt, config, tensor names)
+    does not know the draft head in ckpt. None when it can, and when ckpt's config or tensor list cannot be read (what is wrong
+    there is the load's to say)."""
+    try:
+        t, native = model_type(ckpt), ckpt_native.is_native(ckpt)
+        with open(os.path.join(ckpt, "params.json" if native else "config.json")) as f:
+            cfg = json.load(f)
+        with open(os.path.join(ckpt, ckpt_native.INDEX if native else "model.safetensors.index.json")) as f:
+            names = set(json.load(f)["weight_map"])
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        return None
+    if not os.path.isfile(os.path.join(HERE, "models", t, "draft.py")):
+        return "the engine has no draft head for this model"
+    try:
+        # (a text-only config has no "text_config": its keys are at the top, where the engine reads them too, safetensors.cpp)
+        return _module(t, "draft").refused(ckpt, cfg if native else {**cfg, "text_config": cfg.get("text_config", cfg)}, names)
+    except KeyError as e:
+        return f"its config gives no {e.args[0]}"
+    except (TypeError, ValueError, IndexError):
+        return "its config describes the draft head in a form the engine does not know"
 
 
 _VISION = {}
@@ -214,6 +287,11 @@ class Format:
     def history(self, msgs, thinking_mode="chat"):
         """The prompt for msgs without its generation prompt (chat.py's history()); None when the model's chat.py has none."""
         return self.chat.history(msgs, thinking_mode) if hasattr(self.chat, "history") else None
+
+    def held_tools(self, tools):
+        """The request's tools with the parameters a call is held to: as sent, or as chat.py's held_tools writes them (DeepSeek-V4.1:
+        a strict tool's, as in its prompt)."""
+        return self.chat.held_tools(tools) if tools and hasattr(self.chat, "held_tools") else tools
 
     def prefix(self, msgs, thinking_mode="chat"):
         """The text a prompt for msgs starts with that later conversations with the same leading system message (and tools)

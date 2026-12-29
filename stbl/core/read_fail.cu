@@ -1,4 +1,4 @@
-// The calls that read experts through the cache (a forward, a draft, a prefill, a state save's flush). Not a compile unit:
+// The calls that read experts through the cache (a forward, a draft, a prefill, a state save's flush, the block test). Not a compile unit:
 // stbl/model.cu includes it last in its second anonymous namespace, so that the code before keeps its place.
 
 // STBL_TEST_READ_FAIL=K[:N] (a test of the error path, default off): the expert reads queued by the K-th such call since the load (and by
@@ -40,17 +40,22 @@ bool late_back(stbl_model *m) {
     return true;
 }
 
-// A failed call waits this long for the reads in flight. A drive that works lands everything in flight (at most 64 pieces of 2 MiB) in
-// well under a second; one that does not gives a command back after 30 s at the earliest (Linux's nvme timeout), which is not waited for.
+// How long a failed call waits for the prefetches in flight. Its own reads have ended before it gets here, however long the drive took
+// (UrWait's destructor, core/io_uring.cu). A drive that works lands the prefetches (at most 64 pieces of 2 MiB) in well under a second; one
+// that does not gives a command back after 30 s at the earliest (Linux's nvme timeout), which is not waited for here: the slots come back at
+// a later call (late_back).
 constexpr std::chrono::milliseconds kLateWait{1000};
 
 // A call failed with experts of its layer in the cache's map whose bytes never came (a miss is mapped before it is read), and maybe with
 // prefetches its layer had taken over still being read. Every expert the layer touched leaves the cache, and so does every prefetch not
 // landed; the slots are free once no read is in flight, at the latest at a later reset, prefill or lease (late_back).
-// First both streams run dry: a forward that throws skips moe()'s wait for the stall-time guess (sp_t1), which shares buffers with the
+// First what the call had pointed elsewhere is put back (stbl_model::put_back): a guess that throws leaves the forward on its stream and
+// buffers, and every later call would run there.
+// Then both streams run dry: a forward that throws skips moe()'s wait for the stall-time guess (sp_t1), which shares buffers with the
 // main stream and puts the next layer's cache rows back as they were, over what the next sequence writes there. A stream's error is
 // not looked at: the call has failed already.
 void reads_failed(stbl_model *m) {
+    for (const auto &f : m->put_back) f();
     if (m->sp_st) cudaStreamSynchronize(m->sp_st);
     cudaStreamSynchronize(m->st);
     const auto until = std::chrono::steady_clock::now() + kLateWait;

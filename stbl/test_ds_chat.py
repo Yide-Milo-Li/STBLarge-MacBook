@@ -122,6 +122,42 @@ def check_efforts():
     caught("effort.earlier_passes_level_as_mode", old.startswith("AssertionError"), old)
 
 
+def check_parts():
+    """The content parts encoding.py reads, each prompt as it writes it; every other type a ValueError that names it."""
+    img = "data:image/png;base64,iVBORw0KGgo="
+    src = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    text, url = {"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": img}}
+    own = [text, url, {"type": "image_url", "image_url": img}, {"type": "image", "source": src}, {"type": "image", "url": img}, {"type": "image", "data": "iVBORw0KGgo="}]
+    result = lambda *p: {"type": "tool_result", "tool_use_id": "c0", "content": list(p)}  # noqa: E731
+    used = [u("go"), a("", None, CALLS[:1])]
+    same = [[u([text, p])] for p in own] + [used + [u([result(text, p), text])] for p in own] + [used + [{**tool(0, ""), "content": [text, p]}] for p in own] + \
+        [used + [u([{**result(), "content": "sunny"}])], [{"role": "system", "content": [text]}, u("x")], [u("x"), a([text, text]), u([text])]]
+    bad = [i for i, m in enumerate(same) for mode in ("chat", "thinking") if chat.encode(m, mode) != E.encode_messages(m, thinking_mode=mode)]
+    say("parts.as_official", not bad, f"{len(same)} conversations, 2 modes; differ: {bad}")
+    short = [({"image": img}, own[4]), ({"type": "image", "image": img}, own[4]), ({"image_url": {"url": img}}, url), ({"text": "look"}, text)]
+    bad = [p for p, w in short if chat.encode([u([text, p])]) != E.encode_messages([u([text, w])], thinking_mode="chat")]
+    say("parts.short_forms", not bad, f"{len(short)} forms; differ: {[str(p)[:60] for p in bad]}")
+    other = [{"type": "document", "source": {"type": "text", "data": "the file"}}, {"type": "file", "file": {}}, {"type": "input_file", "file_data": "x"}, {"type": "input_text", "text": "x"}, {"type": "made_up"}, {"x": 1},
+             {"type": "video", "video": "x"}, {"type": "input_audio", "input_audio": {}}]
+
+    def taken():
+        out = []
+        for p in other:
+            for where, m in (("user", [u([text, p])]), ("system", [{"role": "system", "content": [text, p]}, u("x")]), ("assistant", [u("x"), a([text, p]), u("y")]),
+                             ("tool_result", used + [u([result(text, p)])]), ("tool", used + [{**tool(0, ""), "content": [text, p]}])):
+                try:
+                    out.append((where, p.get("type"), "Unsupported" in chat.encode(m)))
+                except ValueError as x:
+                    if f"{p.get('type') or 'untyped'} parts: the server takes" not in str(x):
+                        out.append((where, p.get("type"), str(x)))
+        return out
+    bad = taken()
+    say("parts.refused", not bad, f"{len(other)} types, 5 places; {bad}")
+    with T.put(C, _normalize_blocks=lambda blocks, results: blocks):
+        bad = taken()
+    caught("parts.unsupported_in_the_prompt", len(bad) == 5 * len(other) and sum(x[2] is True for x in bad) == 3 * len(other), f"{len(bad)} taken, {sum(x[2] is True for x in bad)} as [Unsupported ...]")
+
+
 def check_parse():
     done = "plan it" + E.thinking_end_token + "The answer." + E.eos_token
     same = {m: tools.parse(done, m) == tools.parse(done, "thinking") for m in ("thinking:low", "thinking:max", "thinking:60")}
@@ -189,6 +225,8 @@ def check_history():
 W = '{"type": "object", "properties": {"city": {"type": "string"}}}'
 P = json.loads(W)
 D = '{"name": "f", "description": "d", "parameters": ' + W + "}"
+WS = '{"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "required": ["city"]}'  # strict true
+DS = '{"name": "f", "description": "d", "parameters": ' + WS + "}"
 RECIPE = {  # case: (the request's function, its line in the prompt)
     "three": ({"name": "f", "description": "d", "parameters": P}, D),
     "strict_false": ({"name": "f", "description": "d", "parameters": P, "strict": False}, D),
@@ -199,14 +237,15 @@ RECIPE = {  # case: (the request's function, its line in the prompt)
     "null_description": ({"name": "f", "description": None, "parameters": P}, '{"name": "f", "description": "", "parameters": ' + W + "}"),
     "no_parameters": ({"name": "f", "description": "d"}, '{"name": "f", "description": "d", "parameters": {}}'),
     "null_parameters": ({"name": "f", "description": "d", "parameters": None}, '{"name": "f", "description": "d", "parameters": {}}'),
+    "strict_true": ({"name": "f", "description": "d", "parameters": P, "strict": True}, DS),
+    "strict_no_parameters": ({"name": "f", "description": "d", "strict": True},
+                             '{"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}, "additionalProperties": false, "required": []}}'),
     "name_only": ({"name": "f"}, '{"name": "f", "description": "", "parameters": {}}'),
     "keys_and_text": ({"name": "f", "description": 'a/b \\ "q"\n\t\x01 \u4e2d\u6587', "parameters": {"z": 1.0, "a": [True, None, 1e-05, {}, []], "type": "object"}},
                       '{"name": "f", "description": "a/b \\\\ \\"q\\"\\n\\t\\u0001 \u4e2d\u6587", "parameters": {"z": 1.0, "a": [true, null, 1e-05, {}, []], "type": "object"}}'),
 }
-# Not as the library, on purpose. strict true: it rewrites the parameters (every object closed, every property required); here they
-# are as sent. Long numbers: its JSON reader rounds a float of 16 or 17 digits and an integer past 64 bits; here they are as sent.
+# Not as the library, on purpose: its JSON reader rounds a float of 16 or 17 digits and an integer past 64 bits; here they are as sent.
 OURS = {
-    "strict_true": ({"name": "f", "description": "d", "parameters": P, "strict": True}, D),
     "long_float": ({"name": "f", "description": "d", "parameters": {"type": "object", "default": 96759732.47741477}},
                    '{"name": "f", "description": "d", "parameters": {"type": "object", "default": 96759732.47741477}}'),  # its: ...476
     "long_integer": ({"name": "f", "description": "d", "parameters": {"type": "object", "default": 18446744073709551616}},
@@ -214,10 +253,111 @@ OURS = {
 }
 
 
+# The parameters of a tool with "strict": true: what the library's json_schema.rs, compiled as it is, writes for them.
+OB = lambda props, **k: {"type": "object", "properties": props, **k}  # noqa: E731
+STRICT = {
+    "order_and_keywords": (
+        {"title": "T", "description": "o", "required": ["b", "a"], "$defs": {"x": {"type": "null"}}, "properties": {
+            "b": {"minLength": 1, "enum": ["x", "\u4e2d"], "format": "uuid", "pattern": "^a", "default": "x", "description": "s", "type": "string"},
+            "a": {"items": {"type": "integer", "multipleOf": 2, "maximum": 9, "minimum": -1, "default": 3, "const": 4, "enum": [1], "description": "i"},
+                  "minItems": 1, "description": "l", "type": "array"}}, "type": "object"},
+        '{"type": "object", "properties": {"b": {"type": "string", "description": "s", "pattern": "^a", "format": "uuid", "enum": ["x", "\u4e2d"]}, '
+        '"a": {"type": "array", "items": {"type": "integer", "description": "i", "const": 4, "default": 3, "minimum": -1, "maximum": 9, "multipleOf": 2}, '
+        '"description": "l"}}, "additionalProperties": false, "required": ["b", "a"], "description": "o"}'),
+    "nested": (
+        OB({"o": OB({"n": {"exclusiveMaximum": 1.5, "exclusiveMinimum": 0, "type": "number"}}, additionalProperties=False), "t": {"type": ["string", "null"], "enum": ["a"]},
+            "u": {"description": "u", "anyOf": [{"type": "boolean"}, OB({"z": {"type": "null", "description": None}})]}, "r": {"$ref": "#/$def/k", "description": "r"}},
+           **{"$def": {"k": OB({"q": {"type": "string"}})}, "required": None}),
+        '{"type": "object", "properties": {"o": {"type": "object", "properties": {"n": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1.5}}, '
+        '"additionalProperties": false, "required": ["n"]}, "t": {"type": ["string", "null"]}, "u": {"anyOf": [{"type": "boolean"}, {"type": "object", '
+        '"properties": {"z": {"type": "null"}}, "additionalProperties": false, "required": ["z"]}], "description": "u"}, "r": {"$ref": "#/$def/k"}}, '
+        '"additionalProperties": false, "required": ["o", "t", "u", "r"], "$def": {"k": {"type": "object", "properties": {"q": {"type": "string"}}, '
+        '"additionalProperties": false, "required": ["q"]}}}'),
+    "empty": ({"type": "object"}, '{"type": "object", "properties": {}, "additionalProperties": false, "required": []}'),
+}
+REFUSED = {  # case: (parameters the library refuses too, the place named)
+    "required_missing": (OB({"a": {"type": "string"}, "b": {"type": "string"}}, required=["a"]), "parameters.required"),
+    "required_unknown": (OB({"a": {"type": "string"}}, required=["z"]), "parameters.required"),
+    "required_twice": (OB({"a": {"type": "string"}}, required=["a", "a"]), "parameters.required"),
+    "additional_true": (OB({"o": OB({"a": {"type": "string"}}, additionalProperties=True)}), "parameters.properties.o.additionalProperties"),
+    "additional_schema": (OB({"a": {"type": "string"}}, additionalProperties={"type": "string"}), "parameters.additionalProperties"),
+    "inner_empty": (OB({"l": {"type": "array", "items": {"type": "object"}}}), "parameters.properties.l.items"),
+    "no_type": (OB({"a": {"description": "x"}}), "parameters.properties.a"),
+    "bad_type": (OB({"a": {"type": "date"}}), "parameters.properties.a"),
+    "type_list_object": (OB({"a": {"type": ["object", "null"]}}), "parameters.properties.a.type"),
+    "format": (OB({"a": {"type": "string", "format": "date-time"}}), "parameters.properties.a.format"),
+    "enum_number": (OB({"a": {"type": "string", "enum": ["x", 1]}}), "parameters.properties.a.enum"),
+    "integer_bound": (OB({"a": {"type": "integer", "minimum": 0.5}}), "parameters.properties.a.minimum"),
+    "no_items": (OB({"a": {"type": "array"}}), "parameters.properties.a"),
+    "any_of_ref": (OB({"a": {"anyOf": [{"type": "string"}, {"$ref": "#"}]}}), "parameters.properties.a.anyOf[1]"),
+    "not_an_object": ({"type": "string"}, "parameters"), "top_any_of": ({"anyOf": [OB({"a": {"type": "string"}})]}, "parameters"),
+    "empty_schema": ({}, "parameters"),
+}
+
+
 def tool_lines(encode, fns, mode="chat", **top):
     """The tools' lines in the prompt encode makes for a request with the functions fns."""
     text = encode([{**SYS, "tools": [{"type": "function", "function": f, **top} for f in fns]}, u("q")], mode)
     return text.split("### Available Tool Schemas\n\n")[1].split("\n\nYou MUST strictly follow")[0].split("\n")
+
+
+def check_strict():
+    """ "strict": true: the parameters as the library writes them, and a 400 that names the tool and the place where it refuses them,
+    on /v1/chat/completions and /v1/responses; /v1/messages does not read a tool's strict, as there. With tool_choice "none" no tool
+    is looked at, as there. A forced call is held to the
+    parameters in the prompt, so a keyword the library leaves out (minLength) is no 400 of ours."""
+    line = lambda w: '{"name": "f", "description": "d", "parameters": ' + w + "}"  # noqa: E731
+    fn = lambda p, **k: {"name": "f", "description": "d", "parameters": p, **k}  # noqa: E731
+    before = json.dumps(STRICT)
+    bad = [k for k, (p, w) in STRICT.items() for m in MODES if tool_lines(chat.encode, [fn(p, strict=True)], m) != [line(w)]]
+    say("strict.as_the_recipe", not bad and before == json.dumps(STRICT), f"{len(STRICT)} schemas; differ: {bad}")
+    got = {k: T.run(lambda: tool_lines(chat.encode, [fn(p, strict=True)])) for k, (p, _) in REFUSED.items()}
+    bad = {k: got[k] for k, (_, at) in REFUSED.items() if not (isinstance(got[k], str) and got[k].startswith(f"ValueError: tools.f.{at}: "))}
+    say("strict.refused", not bad, f"{len(REFUSED)} schemas, each named at its place; not: {bad}")
+    plain = [k for k, (p, _) in {**STRICT, **REFUSED}.items() for x in ({}, {"strict": False}, {"strict": None})
+             if tool_lines(chat.encode, [fn(p, **x)]) != [line(json.dumps(p, ensure_ascii=False))]]
+    say("strict.only_when_true", not plain, f"strict not given, false, null: as sent; differ: {plain}")
+    deep = {"type": "string"}
+    for _ in range(4000):
+        deep = {"type": "array", "items": deep}
+    r = T.run(lambda: C._tool({"function": fn(OB({"a": deep}), strict=True)}))
+    say("strict.too_deep", isinstance(r, str) and r.startswith("ValueError: tools.f.parameters"), f"{str(r)[:90]}")
+    d = standin()
+    with T.special_tokens(DS_SPECIALS, (1,)):
+        import serve
+        e, seen, held, real_enc, real_force = T.make_engine(d), [], [], serve.Engine.enc, serve.gen_opts.forced_tools
+        serve.Engine.enc = lambda self, msgs, think: (lambda t: (seen.append(t), t)[1])(real_enc(self, msgs, think))
+        serve.gen_opts.forced_tools = lambda tools, *a: (held.append(json.dumps(tools)), real_force(tools, *a))[1]
+        h = T.Http(e)
+
+        def ask(path, p, strict, choice=None):  # -> (status, the tool's line in the prompt, the error's text)
+            seen.clear()
+            f = {**fn(p), "strict": strict}
+            if path == "/v1/messages":
+                body = {"model": "m", "max_tokens": 4, "messages": [u("q")], "tools": [{"name": "f", "description": "d", "input_schema": p, "strict": strict}]}
+            elif path == "/v1/responses":
+                body = {"input": "q", "max_output_tokens": 16, "tools": [{"type": "function", **f}]}
+            else:
+                body = {"messages": [u("q")], "max_tokens": 4, "tools": [{"type": "function", "function": f}]}
+            c, r = h.post(path, {**body, **({"tool_choice": choice} if choice else {})})
+            return c, next((ln for ln in (seen[0] if seen else "").split("\n") if ln.startswith('{"name": "f"')), None), (r.get("error") or {}).get("message", "")
+        paths = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
+        try:
+            on, off = ({x: ask(x, P, s) for x in paths} for s in (True, False))
+            no = {x: ask(x, REFUSED["required_missing"][0], True) for x in paths}
+            none = {x: ask(x, REFUSED["required_missing"][0], True, "none") for x in paths[:2]}
+            more = OB({"city": {"type": "string", "minLength": 1}}, title="T", **{"$defs": {}})
+            forced = [h.post(paths[0], {"messages": [u("q")], "max_tokens": 4, "tool_choice": "required",
+                                        "tools": [{"type": "function", "function": fn(more, strict=s)}]})[0] for s in (True, False)]
+        finally:
+            serve.Engine.enc, serve.gen_opts.forced_tools = real_enc, real_force
+            h.close()
+    say("strict.endpoints", [on[x][:2] for x in paths] == [(200, DS), (200, DS), (200, D)] and all(off[x][:2] == (200, D) for x in paths), f"{on} {off}")
+    say("strict.endpoints_400", all(no[x][0] == 400 and "tools.f.parameters.required: " in no[x][2] for x in paths[:2])
+        and no["/v1/messages"][0] == 200, f"{no}")
+    say("strict.none_is_not_looked_at", all(none[x][:2] == (200, None) for x in none), f"tool_choice none, a tool the library refuses: {none}")
+    say("strict.forced_as_in_the_prompt", forced[0] == 200 and any(WS in x for x in held) and forced[1] == 400, f"{forced}; the same not strict: our 400 for minLength, as before")
+    caught("strict.not_rewritten", tool_lines(official, [fn(P)]) != [DS], "the parameters as sent")
 
 
 def check_tools():
@@ -248,7 +388,7 @@ def check_tools():
             r = [T.run(lambda: T.chat(e, {"messages": [u("q")], "tools": [tool_of(p)], "max_tokens": 4})) for p in (P, {"type": "object", "properties": 3})]
         finally:
             serve.Engine.enc = real_enc
-    say("tools.strict_still_checked", not isinstance(r[0], str) and D in seen[0] and '"strict"' not in seen[0] and isinstance(r[1], str) and r[1].startswith("SchemaError"),
+    say("tools.strict_still_checked", not isinstance(r[0], str) and DS in seen[0] and '"strict"' not in seen[0] and isinstance(r[1], str) and "tools.f.parameters" in r[1],
         f"strict true: not in the prompt; parameters that are no schema: {r[1][:60] if isinstance(r[1], str) else 'taken'}")
     # counter-examples: only "strict" left out, a namespace left out with the rest, the check given the tools as the prompt has them
     names = lambda fn: [k for k, (f, w) in RECIPE.items() if tool_lines(lambda m, mode: official([{**m[0], "tools": [fn(t) for t in m[0]["tools"]]}, *m[1:]], mode), [f]) != [w]]  # noqa: E731
@@ -256,7 +396,8 @@ def check_tools():
     caught("tools.only_strict_left_out", only and not names(C._tool), f"{only}")
     bare = [{"type": "function", "function": {k: v for k, v in C._tool({"function": {**f, "namespace": "ns"}})["function"].items() if k != "namespace"}}]
     caught("tools.namespace_left_out", '"ns::f"' not in official([{**SYS, "tools": bare}, u("q")], "chat"), "the name without it")
-    caught("tools.check_of_the_prompts_tools", not isinstance(T.run(lambda: serve.gen_opts.check_schemas([C._tool(tool_of({"type": "object", "properties": 3}))])), str), "not refused")
+    caught("tools.check_of_the_prompts_tools", not isinstance(T.run(lambda: serve.gen_opts.check_schemas([C._tool(tool_of(OB({"a": {"type": "string", "pattern": "("}})))])), str)
+           and isinstance(T.run(lambda: serve.gen_opts.check_schemas([tool_of(OB({"a": {"type": "string", "pattern": "("}}))])), str), "not refused")
 
 
 # ---- a growing completion's tool calls: each is given once it is whole, as the parser has it
@@ -335,7 +476,7 @@ def check_serve():
                for x in serve.ANTHROPIC_EFFORTS]
         levels = tuple(sorted(E.REASONING_EFFORT_MAPPINGS, key=serve.ANTHROPIC_EFFORTS.index))
         say("serve.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:max", "thinking:max"]
-            and serve.TEMPLATE_EFFORTS["deepseek_v41"][0] == levels, f"{got}; the encoding's levels {levels}")
+            and tuple(serve.model_registry.MODELS["deepseek_v41"]["efforts"]) == levels, f"{got}; the encoding's levels {levels}")
         check_resume(d)
         check_marks(d)
         check_streamer(d)
@@ -528,7 +669,7 @@ def check_reasoning():
 
 def main():
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
-        for fn in (check_efforts, check_parse, check_history, check_tools, check_stream, check_serve, check_stop_at_end, check_merge, check_reasoning):
+        for fn in (check_efforts, check_parts, check_parse, check_history, check_tools, check_strict, check_stream, check_serve, check_stop_at_end, check_merge, check_reasoning):
             r = T.run(fn)
             if isinstance(r, str):  # a check that could not run
                 say(fn.__name__, False, r)

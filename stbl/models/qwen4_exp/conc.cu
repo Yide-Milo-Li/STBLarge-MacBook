@@ -171,7 +171,7 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
         // nothing to read here (as qw_ng_read with the table in device memory)
     } else if (s.ng_ring.ur) {
         RowRing &rr = s.ng_ring;
-        row_reap(rr, -1);  // what is still in flight (a draft's early rows, a forward that threw) before the stage is written again
+        row_drop(rr);  // what is still in flight (a draft's early rows, a forward that threw) before the stage is written again
         unsigned tail = *rr.ur->sq_tail, queued = 0;
         for (size_t k = 0; k < items->size(); k++)
             queued += row_queue(rr, *(*items)[k].t, (*items)[k].row, (*items)[k].dst, 0, k, m->dio_align, tail);

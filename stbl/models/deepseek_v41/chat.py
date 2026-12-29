@@ -7,11 +7,14 @@ import os
 import sys
 import types
 
+import model_registry
 
-OTHER_MEDIA = ("video", "video_url", "audio", "audio_url", "input_audio")
+STRICT = model_registry._module("deepseek_v41", "strict")
 
 
-def _normalize_blocks(blocks):
+def _normalize_blocks(blocks, results):
+    """The blocks as encoding.py reads them; a ValueError for any other type, which it would write as "[Unsupported <type>]" (or
+    leave out). results: a tool_result is read here (in a user message, not inside another result)."""
     out = None
     for i, b in enumerate(blocks):
         if not isinstance(b, dict):
@@ -19,8 +22,6 @@ def _normalize_blocks(blocks):
                 out.append(b)
             continue
         t = b.get("type")
-        if t in OTHER_MEDIA:
-            raise ValueError(f"{t} parts: the server takes text and images on this model")
         nb = b
         if t == "image" and isinstance(b.get("image"), str) and not any(k in b for k in ("source", "url", "data")):
             nb = {**b, "url": b["image"]}
@@ -28,10 +29,15 @@ def _normalize_blocks(blocks):
             nb = {**b, "type": "image", "url": b["image"]}
         elif t is None and "image_url" in b:
             nb = {**b, "type": "image_url"}
-        elif t == "tool_result" and isinstance(b.get("content"), (list, tuple)):
-            inner = _normalize_blocks(b["content"])
-            if inner is not b["content"]:
-                nb = {**b, "content": inner}
+        elif t is None and isinstance(b.get("text"), str):
+            nb = {**b, "type": "text"}
+        elif t == "tool_result" and results:
+            if isinstance(b.get("content"), (list, tuple)):
+                inner = _normalize_blocks(b["content"], False)
+                if inner is not b["content"]:
+                    nb = {**b, "content": inner}
+        elif t not in ("text", "image", "image_url"):
+            raise ValueError(f"{t or 'untyped'} parts: the server takes text and images on this model")
         if nb is not b:
             if out is None:
                 out = list(blocks[:i])
@@ -42,7 +48,7 @@ def _normalize_blocks(blocks):
 
 
 def _normalize_media(msgs):
-    """Refuse video/audio parts and adapt {"type": "image", "image": ...} for encoding.py without mutating callers' dicts."""
+    """Refuse the parts that are not text, images or tool results and adapt {"type": "image", "image": ...} for encoding.py without mutating callers' dicts."""
     out = None
     for i, m in enumerate(msgs):
         if not isinstance(m, dict):
@@ -53,7 +59,7 @@ def _normalize_media(msgs):
         for key in ("content", "content_blocks"):
             v = m.get(key)
             if isinstance(v, (list, tuple)):
-                nv = _normalize_blocks(v)
+                nv = _normalize_blocks(v, m.get("role") == "user")
                 if nv is not v:
                     if nm is m:
                         nm = dict(m)
@@ -67,14 +73,24 @@ def _normalize_media(msgs):
     return msgs if out is None else out
 
 
+def held_tools(tools):
+    """The tools with a strict one's parameters rewritten (strict.py), as the prompt has them; the others as they are."""
+    f = lambda t: t["function"] if isinstance(t, dict) and isinstance(t.get("function"), dict) else {}  # noqa: E731
+    return [{**t, "function": {**f(t), "parameters": STRICT.parameters(f(t).get("name"), f(t).get("parameters"))}} if f(t).get("strict") is True else t
+            for t in tools]
+
+
 def _tool(tool):
     """A request's tool as deepseek-recipe, the conversion library DeepSeek publishes, writes one in the prompt: its name, description
-    and parameters, in this order; "" for no description, {} for no parameters; no other field (a client's "strict", say). A
-    "namespace" stays: encoding.py reads it into the name and the description, and does not write it."""
+    and parameters, in this order; "" for no description, {} for no parameters; no other field. "strict" is not written either; with
+    "strict": true the parameters are rewritten (strict.py; a ValueError for those it refuses). A "namespace" stays: encoding.py
+    reads it into the name and the description, and does not write it."""
     f = tool.get("function") if isinstance(tool, dict) else None
     if not isinstance(f, dict):
         return tool
     desc, params = f.get("description"), f.get("parameters")
+    if f.get("strict") is True:
+        params = STRICT.parameters(f["name"], params)
     return {**tool, "function": {"name": f["name"], "description": "" if desc is None else desc, "parameters": {} if params is None else params,
                                  **({"namespace": f["namespace"]} if "namespace" in f else {})}}
 
@@ -153,6 +169,8 @@ class Chat:
         if eff is not None and not (isinstance(eff, int) and 1 <= eff <= 100 or eff in levels):
             raise ValueError(f"reasoning_effort {eff!r}: {', '.join(levels)} or an integer from 1 to 100")
         return mode, eff
+
+    held_tools = staticmethod(held_tools)
 
     def encode(self, msgs, thinking_mode="chat"):
         mode, eff = self._mode(thinking_mode)

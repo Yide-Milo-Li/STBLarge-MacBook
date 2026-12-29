@@ -289,12 +289,20 @@ def save(eng, sess, base, record):
     return n, nbytes
 
 
+def said(e):
+    """An error of load's in words."""
+    if isinstance(e, OSError):
+        return e.strerror or str(e)
+    return str(e) if isinstance(e, ValueError) else f"its .json is damaged ({type(e).__name__}: {e})"
+
+
 def load(eng, base, Session, sid):
     """(record, session or None, why not): the saved record; with its state readable by this engine, a Session `sid` holding it and
     its checkpoint (put in eng's store: the conversation goes on from there). A checkpoint that cannot be read is left out (why:
     what is missing). When the two do not fit in the memory free now, the checkpoint alone is read: the smaller one, and one that
     every next prompt that keeps the history starts with, where the whole state can turn out to be of no use; the last answer is
-    then prefilled again. OSError / ValueError when there is no such save or it is not one."""
+    then prefilled again. OSError / ValueError when there is no such save or it is not one, TypeError, KeyError and the like
+    (serve.SHAPE_ERRORS) when a part of its record is missing or of another type."""
     with open(base + ".json") as f:
         data = json.load(f)
     if data.get("format") != FORMAT:
@@ -310,6 +318,10 @@ def load(eng, base, Session, sid):
     if data.get("fp") != getattr(eng, "fp", None):
         return data, None, "saved with other weights or engine switches"
     path, n, ck = base + ".state", ses["state_bytes"], ses.get("ckpt")
+    for x in (ses, ck) if ck else (ses,):  # what list() and array() would take, and the engine not
+        for k, v in (("hist", x["hist"]), ("pending", ses["pending"]), ("imgs", x.get("imgs", []))):
+            if not isinstance(v, list) or k != "imgs" and any(type(t) is not int for t in v):
+                raise TypeError(f"{k!r} is not a list" + " of token ids" * (k != "imgs"))
     size = os.path.getsize(path) if os.path.isfile(path) else -1
     if size < n or not ck and size != n:
         return data, None, "its state file is missing or of another size"

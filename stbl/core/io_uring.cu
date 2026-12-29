@@ -269,6 +269,10 @@ bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st)
 struct UrWait {
     std::atomic<int> left{0};
     std::atomic<bool> ok{true};
+    // left by an exception with pieces still queued or in flight: the reader thread counts them down here, in the caller's frame
+    ~UrWait() {
+        while (left.load()) std::this_thread::yield();
+    }
 };
 
 void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w, const std::vector<std::atomic<int> *> *per = nullptr,
@@ -315,7 +319,10 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     };
     std::vector<std::thread> pool;
     const int n = (int)std::min(m->rstage.size(), ps.size());
-    for (int w = 1; w < n; w++) pool.emplace_back(work, w);
+    try {
+        for (int w = 1; w < n; w++) pool.emplace_back(work, w);
+    } catch (const std::system_error &) {  // (a limit on threads: the ones that started and this one do all of the reads)
+    }
     work(0);
     for (auto &t : pool) t.join();
     if (!ok) throw std::runtime_error("expert read failed");

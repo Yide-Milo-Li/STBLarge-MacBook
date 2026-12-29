@@ -61,7 +61,7 @@ POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on t
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / image / tool_use / tool_result blocks, tools, thinking,
 tool_choice, stop_sequences, temperature / top_p / top_k, output_config format (or output_format) json_schema and effort (as
-the template's level: TEMPLATE_EFFORTS), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
+the template's level: template_effort), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
 mirostat, structured outputs, ...; chat's response_format and reasoning_effort) and /v1/messages/count_tokens go through the
 same chat path; chat's max_completion_tokens is the output limit when max_tokens is not given. The keys of other APIs with a
 field here (stop, chat_template_kwargs, thinking_budget, parallel_tool_calls), log probabilities and n above 1 are a 400 that
@@ -90,7 +90,8 @@ POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
 or vLLM's "prompt" / "messages"), POST /v1/stbl/drop {"conversation_id"}. With --server-dev-mode, for tests, not on a server
 others can reach (without it: a 404, as any path that is not there): GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id",
-"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py).
+"ids", "max_tokens", "new"} feeds token ids as a turn (the same turn loop as bench_suite.py): "new" starts the conversation, without
+it a conversation_id whose engine state is not there is a 404.
 The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
 "listening on" is logged once it is ready. --api-key KEY: every endpoint but /health wants "Authorization: Bearer KEY"
 (or "x-api-key: KEY", as Anthropic clients send). Binds 127.0.0.1 unless --host says otherwise.
@@ -270,7 +271,7 @@ class Session:
     (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
     ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
     (vision_serve.py). disk, ckpt_disk: (path, bytes) of its state and of its checkpoint on disk (--session-disk-gib; state, ckpt
-    None then), else None."""
+    None then), else None. ckpt_shared: ckpt may be another Session's too (Engine.lose): not to be written over."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
@@ -278,6 +279,7 @@ class Session:
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = self.ckpt_disk = None
+        self.ckpt_shared = False
         self.prefix_s = 0.0  # the seconds Engine.start fed its system prompt in (a new prefix snapshot)
         self.ckpt_wait = 0.0  # of the last turn's checkpoint_s, the wait for other requests (Engine.waited)
 
@@ -335,9 +337,9 @@ class Sessions:
                     best, n_best, at = s, n, mk
         return best, at
 
-    def stored_bytes(self):
-        return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
-                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
+    def stored_bytes(self):  # (each state read once: with --parallel another request can let go of it meanwhile)
+        return (sum(b.nbytes for s in self.items.values() if (b := s.state) is not None)
+                + sum(b.nbytes for s in self.items.values() if (b := s.ckpt) is not None) + sum(p.nbytes for p in self.prefixes.values())
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
     def to_disk(self, old, keep, room):
@@ -636,14 +638,23 @@ class TopRow:
         return self.v[t]
 
 
+ANY = object()  # a Constraint's state from which any token is allowed (a tool call was opened)
+
+
 class Constraint:
     """A response_format's Grammar (json_constraint.py) over tokens: allowed(state, t), next(state, t). The state is None
     while the model reasons (thinking mode: the grammar starts after the end-of-thinking token, as vLLM's reasoning parser
-    has it); `state` is the one after the tokens kept so far."""
+    has it); `state` is the one after the tokens kept so far.
+    opens (the string the model's tool calls open with; None: no tools): the reply is the grammar's, or it opens with this string
+    and is free from there on (where the model picks that string by itself: Choice.pick). While it may still open so, the state is
+    (the grammar's, the text so far); `begin`: the first one. Where the tokenizer has the string as one token, only that token
+    opens a call: a reply that begins with another tag is held to the grammar from its "<" on."""
 
-    def __init__(self, grammar, tok, eos_ids, think_end=None):
-        self.g, self.tok, self.eos, self.think_end = grammar, tok, eos_ids, think_end
-        self.state = None if think_end is not None else grammar.start
+    def __init__(self, grammar, tok, eos_ids, think_end=None, opens=None):
+        self.g, self.tok, self.eos, self.think_end, self.opens = grammar, tok, eos_ids, think_end, opens and opens.encode()
+        self.whole = bool(opens) and len(tok.encode(opens.lstrip(), add_special_tokens=False)) == 1
+        self.begin = (grammar.start, b"") if opens else grammar.start
+        self.state = None if think_end is not None else self.begin
         self.bytes = {}
 
     def tb(self, t):
@@ -651,9 +662,25 @@ class Constraint:
             self.bytes[t] = json_constraint.token_bytes(self.tok, t)
         return self.bytes[t]
 
+    def opening(self, state, t):
+        """The state after token t from one where the reply may still open a tool call (falsy: t is not allowed)."""
+        b = self.tb(t)
+        js, text = b and state[0] and self.g.advance(state[0], b), state[1] + (self.tok.decode([t]).encode() if b is None else b)
+        rest, mark = text.lstrip(), self.opens.lstrip()
+        if not rest:
+            return (js, text) if js or self.opens.startswith(text) else None
+        if text[:-len(rest)].endswith(self.opens[:-len(mark)]):  # (the line breaks the string begins with)
+            if rest.startswith(mark):
+                return ANY
+            if mark.startswith(rest) and not self.whole:
+                return None, text
+        return js
+
     def allowed(self, state, t):
-        if state is None:
+        if state is None or state is ANY:
             return True
+        if isinstance(state, tuple):
+            return t not in self.eos and bool(self.opening(state, t))
         if t in self.eos:
             return self.g.done(state)
         b = self.tb(t)
@@ -661,8 +688,10 @@ class Constraint:
 
     def next(self, state, t):
         if state is None:
-            return self.g.start if t == self.think_end else None
-        return state if t in self.eos else self.g.advance(state, self.tb(t))
+            return self.begin if t == self.think_end else None
+        if state is ANY or t in self.eos:
+            return state
+        return self.opening(state, t) if isinstance(state, tuple) else self.g.advance(state, self.tb(t))
 
 
 class Choice:
@@ -695,9 +724,13 @@ class Choice:
         return rows, [int(np.argmax(r)) for r in rows]
 
     def pick(self, logits, t, greedy, state=None):
-        if self.cons is None or state is None:
+        if self.cons is None or state is None or state is ANY:
             return self.s.pick(logits, t) if self.s else greedy
         ok = lambda x: self.cons.allowed(state, x)  # noqa: E731
+        if isinstance(state, tuple):  # a tool call may open here: when it is what is picked freely, else the grammar's token
+            if ok(own := self.s.pick(logits, t) if self.s else greedy):
+                return own
+            state = state[0] or state
         if self.s is None:  # greedy among the allowed: the engine's token when allowed, else the next best allowed
             if ok(greedy):
                 return greedy
@@ -1009,7 +1042,8 @@ class Engine:
         self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
         self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
-        os.environ.setdefault("STBL_DSPARK", "1")
+        run.use_draft(CKPT)
+        run.use_fast_prefill(CKPT)
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
         vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
@@ -1063,6 +1097,7 @@ class Engine:
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
         self.mid_keeps = keeps_mid_system(self.E)
+        self.said_no_levels = False                                                  # with_levels()
         self.max_images = getattr(a, "max_images", None)                             # images_of(): None, no bound
         self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
@@ -1125,10 +1160,21 @@ class Engine:
     def pos(self):
         return self.lib.stbl_pos(self.m)
 
-    def save_state(self):
-        t0 = time.time()
+    def save_state(self, sess=None):
+        """The engine's state, in new memory. sess: as its next checkpoint, its last one let go of: in that one's block of memory when
+        it fits there and fills half of it, else in a new block of twice its size, so that the next ones fit too (only the part
+        written takes memory), or of just its size when twice is not to be had (that one is not written over)."""
+        t0, room = time.time(), None
+        if sess is not None:  # let go of first: a save that fails leaves no checkpoint. base: the block (none for one read from a file)
+            room, sess.ckpt, sess.ckpt_shared = None if sess.ckpt_shared else getattr(sess.ckpt, "base", None), None, False
         n = self.lib.stbl_state_size(self.m)
-        buf = np.empty(n, np.uint8)
+        if sess is not None and (room is None or not n <= room.nbytes <= 2 * n):
+            room = None  # gone before the new one is taken
+            try:
+                room = np.empty(2 * n, np.uint8)
+            except MemoryError:
+                pass
+        buf = np.empty(n, np.uint8) if room is None else room[:n]
         self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))
         self.counters["state_save_s"] += time.time() - t0
         self.counters["saves"] += 1
@@ -1190,6 +1236,21 @@ class Engine:
             return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
+
+    def prefill_rows(self, ids, k, alive):
+        """Prefill ids but the last, 8 at a time with every position's logits (stbl_step_n: the state is prefill's, bit for bit):
+        Choice.lp's entry of each token after the first, given those before it. Stops early once alive() says the client left."""
+        rec, nx = Choice(None, k), (ctypes.c_int * 8)()
+        for i in range(0, len(ids) - 1, 8):
+            if not alive():
+                break
+            toks = ids[i:min(i + 8, len(ids) - 1)]
+            buf = np.empty((len(toks), self.vocab), np.float32)
+            self.check(self.lib.stbl_step_n(self.m, (ctypes.c_int * len(toks))(*toks), len(toks), buf.ctypes.data, nx))
+            self.check(self.lib.stbl_rollback(self.m, len(toks)))  # all of them are kept
+            for j in range(len(toks)):
+                rec.record(buf[j], ids[i + j + 1])
+        return rec.lp
 
     def round_start(self):
         """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
@@ -1360,7 +1421,7 @@ class Engine:
         if sess.ckpt is not None or file or sess.marks:
             kept = self.store.put(Session(sess.sid))
             kept.ckpt, kept.ckpt_ids, kept.ckpt_imgs, kept.marks = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs, sess.marks
-            kept.ckpt_disk = file
+            kept.ckpt_disk, kept.ckpt_shared, sess.ckpt_shared = file, True, True  # (a request may still go on with sess)
 
     def park(self, to=None, at_checkpoint=False):
         """The current sequence saved to its session, so that another can have the engine: session `to`, at_checkpoint as in switch_to
@@ -1599,8 +1660,8 @@ class Engine:
                     prev, t1, w1, ids_c = c, time.time(), self.waited(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
-                        sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
-                        sess.ckpt = self.save_state()
+                        sess.ckpt_ids, sess.ckpt_imgs = ids_c, imgs_c
+                        sess.ckpt = self.save_state(sess)
                     else:
                         buf = self.save_state()
                         sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf, imgs_c)], key=lambda mk: len(mk[0]))
@@ -1617,9 +1678,9 @@ class Engine:
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
                 t1, w1 = time.time(), self.waited()
-                sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt_ids = sess.hist[:pos0] + array("i", feed[:ckpt_at])
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
-                sess.ckpt = self.save_state()
+                sess.ckpt = self.save_state(sess)
                 self.trim()
                 ck_s, sess.ckpt_wait = time.time() - t1, self.waited() - w1
                 out = [prefill(feed[ckpt_at:])]
@@ -1829,12 +1890,28 @@ class Engine:
             return None
         return self.E.answer_open or (self.E.thinking_end if self.E.thinks(think) else "")
 
+    @staticmethod
+    def reply_think(req, think):
+        """The thinking mode the reply is read in: think, or none where it goes on with the last message (its thinking is closed)."""
+        return "chat" if req.get("continue_final_message") else think
+
     def stopper_of(self, req, think):
         """A chat request's Stopper."""
         return Stopper.of(req, self.tok, self.stops_after(req, think))
 
     def think_of(self, req):
-        return think_mode(req, self.default_kwargs)
+        return self.with_levels(think_mode(req, self.default_kwargs))
+
+    def with_levels(self, think):
+        """thinking_mode think; on a model without reasoning efforts (its model.json lists no "efforts") without the level, so thinking
+        stays on, said once."""
+        mode, _, effort = think.partition(":")
+        if not effort or model_registry.MODELS[self.E.model_type].get("efforts"):
+            return think
+        if not self.said_no_levels:
+            self.said_no_levels = True
+            log(f"this model has no reasoning efforts: {effort!r} is read as thinking on, without a level")
+        return mode
 
     def sampler_of(self, req, choice=0):
         """The request's Sampler (None: greedy), its sampling keys over the server's --override-generation-config."""
@@ -1875,20 +1952,24 @@ class Engine:
         with self.ids_lock:
             return fn(*a)
 
-    def msgs_ids(self, M, think, text):
-        """The ids of the prompt for messages M (text: its rendering): the model's own encoder's where it makes them, else
-        text tokenized."""
-        return self.native(self.E.encode_ids, M, think) if self.E.native_ids else self.tok.encode(text)
+    def rendered(self, M, think, cont):
+        """The prompt's text for messages M; cont (continue_final_message): up to the end of the last message, without the token
+        that ends the turn (a template that writes none: all of it)."""
+        text, end = self.enc(M, think), self.E.eos_token
+        return text.rstrip("\n").removesuffix(end) if cont and text.rstrip("\n").endswith(end) else text
+
+    def msgs_ids(self, M, think, text, cont):
+        """The ids of the prompt for messages M (text: rendered's): the model's own encoder's where it makes them, else text
+        tokenized."""
+        return self.native_prompt(M, think, cont) if self.E.native_ids else self.tok.encode(text)
 
     def native_prompt(self, M, think, cont):
         """The ids of the prompt for messages M from the model's own encoder; cont (continue_final_message): up to its last
-        end-of-turn token, as the text is cut."""
+        end-of-turn token, as the text is cut (rendered)."""
         ids = self.native(self.E.encode_ids, M, think)
         if cont:
             e = self.tok.encode(self.E.eos_token, add_special_tokens=False)
-            i = max((j for j in range(len(ids) - len(e) + 1) if ids[j:j + len(e)] == e), default=-1)
-            if i < 0:
-                raise ValueError("continue_final_message: the last message must be the assistant's")
+            i = max((j for j in range(len(ids) - len(e) + 1) if ids[j:j + len(e)] == e), default=len(ids))
             ids = ids[:i]
         return ids
 
@@ -1900,6 +1981,7 @@ class Engine:
         try:
             msgs = [{k: v for k, v in m.items() if k not in INTERNAL_KEYS} if isinstance(m, dict) and not INTERNAL_KEYS.isdisjoint(m)
                     else m for m in msgs]  # a client's message carries none of serve's own keys
+            msgs = [one_reasoning(m) for m in msgs]
             if not self.dev_keeps:
                 msgs = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in msgs]
             return place_system(msgs, self.mid_system, self.mid_keeps)
@@ -1949,7 +2031,7 @@ class Engine:
         besides feeding tokens (the prompt's template and tokens, finding the sequence it goes on from and its state, the
         checkpoint, st["checkpoint_s"]; not the wait for other requests), and st["prefill_s"], the seconds the
         st["prefill_tokens"] tokens took (prefilled)."""
-        t_in, w_in = time.time(), self.waited()
+        t_in, w_in, req = time.time(), self.waited(), continued(req)
         msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
         cap = self.cap_of(req)
@@ -1961,13 +2043,15 @@ class Engine:
             if gram:
                 raise ValueError("structured outputs (choice, regex, grammar, json) do not go with response_format")
             gram = so
-        gen_opts.check_schemas(tools)
-        forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
+        held = self.E.held_tools(prompt_tools(req))  # what a call is held to; with "none" there is none, and no tool is looked at
+        gen_opts.check_schemas(held)
+        forced = gen_opts.forced_tools(held, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         if forced:  # the reply is JSON for the calls
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
             gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
-        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(think) else None) if gram else None
+        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(self.reply_think(req, think)) else None,
+                          getattr(self.E.tools, "opens", None) if held and not forced and getattr(gram, "json", False) else None) if gram else None
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
@@ -1979,25 +2063,20 @@ class Engine:
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
         imgs = self.images_of(M)  # before the template renders them: a model without images refuses them all alike
-        ids, how, text = None, None, self.enc(M, think)
-        cont, nat = bool(req.get("continue_final_message")), self.E.native_ids
-        if cont:  # vLLM's: the last (assistant) message is the start of the reply, continued
-            i = text.rfind(self.E.eos_token)
-            if not msgs or msgs[-1].get("role") != "assistant" or i < 0:
-                raise ValueError("continue_final_message: the last message must be the assistant's")
-            text = text[:i]
+        cont, nat = req["continue_final_message"], self.E.native_ids  # vLLM's: the last (assistant) message is the start of the reply
+        ids, how, text = None, None, self.rendered(M, think, cont)
         on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         self.check_text(text, ctx=not on)
         # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
-        full = self.expand(self.native_prompt(M, think, cont) if nat else self.tok.encode(text), imgs)
+        full = self.expand(self.msgs_ids(M, think, text, cont), imgs)
         shift = None
         if on and len(full) + (cap or 0) > self.max_len():
             msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
             if shift:
                 M, off = self.with_tools(msgs, tools)
-                text = self.enc(M, think)
+                text = self.rendered(M, think, cont)
                 imgs = self.images_of(M)
-                full = self.expand(self.native_prompt(M, think, cont) if nat else self.tok.encode(text), imgs)
+                full = self.expand(self.msgs_ids(M, think, text, cont), imgs)
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         spans = self.vis.spans(full, imgs) if imgs else []
@@ -2039,7 +2118,7 @@ class Engine:
                 marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at, imgs)
         self.last_sid = sess.sid
         self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
-        B = gen_opts.think_budget_of(req, self.think_budget) if self.E.thinks(think) else None
+        B = gen_opts.think_budget_of(req, self.think_budget) if self.E.thinks(self.reply_think(req, think)) else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
         new = [x for x in spans if x[0] >= len(sess.hist)]  # the images this turn feeds
         if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
@@ -2069,7 +2148,7 @@ class Engine:
             st.update(stopped=None, think_budget={**info, "closed": False})
             return out, st
         if ch is not None and ch.cons is not None:
-            ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
+            ch.cons.state = ch.cons.begin  # the end of the thinking is in: a response_format starts here
         if stopper and stopper.after == self.E.thinking_end:  # (not a marker the model is still to open its answer with)
             stopper.answer()
         head = out + close
@@ -2078,11 +2157,12 @@ class Engine:
                    gen_tokens=len(head) + len(out2), think_budget=info)
         return head + out2, st2
 
-    def parse(self, out, think, tools=None, calls=True, stop=None, after=None):
+    def parse(self, out, think, tools=None, calls=True, stop=None, after=None, goes_on=False):
         """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
         no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string (the first from
         answer_at on; after: stops_after's), or without that stop token. The reasoning is text up to the end of the thinking, whatever
-        it says: a marker of the format in it is not read as one. What a call is and what is left of one that was cut:
+        it says: a marker of the format in it is not read as one. goes_on: the text goes on with the last message, and keeps the
+        white space it starts with. What a call is and what is left of one that was cut:
         tool_calls.read."""
         E, seen = self.E, None
         text, ended = said(self.tok, self.eos_ids, out, (stop,) if isinstance(stop, int) else ())
@@ -2091,13 +2171,14 @@ class Engine:
         own, thinks, given = E.stream_parts(text + E.eos_token, think) is not None, E.thinks(think), None
         if not own and E.thinking_end in text:  # the reasoning as the model's own parser gives it (its white space)
             try:
-                given = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)["reasoning_content"]
-                thinks = True  # (a thinking the model closed with thinking off is one to its parser too)
+                m = E.parse(text[:text.index(E.thinking_end)] + E.thinking_end + E.eos_token, think)
+                if thinks or E.thinking_end not in (m["content"] or ""):  # (with thinking off: when the model's parser takes it for the end of one)
+                    given, thinks = m["reasoning_content"], True
             except Exception:  # noqa: BLE001  (DeepSeek's refuses a marker in the reasoning)
                 pass
         r, _, parts = sections(E, text, "ended" if ended and seen is None else "cut", think, thinks, tools, calls, seen)
         content, r = "".join(v for k, v in parts if k == "content"), r if given is None else given
-        if E.trims:
+        if E.trims and not goes_on:
             content, r = content.strip(), r.strip()
         found = [v for k, v in parts if k == "tool_calls"]
         return {"role": "assistant", "content": content, "reasoning_content": r,
@@ -2413,6 +2494,13 @@ def tool_results(blocks, calls, images=False):
     return out + ([{"role": "user", "content": rest}] if rest else [])
 
 
+def has_pdf(c):
+    """Whether an Anthropic message's content has a PDF document block, in a tool_result too."""
+    return isinstance(c, list) and any(isinstance(b, dict) and (
+        b.get("type") == "document" and isinstance(b.get("source"), dict) and b["source"].get("media_type") == "application/pdf"
+        or b.get("type") == "tool_result" and has_pdf(b.get("content"))) for b in c)
+
+
 def from_anthropic(req, images=False):
     """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
     try:
@@ -2428,6 +2516,8 @@ def anthropic_messages(req, images=False):
     and tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
+    if any(has_pdf(m.get("content")) for m in req["messages"]):  # (a client that knows the API's own words sends the PDF no more)
+        raise ValueError("document parts: the server takes text and images, not files. The PDF specified was not valid for this server.")
     if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
         raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
     msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
@@ -2456,12 +2546,15 @@ def anthropic_messages(req, images=False):
         if calls:
             a["tool_calls"] = calls
         msgs.append(a)
-    for t in req.get("tools") or []:  # (a tool without input_schema is one Anthropic's servers run: skipped)
+    for t in req.get("tools") or []:  # (a tool without input_schema is one Anthropic's servers run: skipped, beside others)
         if isinstance(t, dict) and t.get("type") == "function" and "function" in t:
             raise ValueError(f"tools: {json.dumps(t)[:80]} is chat's form; /v1/messages takes a tool as {{\"name\", \"description\", "
                              '"input_schema"}')
     tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["input_schema"]}}
              for t in req.get("tools") or [] if "input_schema" in t]
+    if req.get("tools") and not tools:  # with none of them left the model would answer as if it had used one
+        raise ValueError(f"tools: {', '.join(str(t.get('type') or t.get('name')) for t in req['tools'])} not supported: this server runs no tools "
+                         "itself (web search, web fetch, ...); give tools with an input_schema, which the client runs")
     return msgs, tools or None
 
 
@@ -2506,28 +2599,16 @@ RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of
                 "its state file does not match its checksum": ": save it again"}
 
 
-ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.effort, lowest first
-# The reasoning efforts each model's chat template takes (models/<type>/chat.py), lowest first, and the engine's thinking_mode
-# that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
-# has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
-# Hunyuan low, medium -> high, xhigh -> max, DeepSeek-V4.1 medium -> high, xhigh -> max (its encoding's named levels; it also takes
-# 1 to 100), Qwen4-35B-A3B medium -> high, max -> xhigh, Inkling 2 Small each to its own (its template has all five). A model not
-# here has no levels: the effort changes nothing there.
-# Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
-TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
-                    "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
-                    "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}"),
-                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}"),
-                    "mistral_large5": (("low", "high", "max"), "thinking:{}")}  # NemoChonk-Nano: its tekken.json's levels
+ANTHROPIC_EFFORTS = model_registry.EFFORTS  # output_config.effort, lowest first
 
 
 def template_effort(model_type, effort):
-    """The thinking_mode of Anthropic's output_config.effort on model_type (TEMPLATE_EFFORTS); None when it has no levels."""
-    levels, form = TEMPLATE_EFFORTS.get(model_type, ((), ""))
-    if not levels:
-        return None
+    """The thinking_mode of Anthropic's output_config.effort on model_type: the level of that name that its chat template takes (its
+    model.json's "efforts"), else the next higher one, else its highest; None when it has no levels. Whether the turn then thinks is
+    the model's chat.py's to say (Format.thinks), as for every thinking_mode."""
+    levels = model_registry.MODELS[model_type].get("efforts")
     r = ANTHROPIC_EFFORTS.index
-    return form.format(next((lv for lv in levels if r(lv) >= r(effort)), levels[-1]))
+    return "thinking:" + next((lv for lv in levels if r(lv) >= r(effort)), levels[-1]) if levels else None
 
 
 def anthropic_request(eng, req):
@@ -2553,11 +2634,11 @@ def anthropic_request(eng, req):
     if not eng.E.thinks(think) or think.startswith("thinking:") and (eff or aeff is None):
         return opts, think  # no thinking, or its effort already set (reasoning_effort, the server's default)
     if eff:
-        return opts, f"thinking:{eff}"
+        return opts, eng.with_levels(f"thinking:{eff}")
     if aeff is not None:
-        return opts, template_effort(eng.E.model_type, aeff) or think
+        return opts, template_effort(eng.E.model_type, aeff) or eng.with_levels(f"thinking:{aeff}")
     d = eng.default_kwargs.get("reasoning_effort")
-    return opts, f"thinking:{d}" if d and think == "thinking" else think
+    return opts, eng.with_levels(f"thinking:{d}") if d and think == "thinking" else think
 
 
 def anthropic_format(req):
@@ -2615,23 +2696,65 @@ def defaults_arg(keys):
     return parse
 
 
+def blank(c):
+    """Whether a message's content or reasoning says nothing: none, white space, or a list of such text parts."""
+    return c is None or isinstance(c, str) and not c.strip() or isinstance(c, list) and all(
+        isinstance(p, dict) and p.get("type") in (None, "text") and isinstance(p.get("text"), str) and not p["text"].strip() for p in c)
+
+
+def continued(req):
+    """A chat request with its continue_final_message said, true or false. Not given: true when the last message is the assistant's
+    (its role alone says so) and calls no tool, and with "prefix": true on it (DeepSeek's), as if it were given. Such a last message
+    that is empty is left out, and the reply is a new one. false: the request as it is."""
+    given, msgs = req.get("continue_final_message"), req["messages"]
+    if given is not None and not given:
+        return req
+    role = lambda m: m.get("role") if isinstance(m, dict) else None  # noqa: E731
+    n = len(msgs)
+    while n > 1 and role(msgs[n - 1]) == "assistant" and not msgs[n - 1].get("tool_calls") and all(blank(msgs[n - 1].get(k)) for k in ("content", "reasoning_content", "reasoning")):
+        n -= 1
+    last = msgs[n - 1] if msgs else None
+    mine = role(last) == "assistant"
+    if not mine and n == len(msgs) and (given or isinstance(last, dict) and last.get("prefix") is True):
+        raise ValueError("continue_final_message: the last message must be the assistant's")
+    return {**req, "messages": msgs[:n], "continue_final_message": mine and bool(given or not last.get("tool_calls"))}
+
+
 def think_mode(req, default_kwargs):
-    """The engine's thinking_mode for a request: its own "thinking_mode"; else enable_thinking and reasoning_effort from the
-    server's --default-chat-template-kwargs, then the request's top-level reasoning_effort, then its chat_template_kwargs
-    (each over the one before, as vLLM merges them for the chat template, where an effort without enable_thinking means
-    thinking); with neither, "chat" (no thinking)."""
+    """The engine's thinking_mode for a request: its own "thinking_mode"; else whether it thinks and its effort, each from the
+    first of these that says it:
+      whether  chat_template_kwargs' enable_thinking, its thinking; thinking.type (DeepSeek's: enabled, adaptive, disabled);
+               reasoning.enabled (OpenRouter's); reasoning.effort "none": no; an effort the request gives:
+               yes; the server's enable_thinking (--default-chat-template-kwargs); an effort of the server's: yes; else no
+      effort   chat_template_kwargs' reasoning_effort, thinking.effort, reasoning.effort, reasoning_effort, the server's"""
     if req.get("thinking_mode"):
         return req["thinking_mode"]
     kw = req.get("chat_template_kwargs") or {}
     if not isinstance(kw, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    kw = {**default_kwargs, **({"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else {}), **kw}
-    et, effort = kw.get("enable_thinking"), kw.get("reasoning_effort")
-    if et is not None and not isinstance(et, bool):
-        raise ValueError(f"chat_template_kwargs.enable_thinking must be true or false, got {et!r}")
-    if effort is not None and not isinstance(effort, str):
-        raise ValueError(f"reasoning_effort must be a string, got {effort!r}")
-    if et is False or (et is None and effort is None):
+    th, rs = (req.get(k) if req.get(k) is not None else {} for k in ("thinking", "reasoning"))
+    for k, v in (("thinking", th), ("reasoning", rs)):
+        if not isinstance(v, dict):
+            raise ValueError(f"{k} must be an object")
+    if th.get("type") not in (None, "enabled", "adaptive", "disabled"):
+        raise ValueError(f"thinking.type {th['type']!r}: enabled, adaptive or disabled")
+    base = {k: v for k, v in default_kwargs.items() if k not in kw}  # (one the request gives as null is not the server's)
+    off = rs.get("effort") == "none"
+    ons = (("chat_template_kwargs.enable_thinking", kw.get("enable_thinking")), ("chat_template_kwargs.thinking", kw.get("thinking")),
+           ("thinking.type", None if th.get("type") is None else th["type"] != "disabled"), ("reasoning.enabled", rs.get("enabled")),
+           ("reasoning.effort", False if off else None))
+    efforts = (("chat_template_kwargs.reasoning_effort", kw.get("reasoning_effort")), ("thinking.effort", th.get("effort")),
+               ("reasoning.effort", None if off else rs.get("effort")), ("reasoning_effort", req.get("reasoning_effort") or None),
+               ("reasoning_effort", base.get("reasoning_effort")))
+    ons += (("an effort", True if any(v is not None for _, v in efforts[:-1]) else None), ("enable_thinking", base.get("enable_thinking")))
+    for k, v in ons:
+        if v is not None and not isinstance(v, bool):
+            raise ValueError(f"{k} must be true or false, got {v!r}")
+    for k, v in efforts:
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"{k} must be a string, got {v!r}")
+    effort = next((v for _, v in efforts if v is not None), None)
+    if not next((v for _, v in ons if v is not None), effort is not None):
         return "chat"
     return "thinking" + (f":{effort}" if effort else "")
 
@@ -2680,20 +2803,30 @@ def logprobs_of(req):
 
 
 def logprob_entries(tok, lp):
-    """OpenAI's chat logprobs "content" entries of Choice.lp (a log probability of -inf as vLLM gives it, -9999.0)."""
+    """OpenAI's chat logprobs "content" entries of Choice.lp (a log probability of -inf as vLLM gives it, -9999.0). bytes: the
+    token's own, so that those of a character's tokens put together are the character's."""
     def one(t, v):
-        s = tok.decode([t])
-        return {"token": s, "logprob": max(v, -9999.0), "bytes": list(s.encode("utf-8", "replace"))}
+        s, b = tok.decode([t]), json_constraint.token_bytes(tok, t)  # (None: a special token, its text's)
+        return {"token": s, "logprob": max(v, -9999.0), "bytes": list(s.encode("utf-8", "replace") if b is None else b)}
     return [{**one(t, v), "top_logprobs": [one(i, w) for i, w in top]} for t, v, top in lp]
 
 
 def completion_logprobs(tok, lp):
     """The completions API's logprobs of Choice.lp: tokens, token_logprobs, top_logprobs ({token: logprob}), text_offset (each
-    token's start in the generated text)."""
+    token's start in the text). An entry without a log probability (None: the prompt's first token, with echo) has null."""
     toks = [tok.decode([t]) for t, _, _ in lp]
     off = np.cumsum([0] + [len(s) for s in toks[:-1]]).tolist() if toks else []
-    return {"tokens": toks, "token_logprobs": [max(v, -9999.0) for _, v, _ in lp],
-            "top_logprobs": [{tok.decode([i]): max(w, -9999.0) for i, w in top} for _, _, top in lp], "text_offset": off}
+    return {"tokens": toks, "token_logprobs": [None if v is None else max(v, -9999.0) for _, v, _ in lp],
+            "top_logprobs": [None if v is None else {tok.decode([i]): max(w, -9999.0) for i, w in top} for _, v, top in lp], "text_offset": off}
+
+
+def one_reasoning(m):
+    """A client's message with its reasoning under the one name the chat formats read, reasoning_content: what it gives as reasoning
+    (reasoning_both's other name) when it has no reasoning_content (null: none)."""
+    if not isinstance(m, dict) or "reasoning" not in m:
+        return m
+    r = m["reasoning"] if m.get("reasoning_content") is None else m["reasoning_content"]
+    return {**{k: v for k, v in m.items() if k not in ("reasoning", "reasoning_content")}, **({"reasoning_content": r} if r is not None else {})}
 
 
 def reasoning_both(k, v):
@@ -3017,8 +3150,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.worked = eng.drop(sid)
                 return self.reply(200, {"dropped": self.worked})
             if path == "/v1/stbl/turn":
-                sess = eng.session(sid, bool(req.get("new")))
-                eng.switch_to(sess)
+                goes_on = given and not req.get("new")
+                if goes_on:  # the ids alone do not say what came before them: its state has to be there
+                    eng.hold(sid)
+                    s = eng.store.get(sid)
+                    self.worked = s is not None and (eng.cur is s or s.state is not None or bool(s.disk))
+                if self.worked:
+                    sess = eng.session(sid, bool(req.get("new")))
+                    eng.switch_to(sess)
+                    if goes_on and not sess.hist:  # its file on disk could not be read
+                        eng.drop(sid)
+                if goes_on and not (self.worked and sess.hist):
+                    return self.fail(404, f"no conversation {sid!r} with an engine state to go on from: send its ids from the start, with \"new\": true")
                 out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
                 log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
                 return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
@@ -3081,7 +3224,7 @@ class Handler(BaseHTTPRequestHandler):
             with eng.exclusive():
                 eng.hold(sid)
                 s = eng.store.get(sid)
-                n = len(s.hist) if s is not None else 0
+                n = (len(s.hist) or len(s.ckpt_ids)) if s is not None else 0
                 self.worked = eng.drop(sid)
             return self.reply(200, {"id_slot": sid, "n_erased": n})
         if not self.slot_dir:
@@ -3114,8 +3257,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.worked = False
                 return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
-            except (ValueError, KeyError) as e:
-                return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
+            except (ValueError, *SHAPE_ERRORS) as e:
+                return self.fail(400, f"cannot restore {req['filename']!r}: {session_files.said(e)}")
             if sess is None:  # the conversation sid is left as it was
                 if why == "its state file does not match its checksum":
                     log(f"slot restore: {base}.state does not match its checksum: not restored")
@@ -3143,11 +3286,12 @@ class Handler(BaseHTTPRequestHandler):
         msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
         opts, think = anthropic_request(e, req)
         anthropic_format(req)
-        M = e.with_tools(e.placed(msgs), prompt_tools({"tools": tools, **opts}))[0]
+        r = continued({"messages": msgs, "continue_final_message": req.get("continue_final_message")})
+        M, cont = e.with_tools(e.placed(r["messages"]), prompt_tools({"tools": tools, **opts}))[0], r["continue_final_message"]
         imgs = e.images_of(M)
-        text = e.enc(M, think)
+        text = e.rendered(M, think, cont)
         e.check_text(text, ctx=False)
-        return self.reply(200, {"input_tokens": len(e.expand(e.msgs_ids(M, think, text), imgs))})
+        return self.reply(200, {"input_tokens": len(e.expand(e.msgs_ids(M, think, text, cont), imgs))})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -3162,11 +3306,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
-            M, think = e.with_tools(e.placed(req["messages"]), prompt_tools(req))[0], e.think_of(req)
+            req = continued(req) if req["messages"] else {**req, "continue_final_message": False}
+            M, think, cont = e.with_tools(e.placed(req["messages"]), prompt_tools(req))[0], e.think_of(req), req["continue_final_message"]
             imgs = e.images_of(M)
-            text = e.enc(M, think)
+            text = e.rendered(M, think, cont)
             e.check_text(text, ctx=False)
-            ids = e.expand(e.msgs_ids(M, think, text), imgs)
+            ids = e.expand(e.msgs_ids(M, think, text, cont), imgs)
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):
@@ -3286,8 +3431,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat_choice(self, req, sid, stream, given, base, i):
         """One choice (index i): its message (not stream), or its chunks streamed and its last chunk's choice."""
-        eng = self.eng
-        think = eng.think_of(req)
+        eng, req = self.eng, continued(req)
+        think = eng.reply_think(req, eng.think_of(req))
         tools, calls = req.get("tools") or None, tool_choice(req)
         forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         emit, lp_sent = None, [0]
@@ -3313,7 +3458,7 @@ class Handler(BaseHTTPRequestHandler):
                     lp_sent[0] = len(ch.lp)
         out, st = eng.chat(req, sid, emit, given, self.alive)
         lp = eng.last_choice.lp if eng.last_choice is not None and eng.last_choice.k is not None else None
-        msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(req, think))
+        msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(req, think), req["continue_final_message"])
         if forced:
             read_forced(msg, forced)
         finish = finish_of(st, msg["tool_calls"])
@@ -3335,8 +3480,12 @@ class Handler(BaseHTTPRequestHandler):
         return None, st
 
     def completion(self, req, sid, stream):
-        """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat."""
-        eng = self.eng
+        """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat. echo: the prompt before the completion, in a
+        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too."""
+        eng, echo = self.eng, req.get("echo")
+        if echo is not None and not isinstance(echo, bool):
+            raise ValueError(f"echo must be true or false, got {echo!r}")
+        head = req["prompt"] if echo else ""
         cid, created = f"cmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         base = {"id": cid, "object": "text_completion", "created": created, "model": served_name(req)}
         sent, emit = [0], None
@@ -3350,7 +3499,7 @@ class Handler(BaseHTTPRequestHandler):
             return t[:t.index(hit)] if isinstance(hit, str) and hit in t else t
         if stream:
             def emit(out, final=False):
-                t = text(out) if final else held_back(text(out), stops)  # an unfinished character or stop string waits
+                t = head + (text(out) if final else held_back(text(out), stops))  # an unfinished character or stop string waits
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
@@ -3359,7 +3508,7 @@ class Handler(BaseHTTPRequestHandler):
         if held:  # not taken here: never left without effect
             raise ValueError(f"{', '.join(held)}: structured outputs are not taken on /v1/completions; /v1/chat/completions and "
                              "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
-                             "guided_json, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
+                             "guided_json, regex, ebnf, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
         eng.check_text(req["prompt"])
         ids = eng.tok.encode(req["prompt"])
@@ -3373,16 +3522,30 @@ class Handler(BaseHTTPRequestHandler):
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
             raise ValueError(f"logprobs must be an integer from 0 to 20, got {k!r}")
         ch = Choice(sampler, k, ratio=ratio, eos=eng.eos_ids, proc=proc) if sampler or ratio or proc or k is not None else None
-        cap = eng.limit(len(ids), eng.cap_of(req, 16))  # max_tokens: vLLM's 16
-        sess = eng.session(sid, True)  # after every check of the request: a bad one leaves the conversation it names as it was
-        ids, _ = eng.start(sess, ids, None)
-        out, st = eng.turn(sess, ids, cap, emit, ch=ch, alive=self.alive, stopper=stopper, stream=stream)
+        most = req.get("max_completion_tokens") if req.get("max_completion_tokens") is not None else req.get("max_tokens")
+        none = echo and most == 0 and not isinstance(most, bool)  # the prompt alone
+        cap = eng.limit(len(ids), 0 if none else eng.cap_of(req, 16))  # max_tokens: vLLM's 16
+        out, lp, fed = [], [], 0
+        if not none or k is not None:
+            sess = eng.session(sid, True)  # after every check of the request: a bad one leaves the conversation it names as it was
+            ids, _ = eng.start(sess, ids, None)
+        if echo and k is not None:
+            lp, fed = [(ids[0], None, []), *eng.prefill_rows(ids, k, self.alive)], len(ids) - 1
+            if len(lp) < len(ids):
+                eng.drop(sid)
+                return log(f"{sid}: the client left before its prompt was read")
+            sess.hist.extend(ids[:-1])
+        if none:
+            st = {"prompt_tokens": len(ids), "cached_tokens": 0, "gen_tokens": 0, "eos": False, "stopped": None, "stop_reason": None}
+        else:
+            out, st = eng.turn(sess, ids[fed:], cap, emit, fed, ch=ch, alive=self.alive, stopper=stopper, stream=stream)
+            lp += ch.lp if k is not None else []
         finish = "stop" if st["eos"] or st["stop_reason"] is not None else "length"
         usage = usage_of(st, len(out))
         log(f"{sid} completion: {json.dumps(st)}")
         if not stream:
-            return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "finish_reason": finish,
-                                                        "logprobs": completion_logprobs(eng.tok, ch.lp) if k is not None else None}],
+            return self.reply(200, {**base, "choices": [{"index": 0, "text": head + text(out), "finish_reason": finish,
+                                                        "logprobs": completion_logprobs(eng.tok, lp) if k is not None else None}],
                                     "usage": usage, "stbl": st})
         emit(out, final=True)
         self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "stbl": st})
@@ -3402,6 +3565,8 @@ class Handler(BaseHTTPRequestHandler):
         for k in (*responses_api.CHAT_KEYS, "response_format"):  # serve's own keys, as on /v1/responses, and chat's response_format
             if req.get(k) is not None and k not in creq:
                 creq[k] = req[k]
+        creq = continued(creq)
+        think = eng.reply_think(creq, think)
         calls_on = tool_choice(creq)
         forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))
         mid = f"msg_{uuid.uuid4().hex[:24]}"
@@ -3434,7 +3599,7 @@ class Handler(BaseHTTPRequestHandler):
                                                            "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
         out, st = eng.chat(creq, sid, emit, given, self.alive)
-        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"], eng.stops_after(creq, think))
+        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"], eng.stops_after(creq, think), creq["continue_final_message"])
         if forced:
             read_forced(msg, forced)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")
@@ -3512,7 +3677,7 @@ def main(prepare=None):
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--prefill", choices=["exact", "fast"], help="how a prompt is computed: exact, bit for bit the "
-                    "decode path (the default); fast, faster on long prompts, and the output can change (docs/fast-prefill.md)")
+                    "decode path (the default); fast, faster on long prompts, and the output can change (docs/prefill/fast.md)")
     ap.add_argument("--headroom", type=backends.cache_gib,
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=backends.cache_gib, help="upper bound of the expert cache")

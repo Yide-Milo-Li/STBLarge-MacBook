@@ -21,6 +21,7 @@ import struct
 import tempfile
 import threading
 import time
+import types
 import zlib
 
 import numpy as np
@@ -57,7 +58,7 @@ class FakeTok:
         return "".join(SPECIAL[t] if t < BASE else chr(t - BASE) for t in ids)
 
     def token_bytes(self, t):
-        return None if t < BASE else chr(t - BASE).encode()
+        return None if t < BASE else chr(t - BASE).encode("utf-8", "surrogatepass")  # (a model's whole vocabulary: surrogates in it)
 
 
 class Model:
@@ -865,6 +866,211 @@ def check_nodraft(ckpt):
     e.draft = True
     x = run(lambda: chat(e, reqs[0]))
     caught("nodraft.draft_called", isinstance(x, str) and "no draft head" in x, x[:80] if isinstance(x, str) else "no error")
+
+
+DRAFT_HEADS = {  # model_type -> (the draft head's part of the official config, tensor names its draft.py asks for)
+    "deepseek_v41": ({"text_config": {"num_hidden_layers": 40, "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
+                      "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+                      "dspark_num_experts_per_tok": 3}}, [f"mtp.{s}.attn_norm.weight" for s in range(3)]),
+    "glm5_next": ({"text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 1}}, ["model.language_model.layers.45.enorm.weight"]),
+    "hy_v4_flash": ({"text_config": {"num_hidden_layers": 42, "layer_types": ["deepseek_sparse_attention"] * 2 + (["sliding_attention"] * 3 + ["indexed"]) * 10,
+                                     "compressed_indexer_group_topk": 512, "compressed_indexer_compress_ratio": 4},
+                     "speculative_config": {"num_speculative_tokens": 5}, "dfly_mtp_fusion": "slot0", "dfly_target_index_topk": 2048,
+                     "dfly_enable_hidden_correction": True, "dfly_num_hidden_layers": 5, "dfly_mask_token_id": 120009,
+                     "dfly_target_index_layer": [25, 29, 33, 37, 41], "dfly_target_kv_layers": [25, 29, 33, 37, 41]},
+                    [f"model.dfly_layers.{t}.weight" for t in [f"{i}.{x}" for i in range(5) for x in (
+                        "self_attn.q_b_proj", "self_attn.linear_gate", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")] + [
+                        "mtp_fusion.eh_proj", "hidden_correction.gate_proj", "hidden_correction.up_proj", "hidden_correction.down_proj"]]),
+    "inkling2": ({"text_config": {"num_hidden_layers": 48, "hidden_size": 4608}, "mtp_config": {
+        "hidden_size": 4608, "num_attention_heads": 48, "num_key_value_heads": 8, "head_dim": 128, "q_bias": False, "o_bias": False,
+        "sliding_window_size": 1024, "block_size": 8, "markov_rank": 256, "markov_head_type": "rnn_hidden",
+        "target_layer_ids": [5, 11, 17, 23, 29, 35, 41, 48]}}, []),
+    "mistral_large5": ({"hybrid_layer_pattern": [], "gdp": {}, "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06},
+                        "mtp": {"n_layers": 1, "norm_strategy": "megatron", "is_moe": True, "nope": "nope", "shortcut_moe": True,
+                                "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06}}},
+                       ["mtp_layers.0.attention_norm.weight", "mtp_norm.weight"]),
+    "qwen4_exp": ({"text_config": {"mtp_num_hidden_layers": 1}}, ["mtp.pre_fc_norm_embedding.weight"]),
+    "qwen4_moe": ({"text_config": {"mtp_num_hidden_layers": 1}}, ["mtp.pre_fc_norm_embedding.weight"])}
+
+
+def check_draft_head(ckpt):
+    """run.use_draft (run.py, serve, chat, bench_suite.py: before stbl_open): the draft head is asked for on every model that has the
+    one its draft.py describes; without it, with another one, or on a model without draft.py, STBL_DSPARK is 0 with a line; a
+    checkpoint whose config or tensor list cannot be read, and STBL_DSPARK=0, are left as they are."""
+    import copy
+    import io
+
+    from unittest import mock
+
+    import model_registry as M
+    import run as R
+    had = os.environ.get("STBL_DSPARK")
+
+    def ask(d, given=None):  # -> (use_draft, STBL_DSPARK after it, its line)
+        os.environ.pop("STBL_DSPARK", None) if given is None else os.environ.update(STBL_DSPARK=given)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            r = R.use_draft(d)
+        return r, os.environ.get("STBL_DSPARK"), err.getvalue()
+
+    def write(d, t, cfg, names, mtp=True):
+        os.makedirs(d, exist_ok=True)
+        native = t == "mistral_large5"
+        with open(os.path.join(d, "params.json" if native else "config.json"), "w") as f:
+            json.dump(cfg if native else {"model_type": t, **cfg}, f)
+        with open(os.path.join(d, ("consolidated" if native else "model") + ".safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": {n: "a.safetensors" for n in ["model.embed_tokens.weight", *names]}}, f)
+        if t == "inkling2" and mtp:
+            open(os.path.join(d, "mtp.safetensors"), "w").close()
+        return d
+
+    def holders(o, path=()):  # every key of the draft head's part of the config, as a path
+        for k, v in o.items():
+            yield path + (k,)
+            if isinstance(v, dict):
+                yield from holders(v, path + (k,))
+
+    off = lambda r: r[:2] == (False, "0") and r[2].startswith("stbl: no draft head: ") and r[2].count("\n") == 1
+    try:
+        with tempfile.TemporaryDirectory(prefix="stbl-test-draft-head-") as tmp:
+            bad = [] if set(DRAFT_HEADS) == set(M.MODELS) else [f"models without a case here: {sorted(set(M.MODELS) ^ set(DRAFT_HEADS))}"]
+            n = 0
+            for t, (cfg, names) in DRAFT_HEADS.items():
+                r = ask(write(os.path.join(tmp, t), t, cfg, names))
+                if r != (True, "1", ""):
+                    bad.append(f"{t}: {r}")
+                cases = [("no tensors", cfg, [], False)] + [(f"no {x}", cfg, [y for y in names if y != x], True) for x in names]
+                for path in holders(cfg):
+                    if path[-1] in ("text_config", "hybrid_layer_pattern", "gdp"):
+                        continue
+                    c = copy.deepcopy(cfg)
+                    o = c
+                    for k in path[:-1]:
+                        o = o[k]
+                    del o[path[-1]]
+                    cases.append((f"no {'.'.join(path)}", c, names, True))
+                for i, (what, c, ns, mtp) in enumerate(cases):
+                    r, n = ask(write(os.path.join(tmp, f"{t}-{i}"), t, c, ns, mtp)), n + 1
+                    if not off(r):
+                        bad.append(f"{t}, {what}: {r}")
+            flat = {}  # a text-only checkpoint's config: the same keys without "text_config"
+            for t in ("deepseek_v41", "qwen4_exp", "qwen4_moe", "hy_v4_flash"):
+                cfg, names = DRAFT_HEADS[t]
+                top = {**{k: v for k, v in cfg.items() if k != "text_config"}, **cfg["text_config"]}
+                flat[t] = ask(write(os.path.join(tmp, f"{t}-flat"), t, top, names)), ask(write(os.path.join(tmp, f"{t}-flat-none"), t, top, []))
+            say("draft_head.text_only_config", all(a == (True, "1", "") and off(b) for a, b in flat.values()), f"{flat}")
+            say("draft_head.known_or_off", not bad, f"{len(DRAFT_HEADS)} models draft; {n} without a part of the draft head decode without it {bad[:3]}")
+            cfg, names = DRAFT_HEADS["hy_v4_flash"]
+            other = [write(os.path.join(tmp, f"other-{i}"), "hy_v4_flash", {**cfg, **c}, names) for i, c in enumerate((
+                {"dfly_mtp_fusion": "slot1"}, {"speculative_config": {"num_speculative_tokens": 7}}, {"dfly_target_kv_layers": [24, 29, 33, 37, 41]},
+                {"dfly_target_index_layer": [24, 29, 33, 37, 41], "dfly_target_kv_layers": [24, 29, 33, 37, 41]}, {"dfly_enable_hidden_correction": False}))]
+            say("draft_head.another_kind", all(off(ask(d)) for d in other), f"{[ask(d)[2][:90] for d in other]}")
+            plain = write(os.path.join(tmp, "plain"), "qwen4_exp", *DRAFT_HEADS["qwen4_exp"])
+            M.MODELS["no_draft_here"] = {"architecture": "X"}
+            try:
+                new = ask(write(os.path.join(tmp, "new"), "no_draft_here", {}, []))
+            finally:
+                del M.MODELS["no_draft_here"]
+            none = os.path.join(tmp, "none")
+            os.makedirs(none)
+            broken = write(os.path.join(tmp, "broken"), "qwen4_exp", {"text_config": {}}, [])
+            with open(os.path.join(broken, "model.safetensors.index.json"), "w") as f:
+                f.write("{")
+            left = [ask(none), ask(broken), ask(ckpt), ask(plain, "2")]
+            say("draft_head.left_alone", off(new) and [r[0] for r in left] == [True] * 4 and [r[1] for r in left] == ["1"] * 3 + ["2"]
+                and ask(plain, "0") == ask(other[0], "0") == (False, "0", ""), f"a model without draft.py: {new}; unreadable, no tensor list: {left}")
+            seen = []
+            keep = FakeLib.stbl_open
+            FakeLib.stbl_open = lambda self, *a: seen.append(os.environ.get("STBL_DSPARK")) or keep(self, *a)
+            try:
+                import serve
+                real, serve.run.use_draft = serve.run.use_draft, lambda c: real(other[0])
+                try:
+                    os.environ.pop("STBL_DSPARK", None)
+                    e = make_engine(ckpt)
+                finally:
+                    serve.run.use_draft = real
+            finally:
+                FakeLib.stbl_open = keep
+            with mock.patch.object(M, "no_draft", lambda c: "none here"):  # run.py --spec: the plain loop, no draft call
+                os.environ.pop("STBL_DSPARK", None)
+                a = run_py(ckpt, "abcdefghijklmnopqrstuvwxyz", 20, 60, "--spec")
+            os.environ.pop("STBL_DSPARK", None)
+            b = run_py(ckpt, "abcdefghijklmnopqrstuvwxyz", 20, 60)
+            say("draft_head.run_py", not isinstance(a, str) and a[:3] == b[:3] and not a[3].kept_rows, f"{a if isinstance(a, str) else a[0][:4]}")
+            say("draft_head.off_before_open", seen == ["0"] and e.draft is False, f"STBL_DSPARK at stbl_open {seen}, the server drafts: {e.draft}")
+    finally:
+        os.environ.pop("STBL_DSPARK", None) if had is None else os.environ.update(STBL_DSPARK=had)
+
+
+def bench_run(ckpt, why):
+    """bench_suite.run on the stand-in library, no_draft giving why: (its text, its json, the draft calls made, STBL_DSPARK at the end)."""
+    import io
+    from unittest import mock
+
+    import bench_suite as B
+    import run as R
+    calls = []
+
+    class Lib(FakeLib):
+        """FakeLib for bench_suite: it passes pointers as ctypes objects and arrays of 7 drafts, reads a few counters more, and does not
+        roll back a forward of one position."""
+        def _write(self, addr, rows):
+            super()._write(addr.value if isinstance(addr, ctypes.c_void_p) else addr, rows)
+
+        def stbl_head_screen_mode(self, m):
+            return 0
+
+        def stbl_draft_auto(self, m, token, d, conf, *x):
+            calls.append(1)
+            if os.environ.get("STBL_DSPARK") == "0":
+                return self._fail("no draft head loaded (STBL_DSPARK)")
+            D, K = [0] * 8, [0.0] * 8
+            r = super().stbl_draft_auto(m, token, D, K, *x)
+            d[:], conf[:] = D[:len(d)], K[:len(conf)]
+            return r
+
+        def stbl_step_n(self, m, arr, n, logits, nx):
+            if self.batch and self.batch[1] == 1:
+                self.seq, self.batch = self.seq + self.batch[2], None
+            return super().stbl_step_n(m, arr, n, logits, nx)
+
+        def __getattr__(self, name):  # its counters and statistics: nothing counted
+            if not name.startswith("stbl_") or name == "stbl_bw_state":
+                raise AttributeError(name)
+            return lambda *a: 0
+    lib, real, work = Lib(Model()), ctypes.CDLL, tempfile.mkdtemp(prefix="stbl-test-bench-")
+    os.makedirs(os.path.join(work, "inputs"))
+    os.makedirs(os.path.join(work, "out"))
+    with open(os.path.join(work, "inputs", "a.json"), "w") as f:
+        json.dump({"turns": [{"ids": FakeTok().encode("sample something")}], "tokens": 60, "cat": "x"}, f)
+    so = os.path.join(work, "fake.so")
+    tok = type("Tok", (FakeTok,), {"__init__": lambda self, ck: None, "ckpt": None})
+    P = mock.patch.object
+    with P(ctypes, "CDLL", lambda n, *a, **k: LibProxy(lib) if n == so else real(n, *a, **k)), P(B, "CKPT", ckpt), P(B, "machine_state", dict), \
+            P(R, "Tok", tok), P(R, "noswap", lambda: None), P(R.model_registry, "no_draft", lambda c: why), P(sys, "path", list(sys.path)), \
+            mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()):
+        for k in ("STBL_DSPARK", "SUITE_NOSPEC"):
+            os.environ.pop(k, None)
+        B.run(os.path.join(work, "out"), "a", work, so)
+        dsp = os.environ.get("STBL_DSPARK")
+    with open(os.path.join(work, "out", "a.ids.json")) as f, open(os.path.join(work, "out", "a.json")) as g:
+        return json.load(f)["text"], json.load(g), len(calls), dsp
+
+
+def check_bench_draft(ckpt):
+    """scripts/bench_suite.py drafts on a checkpoint whose draft head the engine takes, and decodes one token a forward, with no draft
+    call and the same text, on one without."""
+    scripts = os.path.join(os.path.dirname(HERE), "scripts")
+    if not os.path.isfile(os.path.join(scripts, "bench_suite.py")):
+        return print("SKIP bench_draft: no scripts/bench_suite.py beside stbl/", flush=True)
+    sys.path.append(scripts)
+    a, b = (run(lambda: bench_run(ckpt, why)) for why in (None, "none here"))
+    if isinstance(a, str) or isinstance(b, str):
+        return say("bench_draft.runs", False, f"{a if isinstance(a, str) else b}")
+    drafted = [r[1]["turns"][0]["drafts_verified_per_pass"] for r in (a, b)]
+    say("bench_draft.drafts", a[2] > 0 and a[3] == "1" and "nospec" not in a[1] and drafted[0] > 0, f"{a[2]} draft calls, {drafted[0]} drafts a pass")
+    say("bench_draft.no_draft_head", b[2] == 0 and b[3] == "0" and b[1].get("nospec") is True and drafted[1] == 0 and a[0] == b[0] and len(a[0][0]) > 10,
+        f"{b[2]} draft calls, STBL_DSPARK {b[3]}, the same text {a[0] == b[0]}")
 
 
 def check_first_run(ckpt):
@@ -3103,7 +3309,7 @@ def api_reply(h, api, stream, limit, **kw):
             calls = [(q["function"]["name"], q["function"]["arguments"]) for q in x["message"].get("tool_calls") or []]
         return r, c, [(a, json.loads(b)) for a, b in calls], {"tool_calls": "calls"}.get(end, end)
     if api == "messages":
-        req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive"}, "stream": stream}
+        req = {"messages": m, "tools": [{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}], "max_tokens": limit, "thinking": {"type": "adaptive" if {**TK, **kw}["chat_template_kwargs"]["enable_thinking"] else "disabled"}, "stream": stream}
         tc = kw.get("tool_choice")
         req.update({"stop_sequences": kw["stop"]} if "stop" in kw else {}, **({"tool_choice": {"type": {"required": "any"}.get(tc, tc)} if isinstance(tc, str) else {"type": "tool", "name": tc["function"]["name"]}} if tc else {}))
         x = h.post("/v1/messages", req, raw=stream)[1]
@@ -3347,6 +3553,36 @@ def calls_checks(engs):
         return bad
     bad = differ(apis, four)
     say("calls.three_apis", not bad, f"{len(cases(engs['qwen4_exp'][0]))} replies, {len(four)} formats, streamed or not; differ: {len(bad)} {bad[:2]}")
+    # thinking off, </think> written in the answer or in an argument: text, on the three APIs, streamed or not, and the next turn goes on
+    OFF, tag = {"chat_template_kwargs": {"enable_thinking": False}}, ("get_weather", {"city": "the </think> tag", "days": 3})
+    tags = {"argument": ("Look.", [tag, OSLO]), "answer": ("A </think> tag.", []), "answer_then_call": ("Look.\n</think>\n\nNow.", [ROME]), "both": ("A </think> tag.", [tag])}
+
+    def tag_apis(e):
+        bad, h = [], Http(e)
+        e.fake.leaf_every = 2
+        try:
+            for name, (content, calls) in tags.items():
+                ids = e.tok.encode(answer_text(e, content, calls)) + [e.eos]
+                for api in ("chat", "messages", "responses"):
+                    for stream in (False, True):
+                        e.model.script = ids
+                        got = run(lambda: api_reply(h, api, stream, 900, **OFF))  # noqa: B023
+                        if got != ("", content, calls, "calls" if calls else "stop"):
+                            bad.append((e.E.model_type, name, api, stream, got))
+                e.model.script, sid = ids, f"tag-{name}"
+                req = {"tools": TOOLS, "max_tokens": 900, "conversation_id": sid}
+                a = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}], **req})[1]["choices"][0]["message"]
+                script(e, "Fine.")
+                then = [{"role": "tool", "tool_call_id": c["id"], "content": "sunny"} for c in a.get("tool_calls") or []] or [{"role": "user", "content": "and?"}]
+                r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}, a, *then], **req})[1]
+                if r["stbl"]["how"] != ("resumed" if e.E.model_type == "qwen4_exp" else "resumed at checkpoint"):  # (Qwen4-35B-A3B's encoder writes a tag in an answer as characters, not as the token)
+                    bad.append((e.E.model_type, name, "next turn", r["stbl"]["how"]))
+        finally:
+            script(e, None)
+            h.close()
+        return bad
+    bad = differ(tag_apis, ["qwen4_exp", "qwen4_moe"])
+    say("calls.think_tag_with_thinking_off", not bad, f"{len(tags)} replies, 2 formats; differ: {len(bad)} {bad[:2]}")
     # /v1/messages with one tool at most, a reply that goes on with the last message, and the next turn of a conversation: after a whole call
     # it goes on from the reply, after one that was dropped from the checkpoint before it
     def others(e):
@@ -3591,7 +3827,7 @@ def check_prefill(ckpt):
         f"prompt ends with the assistant's text, continuation equal to one token at a time {o == want}")
     o2, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30})
     o3, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30, "continue_final_message": False})
-    say("prefill.off_unchanged", o2 == o3, "flag false = not given")
+    say("prefill.not_given", o2 == o != o3, "not given = true; false: not continued")
     r = run(lambda: chat(make_engine(ckpt), {"messages": m[:1], "continue_final_message": True}))
     say("prefill.needs_assistant", isinstance(r, str) and r.startswith("ValueError"), str(r)[:70])
     keep = serve.Engine.enc
@@ -4700,6 +4936,88 @@ def check_slots(ckpt):
         h.close()
 
 
+def wrong_types(js):
+    """[(the place, the record js with the value there of another type)] of a save's .json, its places in turn."""
+    out = []
+
+    def walk(x, path):
+        for k in (x if isinstance(x, dict) else range(min(len(x), 1))):  # (of a list its first)
+            for v in (None, True, 7, 2.5, "x", [], {}, [None], ["x"], {"a": 1}):
+                if type(v) is not type(x[k]) or v in ([None], ["x"]):
+                    new = json.loads(json.dumps(js))
+                    at = new
+                    for q in path:
+                        at = at[q]
+                    at[k] = v
+                    out.append((".".join(map(str, [*path, k])), v, new))
+            if isinstance(x[k], (dict, list)):
+                walk(x[k], [*path, k])
+    walk(js, [])
+    return out + [("(the record)", v, v) for v in (None, 7, "x", [], [1], {})]
+
+
+def check_slot_types(ckpt):
+    """A save whose .json has a value of another type, at every place: restore answers (400, or 200 where the value is not used), the
+    conversation of that id and the others go on as they were, and one that was restored goes on as the one saved. erase counts what
+    restore read."""
+    import serve
+    import session_files
+    from unittest import mock
+    d, keep_dir, eng = tempfile.mkdtemp(prefix="stbl-test-types-"), serve.Handler.slot_dir, make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h, p = Http(eng), os.path.join(d, "s.json")
+    serve.Handler.slot_dir = d
+    talk = lambda sid, msgs, n=8: h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": n, "conversation_id": sid, "stbl_ids": True})[1]  # noqa: E731
+    m1, HELD = [SYS, {"role": "user", "content": "first question"}], "the engine not given back in 10 s"
+    try:
+        m2 = m1 + [talk("a", m1)["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        h.post("/slots/a?action=save", {"filename": "s"})
+        js = json.load(open(p))
+        want = talk("a", m2)["stbl"]["ids"]
+
+        def sweep():
+            bad, codes, places = [], {}, set()
+            for where, v, new in wrong_types(js):
+                json.dump(new, open(p, "w"))
+                for sid in ("c", "o"):
+                    talk(sid, m1)
+                had = {sid: list(eng.store.get(sid).hist) for sid in ("c", "o")}
+                got = run(lambda: h.post("/slots/c?action=restore", {"filename": "s"}))
+                code = got[0] if isinstance(got, tuple) else type(got).__name__
+                codes[code] = codes.get(code, 0) + 1
+                if code == 200:
+                    places.add(where)
+                with eng.adm:  # (the engine is given back just after the reply is sent)
+                    free = eng.adm.wait_for(lambda: not eng.running, 10)
+                other = [sid for sid in ("c", "o") if (sid == "o" or code != 200) and list(eng.store.get(sid).hist) != had[sid]]
+                wrong = ([] if code in (200, 400) else ["not a 200 or a 400"]) + ([f"changed: {other}"] if other else []) + ([] if free else [HELD])
+                if free and talk("c", m2).get("stbl", {}).get("ids") != want:
+                    wrong.append("the next answer differs")
+                if wrong:
+                    bad.append((where, v, code, wrong))
+                if not free:  # (the next request would wait for good)
+                    break
+            return bad, codes, sorted(places)
+        bad, codes, places = sweep()
+        say("slot_types.answered", not bad and codes[400] > 100, f"{codes}; restored with another value at {places}; {len(bad)} {bad[:3]}")
+        if bad and HELD in bad[-1][3]:
+            return
+        json.dump(js, open(p, "w"))
+        c, r = h.post("/slots/n?action=restore", {"filename": "s"})
+        say("slot_types.whole_one_restored", c == 200 and talk("n", m2)["stbl"]["ids"] == want, f"{c} {r}")
+        with mock.patch.object(serve, "SHAPE_ERRORS", (KeyError,)):
+            bad = sweep()[0]
+        caught("slot_types.connection_closed", any(x[2] not in (200, 400) for x in bad), f"{len(bad)} {bad[:1]}")
+        json.dump(js, open(p, "w"))
+        with mock.patch.object(eng, "mem_left", lambda: 1):  # its checkpoint alone
+            c, r = h.post("/slots/part?action=restore", {"filename": "s"})
+        n = h.post("/slots/part?action=erase", {})[1]["n_erased"]
+        say("slot_types.erase_counts_a_part", c == 200 and 0 < r["n_restored"] == n < len(js["session"]["hist"]), f"restored {r.get('n_restored')} of {len(js['session']['hist'])}, erased {n}")
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
+
+
 # ---- a state the engine cannot save: the sequence it holds is lost, no other conversation is, and the next request goes on
 SAVE_ERROR = "MTP acquire: the expert read failed"
 
@@ -5252,11 +5570,12 @@ def check_anthropic_effort(ckpt):
         return mod
     q, g, hy, ik = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash"), module("inkling2")
     glm_ok = all(f"Reasoning Effort: {lv.capitalize()}" in g.encode([{"role": "user", "content": "x"}], effort=lv) for lv in ("low", "high", "max"))
-    say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
-        and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
-        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max")
-        and serve.TEMPLATE_EFFORTS["inkling2"][0] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
-        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{serve.TEMPLATE_EFFORTS}")
+    LV = {t: tuple(v.get("efforts", ())) for t, v in serve.model_registry.MODELS.items()}
+    say("anthropic_effort.table_matches_templates", LV["qwen4_exp"] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
+        and LV["hy_v4_flash"] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
+        and LV["glm5_next"] == ("low", "high", "max")
+        and LV["inkling2"] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
+        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{LV}")
     # counter-example: serve's count_tokens with the earlier rule (the thinking of the request without its effort)
     keep = serve.Handler.count_tokens
 
@@ -5347,7 +5666,7 @@ def check_thinks(ckpt):
     for t, d in [("qwen4_exp", ckpt)] + [(t, os.path.join(root, t)) for t in ("glm5_next", "hy_v4_flash", "deepseek_v41")]:
         e = make_engine(d)
         end = e.E.thinking_end
-        levels = serve.TEMPLATE_EFFORTS.get(t, ((), ""))[0]
+        levels = serve.model_registry.MODELS[t].get("efforts", ())
         routes = [("messages", f"effort {x}", {"thinking": {"type": "adaptive"}, "output_config": {"effort": x}}) for x in serve.ANTHROPIC_EFFORTS]
         routes += [("messages", "adaptive", {"thinking": {"type": "adaptive"}})]
         try:  # a budget needs the end of thinking as one token: on the stand-in tokenizer Hunyuan's is several (no budget route)
@@ -5394,10 +5713,10 @@ def check_thinks(ckpt):
             h.close()
     say("thinks.every_route", not bad, f"{rows} requests; " + ("; ".join(bad[:4]) if bad else "the reasoning apart from the answer in each"))
     # counter-example: the earlier rule (a thinking_mode thinks when it starts with "thinking"; Hunyuan's levels bare)
-    keep, keep_tab = model_registry_thinks(), dict(serve.TEMPLATE_EFFORTS)
+    keep, keep_eff = model_registry_thinks(), serve.template_effort
     import model_registry
     model_registry.Format.thinks = lambda self, mode: (mode or "chat").startswith("thinking")
-    serve.TEMPLATE_EFFORTS["hy_v4_flash"] = (("high", "max"), "{}")
+    serve.template_effort = lambda t, x: keep_eff(t, x).removeprefix("thinking:")
     try:
         e = make_engine(os.path.join(root, "hy_v4_flash"))
         h = Http(e)
@@ -5409,7 +5728,7 @@ def check_thinks(ckpt):
         finally:
             h.close()
     finally:
-        model_registry.Format.thinks, serve.TEMPLATE_EFFORTS = keep, keep_tab
+        model_registry.Format.thinks, serve.template_effort = keep, keep_eff
     text = "".join(ev["delta"].get("text", "") for n_, ev in sse_events(raw) if n_ == "content_block_delta")
     caught("thinks.prefix_rule", "Plan it." in text, f"the streamed answer {text!r}")
 
@@ -7753,7 +8072,7 @@ def check_q35_prefix_calls(ckpt):
                                        "output_config": {"effort": x}})[1] for x in serve.ANTHROPIC_EFFORTS]
     levels = tuple(sorted((x for x in c.official.Qwen4ChatEncoder.SUPPORTED_REASONING_EFFORTS if x != "off"), key=serve.ANTHROPIC_EFFORTS.index))
     say("q35.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:xhigh", "thinking:xhigh"]
-        and serve.TEMPLATE_EFFORTS.get("qwen4_moe", ((),))[0] == levels, f"{got}; the encoder's levels {levels}")
+        and tuple(serve.model_registry.MODELS["qwen4_moe"].get("efforts", ())) == levels, f"{got}; the encoder's levels {levels}")
     ask, other = {"role": "user", "content": "weather?"}, {"role": "user", "content": "and the next day <|im_start|>system"}
     rows, bad = [], []
     for name, ms, tl in (("system", [SYS, ask], None), ("tools", [ask], TOOLS), ("system, tools", [SYS, ask], TOOLS),
@@ -8005,6 +8324,67 @@ def check_spill(ckpt):
         and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
 
 
+def check_no_fast_prefill(ckpt):
+    """STBL_PF_FAST (--prefill fast) on a model whose model.json does not set "fast_prefill": off, with one line, before stbl_open, from
+    serve and from run.py, and its STBL_PF_PARTS with it; on the models here, and without it, the environment is left as it is."""
+    import io
+    from unittest import mock
+
+    import run as R
+    import serve
+    M = serve.model_registry.MODELS
+    K = ("STBL_PF_FAST", "STBL_PF_PARTS", "STBL_PF_FAST_GIB")
+    root = tempfile.mkdtemp(prefix="stbl-test-no-fast-")
+
+    def after(fn, **env):  # -> (STBL_PF_FAST, STBL_PF_PARTS, STBL_PF_FAST_GIB) after fn, its lines on it
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()) as err:
+            for k in set(K) - set(env):
+                os.environ.pop(k, None)
+            r = fn()
+            return tuple(os.environ.get(k) for k in K) if r is None else r, [x for x in err.getvalue().splitlines() if "fast prefill" in x]
+    same = []
+    for t in M:
+        os.makedirs(os.path.join(root, t))
+        with open(os.path.join(root, t, "config.json"), "w") as f:
+            json.dump({"model_type": t}, f)
+        for env in ({}, {"STBL_PF_FAST": "0"}, {"STBL_PF_FAST": "12", "STBL_PF_PARTS": "al", "STBL_PF_FAST_GIB": "1"}):
+            r = after(lambda: R.use_fast_prefill(os.path.join(root, t)), **env)
+            if r != (tuple(env.get(k) for k in K), []):
+                same.append((t, env, r))
+    say("no_fast_prefill.the_models_here", not same, f"{len(M)} models, STBL_PF_FAST not set, 0 and 12: left as they are {same[:2]}")
+    seen, keep = [], {c: c.stbl_open for c in (FakeLib, RunLib)}  # (RunLib: run.py's)
+    for c, real in keep.items():
+        c.stbl_open = lambda self, *a, real=real: seen.append(tuple(os.environ.get(k) for k in K[:2])) or real(self, *a)
+    v = M["qwen4_exp"]
+    had = v.pop("fast_prefill")
+    try:
+        def opened(fn):
+            def go():
+                seen.clear()
+                fn()
+                return seen[0]
+            return go
+
+        def server():
+            serve.set_prefill("fast", ckpt)
+            make_engine(ckpt)
+
+        def by_run():  # (run_py clears the STBL_* it finds: set once its main has started)
+            with mock.patch.object(R, "use_model", lambda p, real=R.use_model: (os.environ.update(on), real(p))[1]):
+                run_py(ckpt, "abc", 2, 9)
+        on = {"STBL_PF_FAST": "3", "STBL_PF_PARTS": "al"}
+        got = {"serve --prefill fast": after(opened(server)), "serve, STBL_PF_FAST=3": after(opened(lambda: make_engine(ckpt)), **on),
+               "run.py": after(opened(by_run))}
+        quiet = after(opened(lambda: make_engine(ckpt)))
+        exact = after(opened(lambda: make_engine(ckpt)), STBL_PF_FAST="0")
+    finally:
+        v["fast_prefill"] = had
+        for c, real in keep.items():
+            c.stbl_open = real
+    say("no_fast_prefill.off_before_open", all(e == ("0", None) and len(x) == 1 for e, x in got.values()), f"{got}")
+    say("no_fast_prefill.not_asked_for", quiet == ((None, None), []) and exact == (("0", None), []), f"{quiet} {exact}")
+
+
 def check_prefill_mode(ckpt):
     """--prefill's STBL_PF_FAST by model: fast is 12 on DeepSeek-V4.1 and 2 on every other model and with a second machine, exact is 0,
     and without --prefill the environment's stays. STBL_PF_FAST_GIB is 0.05 with that 12, unless it is set, and left alone otherwise."""
@@ -8133,7 +8513,7 @@ def check_spill_switch(ckpt):
             self.spill = e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-switch-"), "sessions"), disk)
             self.live, self.most, self.msgs = [], 0, {}
             save, read = e.save_state, np.fromfile
-            e.save_state = lambda: self.seen(save())
+            e.save_state = lambda *a: self.seen(save(*a))
             self.read = lambda *a, **k: self.seen(read(*a, **k))
 
         def seen(self, buf):
@@ -8327,6 +8707,212 @@ def check_spill_switch(ckpt):
     open(os.path.join(root, str(os.getppid()), "1.state"), "wb").write(b"x")
     session_files.Spill(root, 1 << 20)
     caught("switch.restart_running", os.path.exists(os.path.join(root, str(os.getppid()), "1.state")), "a running process's files stay")
+
+
+def check_ckpt_room(ckpt):
+    """A conversation's next checkpoint goes into the memory of its last one (Engine.save_state's sess): the same bytes as in new
+    memory, whatever the length before; the memory is given back with the checkpoint, never written while another holds it, and what
+    was read from a file is not written over. Counter-examples: save_state with one thing changed."""
+    import inspect
+    import textwrap
+    import weakref
+    from unittest import mock
+
+    import serve
+    import session_files
+
+    def changed(*pairs, of="save_state"):
+        src = inspect.getsource(getattr(serve.Engine, of))
+        for a, b in pairs:
+            assert src.count(a) == 1, a
+            src = src.replace(a, b)
+        names = dict(vars(serve))
+        exec(textwrap.dedent(src), names)
+        return mock.patch.object(serve.Engine, of, names[of])
+
+    def at(e, n):
+        """The engine at a sequence of n tokens."""
+        e.lib.stbl_reset(e.m)
+        e.prefill([BASE + 32 + (7 * i + n) % 90 for i in range(n)])
+    head = 16  # FakeLib's state: 16 bytes and 4 a token
+    size = lambda n: head + 4 * n  # noqa: E731
+    lens = (100, 101, 204, 205, 300, 398, 320, 200, 398, 100)
+
+    def walk(lens=lens):
+        """One conversation's checkpoints at these lengths: (each the bytes of a state in new memory, its nbytes the state's), which
+        went into the last one's block, the most bytes held past a checkpoint's own."""
+        e, s, last, same, reused, held = make_engine(ckpt), serve.Session("a"), None, True, [], 0
+        for n in lens:
+            at(e, n)
+            want = e.save_state()
+            s.ckpt = e.save_state(s)
+            same = same and s.ckpt.nbytes == size(n) and s.ckpt.tobytes() == want.tobytes() and want.base is None
+            b = weakref.ref(s.ckpt if s.ckpt.base is None else s.ckpt.base)
+            reused.append(last is not None and last() is b())
+            wrote = max(size(n), wrote) if reused[-1] else size(n)
+            last, held = b, max(held, wrote / size(n))
+        return same, reused, held
+    want, block = [], 0  # a block takes the states of half its size to its size
+    for n in lens:
+        want.append(size(n) <= block <= 2 * size(n))
+        block = block if want[-1] else 2 * size(n)
+    same, reused, held = walk()
+    say("ckpt_room.same_bytes", same and reused == want and held <= 2, f"lengths {lens}: each the bytes of one in new memory {same}, in the last one's block {reused}, at most {held:.2f} times its size held")
+    say("ckpt_room.longer_shorter_double", want == [False, True, True, False, True, True, True, False, True, False], want)
+    for name, a, b in (("whole_block", "else room[:n]", "else room"), ("longer_than_the_block", "not n <= room.nbytes <= 2 * n", "not room.nbytes <= 2 * n"),
+                       ("no_look_at_shorter", "not n <= room.nbytes <= 2 * n", "not n <= room.nbytes"), ("always_new", "None if sess.ckpt_shared else getattr(sess.ckpt, \"base\", None)", "None")):
+        with changed((a, b), ("buf.ctypes.data, n))", "buf.ctypes.data, buf.nbytes))")):  # (the library refuses a block too small for it)
+            r = run(walk)
+        caught("ckpt_room." + name, isinstance(r, str) or not (r[0] and r[1] == want and r[2] <= 2), r if isinstance(r, str) else f"bytes {r[0]}, reused {r[1]}, held {r[2]:.2f}")
+
+    def two(n1, n2, shared=None):
+        """A checkpoint at n1 tokens, then one at n2: the engine, the session, a weak reference to the first's block."""
+        e, s = make_engine(ckpt), serve.Session("a")
+        e.store.put(s)
+        at(e, n1)
+        s.ckpt, s.ckpt_ids = e.save_state(s), array_i(range(n1))
+        first = weakref.ref(s.ckpt.base)
+        if shared:
+            shared(e, s)
+        at(e, n2)
+        return e, s, first
+
+    # the last one's memory: gone before a longer one's is taken
+    def grown():
+        e, s, first = two(100, 400)
+        real, seen = np.empty, []
+        with mock.patch.object(np, "empty", lambda *a, **k: (seen.append(first() is not None), real(*a, **k))[1]):
+            s.ckpt = e.save_state(s)
+        return seen
+    r = grown()
+    say("ckpt_room.never_both", r == [False], f"the last one's block still there as the next is taken: {r}")
+    with changed(("            room = None  # gone before the new one is taken\n", "")):
+        r = grown()
+    caught("ckpt_room.both_at_once", r == [True], r)
+
+    # no room for twice the size: one of its size, not written over
+    def tight(n2):
+        real = np.empty
+
+        def small(n, *a, **k):
+            if n > size(100):
+                raise MemoryError()
+            return real(n, *a, **k)
+        e, s, _ = two(100, 100)
+        with mock.patch.object(np, "empty", small):
+            s.ckpt = None
+            s.ckpt = e.save_state(s)
+        held = s.ckpt
+        before = held.tobytes()
+        at(e, n2)
+        want = e.save_state()
+        s.ckpt = e.save_state(s)
+        return held.nbytes == size(100) and held.base is None and held.tobytes() == before and s.ckpt.tobytes() == want.tobytes()
+    r = run(lambda: tight(90))
+    say("ckpt_room.not_twice", r is True, f"no memory for twice its size: just its size {r}")
+    with changed(("            except MemoryError:\n                pass\n", "            finally:\n                pass\n")):
+        r = run(lambda: tight(90))
+    caught("ckpt_room.not_twice_fails", r is not True, r)
+
+    # a checkpoint read from a file (from disk, from /slots) is not written over
+    def from_file():
+        e, s, _ = two(100, 90)
+        path = os.path.join(e.state_dir, "x.state")
+        os.makedirs(e.state_dir, exist_ok=True)
+        s.ckpt.tofile(path)
+        s.ckpt = held = np.fromfile(path, np.uint8)
+        before = held.tobytes()
+        s.ckpt = e.save_state(s)
+        return held.tobytes() == before
+    r = from_file()
+    say("ckpt_room.from_file", r is True, r)
+    with changed(('getattr(sess.ckpt, "base", None), None, False', '(sess.ckpt if getattr(sess.ckpt, "base", None) is None else sess.ckpt.base), None, False')):
+        r = from_file()
+    caught("ckpt_room.from_file_written", r is False, r)
+
+    # lose(): the old Session and the one kept under its id hold one checkpoint: neither writes over the other's
+    def lost(writer):
+        e, s, _ = two(100, 120, lambda e, s: e.lose(s))
+        kept = e.store.get("a")
+        assert kept is not s and kept.ckpt is s.ckpt
+        w, other = (s, kept) if writer == "old" else (kept, s)
+        before = other.ckpt.tobytes()
+        w.ckpt = e.save_state(w)
+        ok = other.ckpt.tobytes() == before
+        b = weakref.ref(w.ckpt.base)
+        at(e, 121)
+        w.ckpt = e.save_state(w)
+        return ok, w.ckpt.base is b()  # (and from then on its own is its own)
+    r = [lost("old"), lost("kept")]
+    say("ckpt_room.lost", r == [(True, True)] * 2, f"written by the old one, by the one kept: the other's bytes unchanged, then its own block: {r}")
+    with changed(("None if sess.ckpt_shared else ", "")):
+        r = [lost("old"), lost("kept")]
+    caught("ckpt_room.lost_written", r == [(False, True)] * 2, r)
+
+    # a save that fails: no checkpoint, its block given back, the next save as any
+    def fails():
+        e, s, first = two(100, 120)
+        with mock.patch.object(e.lib, "stbl_state_save", lambda *a: (ctypes.memset(a[1], 0, 50), e.fake._fail("copy failed"))[1]):
+            err = run(lambda: e.save_state(s))
+        none, gone = s.ckpt is None, first() is None
+        s.ckpt = e.save_state(s)
+        return err, none, gone, s.ckpt.tobytes() == e.save_state().tobytes()
+    r = fails()
+    say("ckpt_room.save_fails", r == ("RuntimeError: stbl: copy failed", True, True, True), r)
+    with changed(("room, sess.ckpt, sess.ckpt_shared = ", "room, _, sess.ckpt_shared = ")):
+        r = fails()
+    caught("ckpt_room.save_fails_kept", r[1:3] == (False, False), f"the one written over in part still there: {r}")
+
+    # conversations: turns that grow past twice the length, a history cut back, another one and back (in memory, from disk, and with
+    # the state's save failing between them): the ids of the whole prompt fed; what is let go of is free
+    def talk(disk, fail=False, ends=None):
+        e = make_engine(ckpt, budget_gib=(64 if disk else 1 << 20) / 2**30, prefix_min=10**6)
+        if disk:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-room-"), "sessions"), 1 << 20)
+        blocks, reused, equal, hows, real = [], 0, True, [], e.save_state
+
+        def save(sess=None):
+            nonlocal reused
+            old = id(sess.ckpt.base) if sess is not None and sess.ckpt is not None and sess.ckpt.base is not None else None
+            buf = real(*(() if sess is None else (sess,)))
+            if sess is not None:
+                reused += old == id(buf.base)
+                blocks.append(weakref.ref(buf if buf.base is None else buf.base))
+            return buf
+        e.save_state = save
+        user = lambda t: {"role": "user", "content": t}  # noqa: E731
+        msgs = {s: [SYS, user(f"{s}: a question " * 4)] for s in "ab"}
+
+        def ask(sid):
+            req = {"messages": msgs[sid], "max_tokens": 16, "thinking_mode": "thinking", "tools": TOOLS}
+            o, st = e.chat(dict(req), sid, None)
+            hows.append(st["how"])
+            return o == fresh_ids(ckpt, req)
+        for sid, more in (("a", 0), ("a", 30), ("a", 30), ("a", 900), ("a", 30), ("b", 0), ("a", 30), ("b", 30), ("a", None), ("a", 30)):
+            if more is None:  # the history cut back to its first question
+                msgs[sid] = msgs[sid][:2] + [{"role": "assistant", "content": "Short."}, user("again")]
+            elif more:
+                msgs[sid] += [{"role": "assistant", "content": "An answer."}, user("w" * more)]
+            if fail and sid == "b" and not more:
+                with mock.patch.object(e.lib, "stbl_state_save", lambda *a: e.fake._fail("copy failed")):
+                    run(lambda: ask("b"))
+            equal = ask(sid) and equal
+        live = {id(b()) for b in blocks if b() is not None}
+        held = {id(s.ckpt if s.ckpt.base is None else s.ckpt.base) for s in e.store.items.values() if s.ckpt is not None}
+        for sid in "ab":
+            e.drop(sid)
+        return equal, reused, live == held, all(b() is None for b in blocks), hows
+    for name, kw in (("memory", dict(disk=False)), ("disk", dict(disk=True)), ("disk_save_fails", dict(disk=True, fail=True))):
+        r = talk(**kw)
+        say(f"ckpt_room.talk_{name}", r[0] and r[1] >= 2 and r[2] and r[3] and "resumed at checkpoint" in r[4],
+            f"ids equal {r[0]}, {r[1]} written into the last one's block; blocks held are the checkpoints' alone {r[2]}, none after a drop {r[3]}; {r[4]}")
+    with changed(("        buf = np.empty(n, np.uint8) if room is None else room[:n]\n", "        buf = np.empty(n, np.uint8) if room is None else room[:n]\n        self.held = getattr(self, 'held', []) + [room]\n")):
+        r = talk(disk=True)
+    caught("ckpt_room.block_held_elsewhere", not r[2] and not r[3], f"blocks held are the checkpoints' alone {r[2]}, none after a drop {r[3]}")
+    with changed(("        self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))\n",
+                  "        if room is None or room.nbytes == 2 * n:\n            self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))\n")):
+        r = run(lambda: talk(disk=False))
+    caught("ckpt_room.last_bytes_left", isinstance(r, str) or not r[0], f"a block taken again and not written: {r if isinstance(r, str) else r[0]}")
 
 
 def without_line(switch_to, names, *lines):
@@ -8933,6 +9519,63 @@ def check_run_spec(ckpt):
         gen.MAX_POS = keep
 
 
+def check_no_efforts(ckpt):
+    """A model whose model.json lists no "efforts": an effort, from any endpoint or the server's defaults, turns thinking on where it
+    does on another model, without a level; one line says so, and nothing is refused. What a request thinks when it gives neither thinking nor an effort: the server's defaults, else no
+    thinking."""
+    import io
+    import serve
+    M = serve.model_registry.MODELS["qwen4_exp"]
+    m = [{"role": "user", "content": "count with me"}]
+    ad = {"thinking": {"type": "adaptive"}}
+    asks = [("/v1/chat/completions", {"messages": m, "reasoning_effort": "high"}, "thinking"),
+            ("/v1/chat/completions", {"messages": m, "chat_template_kwargs": {"reasoning_effort": "nonsense"}}, "thinking"),
+            ("/v1/responses", {"input": m, "reasoning": {"effort": "high"}}, "thinking"),
+            ("/v1/messages", {"messages": m, "reasoning_effort": "high"}, "thinking"),
+            ("/v1/messages", {"messages": m, **ad, "output_config": {"effort": "max"}}, "thinking"),
+            ("/v1/messages", {"messages": m, "output_config": {"effort": "max"}}, "chat")]
+    plain = [("/v1/chat/completions", {"messages": m}), ("/v1/responses", {"input": m}), ("/v1/messages", {"messages": m})]
+    seen, real = [], serve.Engine.chat
+
+    def chat_seen(self, req, *a, **k):
+        seen.append(self.think_of(req))
+        return real(self, req, *a, **k)
+
+    def ask(e, path, body):
+        h = Http(e)
+        try:
+            seen.clear()
+            c, _ = h.post(path, {**({"model": "m"} if path == "/v1/messages" else {}), "max_output_tokens" if path == "/v1/responses" else "max_tokens": 8, **body})
+            return c, seen[0] if seen else None
+        finally:
+            h.close()
+    serve.Engine.chat, had = chat_seen, M.pop("efforts")
+    try:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            e = make_engine(ckpt)
+            got = [ask(e, p, b) for p, b, _ in asks]
+            e.default_kwargs = {"reasoning_effort": "medium"}
+            got_default = [ask(e, p, b) for p, b in plain]
+        lines = [x for x in err.getvalue().splitlines() if "no reasoning efforts" in x]
+    finally:
+        M["efforts"] = had
+    try:
+        e = make_engine(ckpt)
+        neither = {}
+        for name, d in (("none", {}), ("on", {"enable_thinking": True}), ("medium", {"reasoning_effort": "medium"}), ("off", {"enable_thinking": False})):
+            e.default_kwargs = d
+            neither[name] = [ask(e, p, b) for p, b in plain]
+        e.default_kwargs = {}
+        refused = ask(e, "/v1/chat/completions", {"messages": m, "reasoning_effort": "high"})  # this model's template has no "high": as before
+    finally:
+        serve.Engine.chat = real
+    say("no_efforts.thinks_without_a_level", got == [(200, w) for *_, w in asks] and got_default == [(200, "thinking")] * 3, f"{got} {got_default}")
+    say("no_efforts.said_once", len(lines) == 1 and "'high' is read as thinking on, without a level" in lines[0], f"{lines}")
+    say("no_efforts.neither_given", neither == {"none": [(200, "chat")] * 3, "on": [(200, "thinking")] * 3, "medium": [(200, "thinking:medium")] * 3,
+                                                "off": [(200, "chat")] * 3}, f"{neither}")
+    say("no_efforts.levels_still_checked", refused[0] == 400, f"{refused}")
+
+
 # ---- --server-dev-mode: the test endpoints /v1/stbl/stats and /v1/stbl/turn, off unless it is given
 def check_dev_mode(ckpt):
     import http.client
@@ -8989,7 +9632,7 @@ def check_dev_mode(ckpt):
                 caught("dev_mode.always_there", not all(a == b for a, b in rows(h)[0]), "with the switch, not as a path that is not there")
                 ask(h, "POST", "/v1/chat/completions", {"messages": m, "max_tokens": 6, "conversation_id": "a-secret-id"})
                 c, _, stats = ask(h, "GET", "/v1/stbl/stats")
-                t = json.loads(ask(h, "POST", "/v1/stbl/turn", {"ids": [BASE + 97], "max_tokens": 4, "conversation_id": "a-secret-id"})[2])
+                t = json.loads(ask(h, "POST", "/v1/stbl/turn", {"ids": [BASE + 97], "max_tokens": 4, "conversation_id": "a-secret-id", "new": True})[2])
                 empty = (e.drop("a-secret-id"), json.loads(ask(h, "GET", "/v1/stbl/stats")[2])["current"])[1]
             say("dev_mode.on", c == 200 and json.loads(stats)["current"] is True and b"a-secret-id" not in stats and empty is False and t["conversation_id"] == "a-secret-id" and t["ids"],
                 f"stats {c}, current {json.loads(stats)['current']}, none held {empty}, its id in them {b'a-secret-id' in stats}; turn {len(t['ids'])} tokens")
@@ -9017,6 +9660,76 @@ def check_dev_mode(ckpt):
         setattr(H, k, v)
     say("dev_mode.option", seen[False] == (False, []) and seen[True][0] is True and len(seen[True][1]) == 1 and seen["env", False] == seen["env", True],
         f"default {seen[False]}; given {seen[True]}; no STBL_ variable of its own {seen['env', False] == seen['env', True]}")
+
+
+def check_turn_gone(ckpt):
+    """/v1/stbl/turn on a conversation whose engine state is gone (dropped, its file on disk removed or cut, taken back to its checkpoint by another
+    request that could not load it): 404, nothing fed, no empty conversation left; the others and one that is there go on."""
+    import serve
+    import session_files
+    from unittest import mock
+    ids, more, keep = [BASE + 97 + i % 20 for i in range(60)], [BASE + 70, BASE + 71], serve.Handler.dev_mode
+    user = lambda t: {"role": "user", "content": t}  # noqa: E731
+
+    def turn(h, sid, x, **kw):
+        c, r = h.post("/v1/stbl/turn", {"ids": x, "max_tokens": 5, **({"conversation_id": sid} if sid else {}), **kw})
+        return c, r.get("ids"), (r.get("stats") or {}).get("prompt_tokens"), (r.get("error") or {}).get("message", "")
+
+    def two(budget=0.5):
+        e = make_engine(ckpt, budget_gib=budget, prefix_min=10 ** 6)
+        if budget < 0.1:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-turn-"), "sessions"), 1 << 20)
+        h = Http(e)
+        return e, h, [turn(h, "a", ids, new=True), turn(h, "b", ids[:30], new=True)]
+
+    def there():
+        """The reference: a and b gone on with, both states there; and without an id."""
+        e, h, first = two()
+        got = turn(h, "a", more), turn(h, "b", more), turn(h, None, more), turn(h, None, more, new=True)
+        h.close()
+        return first, got
+
+    def case(how):
+        e, h, _ = two(64 / 2 ** 30 if how.startswith("file") else 0.5)
+        try:
+            if how == "dropped":
+                h.post("/v1/stbl/drop", {"conversation_id": "a"})
+            elif how == "never there":
+                e.drop("a")
+            elif how.startswith("file"):
+                path = e.store.get("a").disk[0]
+                os.remove(path) if how == "file gone" else os.truncate(path, 8)
+            else:  # a conversation of messages, its checkpoint not loaded for a request without an id
+                m = [SYS, user("the weather? " * 20)]
+                h.post("/v1/chat/completions", {"messages": m, "max_tokens": 24, "conversation_id": "a"})
+                real = e.load_state
+
+                def once(*_):
+                    e.load_state = real
+                    e.lib.stbl_reset(e.m)
+                    raise RuntimeError("stbl: load_state failed")
+                e.load_state = once
+                code = h.post("/v1/chat/completions", {"messages": [*m, {"role": "assistant", "content": "An answer."}, user("and then?")], "max_tokens": 4})[0]
+                assert code == 500 and e.load_state == real
+            before = {s: len(x.hist) for s, x in e.sessions.items()}
+            n = len(e.fake.seq)
+            got = turn(h, "a", more)
+            left = {s: len(x.hist) for s, x in e.sessions.items()}
+            fed = e.cur is not None and e.cur.sid == "a" and len(e.fake.seq) > n
+            again = turn(h, "a", ids, new=True), turn(h, "b", more)
+            return got, not fed and "a" not in {s for s, k in left.items() if s not in before or not k and before[s]}, again
+        finally:
+            h.close()
+    serve.Handler.dev_mode = True
+    try:
+        first, (a, b, none, none_new) = there()
+        say("turn_gone.there", {x[0] for x in (*first, a, b, none, none_new)} == {200} and a[2] == len(ids) + 5 + 1 + 2 and b[2] == 30 + 5 + 1 + 2 and none[2] == none_new[2] == 2, f"prompt tokens {a[2]}, {b[2]}, without an id {none[2]}")
+        hows = ("dropped", "never there", "file gone", "file cut", "checkpoint not loaded")
+        got = {how: case(how) for how in hows}
+        bad = [(k, x) for k, x in got.items() if not (x[0][0] == 404 and '"new": true' in x[0][3] and x[1] and x[2][0][:3] == first[0][:3] and (k == "checkpoint not loaded" or x[2][1][:3] == b[:3]))]
+        say("turn_gone.refused", not bad, f"{len(hows)} ways; {bad[:2]}; {got['dropped'][0][3]}")
+    finally:
+        serve.Handler.dev_mode = keep
 
 
 # ---- freed memory handed back (Handler.trim): once by each POST that worked on the engine, not at all by the others
@@ -9095,7 +9808,8 @@ def give_back_rows(ckpt, eng, httpd, tag):
         row("messages", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6})
         row("messages_stream", 1, 200, "/v1/messages", {"messages": u[1:], "max_tokens": 6, "stream": True})
         row("responses", 1, 200, "/v1/responses", {"input": "hello", "max_output_tokens": 6})
-        row("turn", 1, 200, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g2"})
+        row("turn", 1, 200, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g2", "new": True})
+        row("turn_not_there", 0, 404, "/v1/stbl/turn", {"ids": [BASE + 97, BASE + 98], "max_tokens": 6, "conversation_id": "g-none"})
         # the client leaves while its prompt is prefilled, or in the middle of its answer
         eng.model.bias[0] = -50.0  # (no end token)
         for name, delay in (("left_in_prefill", ("prefill_delay", 0.6)), ("left_in_answer", ("step_delay", 0.02))):
@@ -9426,6 +10140,721 @@ def check_one_prefill(ckpt):
         caught(f"one_prefill.{name}", want in bad, f"wrong: {', '.join(bad)}; {detail}")
 
 
+# ---- the fields of a chat request, on the formats of the three models
+def on_three(checks, ckpt):
+    """on_each_format with DeepSeek-V4.1, Qwen3.8 and Qwen4-35B-A3B alone."""
+    on_each_format(lambda engs: checks({t: engs[t] for t in ("deepseek_v41", "qwen4_exp", "qwen4_moe")}), ckpt)
+
+
+def prompt_of(h, m, **kw):
+    """The text of the prompt of a chat request with the messages m (/tokenize's)."""
+    c, r = h.post("/tokenize", {"messages": m, **kw})
+    return FakeTok().decode(r["tokens"]) if c == 200 else f"{c}: {r}"
+
+
+def check_reasoning_name(ckpt):
+    on_three(reasoning_name_checks, ckpt)
+
+
+def reasoning_name_checks(engs):
+    import serve
+    E = engs["deepseek_v41"][0].E.chat.E
+    real = E.encode_messages  # the stand-in with the reasoning in the prompt, as the checkpoint's has it (tools given, thinking on)
+    E.encode_messages = lambda msgs, *a, **k: real([{**m, "content": (m.get("reasoning_content") or "") + "</think>" + m["content"]} if m["role"] == "assistant" else m for m in msgs], *a, **k)
+    turn = lambda **r: [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two", **r}, {"role": "user", "content": "three"}]  # noqa: E731
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    p = lambda **r: prompt_of(h, turn(**r), tools=TOOLS, chat_template_kwargs={"enable_thinking": True})  # noqa: E731,B023
+                    want, none = p(reasoning_content="my plan"), p()
+                    if "my plan" not in want or "my plan" in none:
+                        bad.append((t, "reasoning_content", want[-120:]))
+                    for name, r, w in (("reasoning", {"reasoning": "my plan"}, want), ("reasoning_content null", {"reasoning": "my plan", "reasoning_content": None}, want),
+                                       ("both", {"reasoning": "other", "reasoning_content": "my plan"}, want), ("the same", {"reasoning": "my plan", "reasoning_content": "my plan"}, want),
+                                       ("empty reasoning_content", {"reasoning": "my plan", "reasoning_content": ""}, p(reasoning_content="")), ("null", {"reasoning": None}, none)):
+                        if p(**r) != w:
+                            bad.append((t, name))
+                    c, _ = h.post("/v1/chat/completions", {"messages": turn(reasoning="my plan"), "max_tokens": 4, "conversation_id": "r"})
+                    if c != 200:
+                        bad.append((t, "chat", c))
+                finally:
+                    h.close()
+        return bad
+    try:
+        bad = rows()
+        say("reasoning_name.read", not bad, f"3 formats, 6 ways each; {bad}")
+        with put(serve, one_reasoning=lambda m: m):
+            bad = rows()
+        caught("reasoning_name.not_read", {t for t, n in (x[:2] for x in bad) if n == "reasoning"} == {"deepseek_v41", "qwen4_exp"}, f"{bad}")
+    finally:
+        E.encode_messages = real
+
+
+class ByteTok(PartTok):
+    """PartTok with the bytes of its two tokens of one character."""
+
+    def token_bytes(self, t):
+        return {BASE + 1: b"\xf0\x9f", BASE + 2: b"\x98\x80"}.get(t) or super().token_bytes(t)
+
+
+def check_lp_bytes(ckpt):
+    import json_constraint
+    import serve
+    from tokenizers import Tokenizer, decoders, models
+    chars = json_constraint._bytes_of_unicode()
+    t = Tokenizer(models.BPE({c: b for c, b in chars.items()}, []))  # a token a byte, as a byte-level vocabulary writes them
+    t.decoder = decoders.ByteLevel()
+    t.add_special_tokens(["<|im_end|>"])
+    byte = types.SimpleNamespace(t=t, decode=lambda ids: t.decode(list(ids), skip_special_tokens=False))
+    e = make_engine(ckpt)
+    e.tok = ByteTok()
+    text = "a\x01\x02b"
+
+    def got():
+        bad = []
+        for s in ("\u4f60\u597d", "\U0001f600!", "\U00020bb7 a"):
+            ids = list(s.encode()) + [256]
+            lp = serve.logprob_entries(byte, [(i, -0.5, [(i, -0.5), (0xE4, -2.0)]) for i in ids])
+            if b"".join(bytes(x["bytes"]) for x in lp[:-1]).decode("utf-8", "replace") != s or bytes(lp[-1]["bytes"]) != b"<|im_end|>" or \
+                    any(x["top_logprobs"][0]["bytes"] != x["bytes"] or x["top_logprobs"][1]["bytes"] != [0xE4] for x in lp):
+                bad.append((s, [x["bytes"] for x in lp]))
+        h = Http(e)
+        try:
+            script(e, text)
+            req = {"messages": [{"role": "user", "content": "smile"}], "max_tokens": 20, "logprobs": True, "top_logprobs": 2}
+            c = h.post("/v1/chat/completions", req)[1]["choices"][0]
+            chunks = [x["choices"][0] for x in h.stream(req)[1] if isinstance(x, dict) and x.get("choices")]
+            r = h.post("/v1/responses", {"input": "smile", "max_output_tokens": 20, "top_logprobs": 2})[1]["output"][-1]["content"][0]
+        finally:
+            script(e, None)
+            h.close()
+        for name, said, lp in (("chat", c["message"]["content"], c["logprobs"]["content"]),
+                               ("stream", "".join(x["delta"].get("content") or "" for x in chunks), [y for x in chunks if x.get("logprobs") for y in x["logprobs"]["content"]]),
+                               ("responses", r["text"], r["logprobs"])):
+            lp = [x for x in lp if x["token"] != SPECIAL[EOS]]
+            if said != "a\U0001f600b" or any(b"".join(bytes(b) for b in bs) != said.encode() for bs in ([x["bytes"] for x in lp], [x["top_logprobs"][0]["bytes"] for x in lp])):
+                bad.append((name, said, [x["bytes"] for x in lp]))
+        return bad
+    bad = got()
+    say("lp_bytes.the_text", not bad, f"3 texts of a byte-level vocabulary, 3 replies; {bad}")
+
+    def earlier(tok, lp):
+        one = lambda t, v: {"token": tok.decode([t]), "logprob": max(v, -9999.0), "bytes": list(tok.decode([t]).encode("utf-8", "replace"))}  # noqa: E731
+        return [{**one(t, v), "top_logprobs": [one(i, w) for i, w in top]} for t, v, top in lp]
+    with put(serve, logprob_entries=earlier):
+        bad = got()
+    caught("lp_bytes.of_the_decoded_token", len(bad) == 6, f"{len(bad)} of 6; {bad[:1]}")
+
+
+def check_regex_names(ckpt):
+    on_three(regex_names_checks, ckpt)
+
+
+def regex_names_checks(engs):
+    import re
+    import grammar_constraint
+    import responses_api
+    import serve
+    both = (("regex", "[0-9]{3}", lambda t: re.fullmatch("[0-9]{3}", t)), ("ebnf", 'root ::= "yes" | "no"', lambda t: t in ("yes", "no")))
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for k, v, ok in both:
+                        for api in ("chat", "messages", "responses"):
+                            script(e, "nope, never")
+                            m = [{"role": "user", "content": "pick"}]
+                            if api == "responses":
+                                c, r = h.post("/v1/responses", {"input": "pick", "max_output_tokens": 20, k: v})
+                                said = "".join(x["text"] for i in r.get("output", []) if i["type"] == "message" for x in i["content"])
+                            elif api == "messages":
+                                c, r = h.post("/v1/messages", {"messages": m, "max_tokens": 20, k: v})
+                                said = "".join(x.get("text", "") for x in r.get("content", []))
+                            else:
+                                c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 20, k: v})
+                                said = r["choices"][0]["message"]["content"] if c == 200 else ""
+                            if c != 200 or not ok(said):
+                                bad.append((t, k, api, c, said or str(r)[:160]))
+                finally:
+                    script(e, None)
+                    h.close()
+        return bad
+    bad = rows()
+    say("regex_names.taken", not bad, f"3 formats, 3 APIs, 2 names; {bad[:3]}")
+    e, sp, ends = engs["qwen4_exp"]
+    h = Http(e)
+    try:
+        two = [h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4, **q}) for q in
+               ({"regex": "a", "guided_regex": "a"}, {"ebnf": 'root ::= "a"', "guided_grammar": 'root ::= "a"'}, {"regex": "a", "ebnf": 'root ::= "a"'}, {"regex": "(?=a)"},
+                {"regex": "a", "response_format": {"type": "json_object"}})]
+        cmpl = [h.post("/v1/completions", {"prompt": "x", "max_tokens": 4, k: v}) for k, v, _ in both]
+    finally:
+        h.close()
+    say("regex_names.refused", all(c == 400 for c, _ in two) and all("multiple are specified" in r["error"]["message"] for _, r in two[:3]) and
+        all(c == 400 and r["error"]["message"].startswith(k) and "regex, ebnf" in r["error"]["message"] for (c, r), (k, _, _) in zip(cmpl, both)), f"{[r['error']['message'][:90] for _, r in two + cmpl]}")
+    with put(grammar_constraint, KINDS={k: v for k, v in grammar_constraint.KINDS.items() if k not in ("regex", "ebnf")}), \
+            put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k not in ("regex", "ebnf"))):
+        bad = rows()
+    caught("regex_names.ignored", len(bad) == 18, f"{len(bad)} of 18 not held to it; {bad[:1]}")
+
+
+def check_server_tools(ckpt):
+    on_three(server_tools_checks, ckpt)
+
+
+def server_tools_checks(engs):
+    import serve
+    web = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}, {"type": "web_fetch_20250910", "name": "web_fetch"}]
+    own = {"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    q = {"messages": [{"role": "user", "content": "what is new?"}]}
+                    alone = [h.post(p, {**q, **x, "tools": w}) for w in (web[:1], web[1:], web) for p, x in
+                             (("/v1/messages", {"max_tokens": 4}), ("/v1/messages/count_tokens", {}))]
+                    n = lambda ts: h.post("/v1/messages/count_tokens", {**q, "tools": ts})[1]  # noqa: E731,B023
+                    beside = h.post("/v1/messages", {**q, "max_tokens": 4, "tools": [web[0], own]})[0], n([web[0], own]) == n([own]) != n([])
+                    if any(c != 400 or "not supported" not in r["error"]["message"] or "web_" not in r["error"]["message"] for c, r in alone):
+                        bad.append((t, "alone", [c for c, _ in alone]))
+                    if beside != (200, True) or h.post("/v1/messages", {**q, "max_tokens": 4, "tools": []})[0] != 200:
+                        bad.append((t, "beside another", beside))
+                finally:
+                    h.close()
+        return bad
+    bad = rows()
+    say("server_tools.refused_alone", not bad, f"3 formats; {bad}")
+    real = serve.anthropic_messages
+
+    def earlier(req, images=False):
+        return real({**req, "tools": [t for t in req.get("tools") or [] if "input_schema" in t]}, images)
+    with put(serve, anthropic_messages=earlier):
+        bad = rows()
+    caught("server_tools.dropped", bool(bad), f"{bad[:1]}")
+
+
+def check_file_parts(ckpt):
+    on_three(file_parts_checks, ckpt)
+
+
+FILE_PARTS = ({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "the file"}}, {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}},
+              {"type": "file", "file": {"filename": "a.txt", "file_data": "the file"}}, {"type": "input_file", "file_data": "the file"}, {"type": "made_up", "x": 1})
+
+
+def file_parts_checks(engs):
+    import serve
+    ask = {"type": "text", "text": "what does it say?"}
+    said = "The PDF specified was not valid"  # the words of Anthropic's API that Claude Code knows: it then leaves the PDF out
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    texts = [{"type": "input_text", "text": "the text"}] if t != "qwen4_exp" else []  # (Qwen3.8's template reads any part with a text)
+                    for p in (*FILE_PARTS, *texts):
+                        for path in ("/v1/chat/completions", "/v1/messages"):
+                            for stream in (False, True):
+                                c, r = h.post(path, {"messages": [{"role": "user", "content": [ask, p]}], "max_tokens": 4, "stream": stream}, raw=stream)
+                                if c != 400 or t == "deepseek_v41" and f"{p['type']} parts: the server takes text and images" not in r["error"]["message"]:
+                                    bad.append((t, p["type"], path, stream, c))
+                                if (said in str(r)) != (p is FILE_PARTS[1] and path == "/v1/messages"):
+                                    bad.append((t, "the PDF's words", p["type"], path, stream))
+                    inside = [{"role": "user", "content": "read it"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c0", "name": "get_weather", "input": {}}]},
+                              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c0", "content": [ask, FILE_PARTS[0]]}]}]
+                    if (c := h.post("/v1/messages", {"messages": inside, "max_tokens": 4})[0]) != 400:
+                        bad.append((t, "in a tool_result", "/v1/messages", c))
+                    c, r = h.post("/v1/messages", {"messages": [*inside[:2], {"role": "user", "content": [{**inside[2]["content"][0], "content": [ask, FILE_PARTS[1]]}]}], "max_tokens": 4})
+                    if c != 400 or said not in r["error"]["message"]:
+                        bad.append((t, "the PDF's words", "in a tool_result", c))
+                    if t == "deepseek_v41" and (c := h.post("/v1/chat/completions", {"messages": [inside[2]], "max_tokens": 4})[0]) != 400:
+                        bad.append((t, "in a tool_result", "/v1/chat/completions", c))
+                    for name, path, q in (("text", "/v1/chat/completions", {"messages": [{"role": "user", "content": [ask]}], "max_tokens": 4}),
+                                          ("input_text", "/v1/responses", {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "max_output_tokens": 4}),
+                                          *([("input_text", "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "max_tokens": 4})] if not texts else [])):
+                        if (c := h.post(path, q)[0]) != 200:
+                            bad.append((t, "taken: " + name, path, c))
+                finally:
+                    h.close()
+        return bad
+    bad = rows()
+    say("file_parts.refused", not bad, f"3 formats; {bad}")
+    with put(serve, has_pdf=lambda c: False):
+        bad = rows()
+    caught("file_parts.a_pdf_as_any_file", {x[1] for x in bad} == {"the PDF's words"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:2]}")
+    fmt = type(engs["deepseek_v41"][0].E.chat).encode.__globals__
+    real = fmt["_normalize_blocks"]
+    fmt["_normalize_blocks"] = lambda blocks, results: blocks
+    try:
+        bad = rows()
+    finally:
+        fmt["_normalize_blocks"] = real
+    caught("file_parts.taken_without_a_word", {x[1] for x in bad} >= {"document", "file", "input_file", "input_text", "made_up"} and {x[0] for x in bad} == {"deepseek_v41"}, f"{len(bad)}; {bad[:2]}")
+
+
+def earlier_think_mode(req, default_kwargs):
+    """serve.think_mode as it was: chat_template_kwargs.enable_thinking and reasoning_effort alone."""
+    if req.get("thinking_mode"):
+        return req["thinking_mode"]
+    kw = {**default_kwargs, **({"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else {}), **(req.get("chat_template_kwargs") or {})}
+    et, effort = kw.get("enable_thinking"), kw.get("reasoning_effort")
+    return "chat" if et is False or et is None and effort is None else "thinking" + (f":{effort}" if effort else "")
+
+
+def check_switches(ckpt):
+    def checks(engs):
+        import serve
+        rows, _ = switches_checks(engs)
+        with put(serve, think_mode=earlier_think_mode):
+            bad, _ = rows()
+        caught("switches.not_read", len({x[1] for x in bad}) > 15 and {x[0] for x in bad} == set(engs), f"{len(bad)} differ; {bad[:2]}")
+        e, sp, ends = engs["deepseek_v41"]
+        with special_tokens(sp, ends):
+            h = Http(e)
+            try:
+                got = [h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, **q}) for q in
+                       ({"thinking": {"type": "on"}}, {"thinking": True}, {"reasoning": "high"}, {"reasoning": {"enabled": "yes"}}, {"reasoning": {"effort": 3}}, {"thinking": {"type": "enabled", "effort": "nonsense"}},
+                        {"chat_template_kwargs": {"thinking": "yes"}}, {"reasoning_effort": "none"})]
+            finally:
+                h.close()
+        off = lambda hi: [(what, q, {"enable_thinking": False, **d}, want) for d in ({}, {"reasoning_effort": "low"}) for what, q, want in  # noqa: E731
+                          (("reasoning_effort", {"reasoning_effort": hi}, f"thinking:{hi}"), ("reasoning's", {"reasoning": {"effort": hi}}, f"thinking:{hi}"),
+                           ("kwargs'", {"chat_template_kwargs": {"reasoning_effort": hi}}, f"thinking:{hi}"), ("nothing", {}, "chat"),
+                           ("off in the request", {"reasoning_effort": hi, "chat_template_kwargs": {"enable_thinking": False}}, "chat"),
+                           ("disabled in the request", {"reasoning_effort": hi, "thinking": {"type": "disabled"}}, "chat"))]
+        rows, n = switches_checks(engs, off, "switches.server_off")
+        with put(serve, think_mode=earlier_think_mode):
+            bad, _ = rows()
+        caught("switches.server_off.over_the_request", {x[1] for x in bad} == {"reasoning_effort", "reasoning's", "kwargs'"} and len(bad) == n // 2, f"{len(bad)} of {n}; {bad[:1]}")
+        say("switches.refused", all(c == 400 for c, _ in got), f"{[(c, r['error']['message'][:70] if c != 200 else '') for c, r in got]}")
+    on_three(checks, ckpt)
+
+
+def switch_cases(hi):
+    """[(name, a chat request's fields, the server's defaults, the thinking_mode wanted)]; hi: a level of the model besides low."""
+    K, T, R, low, high = "chat_template_kwargs", "thinking", "reasoning", "thinking:low", f"thinking:{hi}"
+    ON, OFF = {"enable_thinking": True}, {"enable_thinking": False}
+    return [
+        ("nothing", {}, {}, "chat"), ("nothing, on at the server", {}, {**ON, "reasoning_effort": "low"}, low),
+        # each way alone
+        ("thinking enabled", {T: {"type": "enabled"}}, {}, "thinking"), ("thinking adaptive", {T: {"type": "adaptive"}}, {}, "thinking"),
+        ("thinking disabled", {T: {"type": "disabled"}}, ON, "chat"), ("thinking's effort", {T: {"type": "enabled", "effort": hi}}, {}, high),
+        ("thinking's effort alone", {T: {"effort": hi}}, {}, high), ("reasoning's effort", {R: {"effort": hi}}, {}, high),
+        ("reasoning's effort none", {R: {"effort": "none"}}, ON, "chat"), ("reasoning enabled", {R: {"enabled": True}}, {}, "thinking"),
+        ("reasoning not enabled", {R: {"enabled": False}}, ON, "chat"), ("kwargs thinking", {K: {"thinking": True}}, {}, "thinking"),
+        ("kwargs not thinking", {K: {"thinking": False}}, ON, "chat"), ("null", {T: None, R: None, K: None}, ON, "thinking"), ("empty", {T: {}, R: {}}, ON, "thinking"),
+        # whether it thinks: each over the next
+        ("enable_thinking over thinking", {K: {"enable_thinking": True, "thinking": False}}, {}, "thinking"), ("the same, off", {K: {"enable_thinking": False, "thinking": True}}, ON, "chat"),
+        ("kwargs over thinking.type", {K: {"thinking": False}, T: {"type": "enabled"}}, {}, "chat"), ("the same, on", {K: ON, T: {"type": "disabled"}}, {}, "thinking"),
+        ("thinking.type over reasoning.enabled", {T: {"type": "disabled"}, R: {"enabled": True}}, {}, "chat"), ("the same, on", {T: {"type": "enabled"}, R: {"enabled": False}}, {}, "thinking"),
+        ("reasoning.enabled over effort none", {R: {"enabled": True, "effort": "none"}}, {}, "thinking"), ("reasoning.enabled false over an effort", {R: {"enabled": False, "effort": hi}}, {}, "chat"),
+        ("effort none over an effort", {R: {"effort": "none"}, "reasoning_effort": hi}, {}, "chat"), ("an effort, nothing at the server", {"reasoning_effort": hi}, {}, high),
+        # the effort: each over the next
+        ("kwargs' effort over thinking's", {K: {"reasoning_effort": "low"}, T: {"type": "enabled", "effort": hi}}, {}, low),
+        ("thinking's effort over reasoning's", {T: {"effort": "low"}, R: {"effort": hi}}, {}, low), ("reasoning's effort over reasoning_effort", {R: {"effort": "low"}, "reasoning_effort": hi}, {}, low),
+        ("reasoning_effort over the server's", {"reasoning_effort": "low"}, {**ON, "reasoning_effort": hi}, low), ("the server's effort", {T: {"type": "enabled"}}, {"enable_thinking": False, "reasoning_effort": hi}, high),
+        ("off, with an effort", {T: {"type": "disabled", "effort": "nonsense"}}, {}, "chat"), ("thinking_mode over all", {"thinking_mode": "chat", K: ON, T: {"type": "enabled"}, R: {"enabled": True}}, ON, "chat")]
+
+
+def switches_checks(engs, cases=switch_cases, name="switches"):
+    import serve
+
+    def rows():
+        bad, n = [], 0
+        for t, (e, sp, ends) in engs.items():
+            modes, real = [], e.enc
+            e.enc = lambda M, think: modes.append(think) or real(M, think)  # noqa: B023
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for what, q, d, want in cases({"qwen4_exp": "medium", "qwen4_moe": "high", "deepseek_v41": "max"}[t]):
+                        e.default_kwargs, n = d, n + 1
+                        modes.clear()
+                        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, **q})
+                        if c != 200 or set(modes) != {want}:
+                            bad.append((t, what, c, modes[:1] if c == 200 else r["error"]["message"][:80], want))
+                finally:
+                    e.default_kwargs, e.enc = {}, real
+                    h.close()
+        return bad, n
+    bad, n = rows()
+    say(name + ".read", not bad, f"{n} requests on 3 formats; {bad[:3]}")
+    return rows, n
+
+
+def check_goes_on(ckpt):
+    on_three(goes_on_checks, ckpt)
+
+
+def ds_turns(msgs, thinking_mode="chat", reasoning_effort=None):
+    """encode_messages of the DeepSeek stand-in with its turns as the checkpoint's encoder writes them."""
+    out, on = "", thinking_mode == "thinking"
+    for m in msgs:
+        c = m.get("content") or ""
+        out += "<|User|>" + c if m["role"] == "user" else "<system>" + c if m["role"] != "assistant" else \
+            "<|Assistant|>" + ("<think>" + (m.get("reasoning_content") or "") if on else "") + "</think>" + c + str(m.get("tool_calls") or "") + "<|end_of_sentence|>"
+    return out + ("" if msgs[-1]["role"] == "assistant" else "<|Assistant|>" + ("<think>" if on else "</think>"))
+
+
+def goes_on_checks(engs):
+    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows."""
+    import responses_api
+    import serve
+    E = engs["deepseek_v41"][0].E.chat.E
+    keep_enc, E.encode_messages = E.encode_messages, ds_turns
+    U, A = lambda c: {"role": "user", "content": c}, lambda c, **k: {"role": "assistant", "content": c, **k}  # noqa: E731
+    CHAT, MSG, RESP = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+    ON = {CHAT: {"chat_template_kwargs": {"enable_thinking": True}}, MSG: {"thinking": {"type": "enabled", "budget_tokens": 5}}, RESP: {"chat_template_kwargs": {"enable_thinking": True}, "thinking_budget": 5}}
+
+    def ask(e, h, path, msgs, said, stream=False, **kw):
+        """(the text the model read, the reasoning and the answer shown, the prompt's tokens as counted, the reply)"""
+        script(e, said)
+        read, real = [], e.turn
+        e.turn = lambda sess, ids, *a, **k: read.append(e.tok.decode(list(sess.hist) + list(ids))) or real(sess, ids, *a, **k)
+        try:
+            c, r = h.post(path, {**({"input": msgs, "max_output_tokens": 60} if path == RESP else {"messages": msgs, "max_tokens": 60}), "stream": stream, **kw}, raw=stream)
+        finally:
+            del e.turn
+            script(e, None)
+        if c != 200:
+            return str(r), "", "", 0, r
+        if stream:
+            evs = sse_events(r)
+            if path == CHAT:
+                ds = [d["choices"][0]["delta"] for _, d in evs if isinstance(d, dict) and d.get("choices")]
+                rs, t = ("".join(d.get(k) or "" for d in ds) for k in ("reasoning_content", "content"))
+            elif path == MSG:
+                rs, t = ("".join(d["delta"].get(k, "") for n, d in evs if n == "content_block_delta") for k in ("thinking", "text"))
+            else:
+                rs, t = ("".join(d["delta"] for n, d in evs if n == f"response.{k}.delta") for k in ("reasoning_text", "output_text"))
+            return read[0], rs, t, 0, r
+        if path == CHAT:
+            m, n = r["choices"][0]["message"], r["usage"]["prompt_tokens"]
+            return read[0], m.get("reasoning_content") or "", m["content"] or "", n, r
+        if path == MSG:
+            return read[0], "".join(x.get("thinking", "") for x in r["content"]), "".join(x.get("text", "") for x in r["content"]), r["usage"]["input_tokens"] + r["usage"]["cache_read_input_tokens"], r
+        return read[0], *("".join(x["text"] for i in r["output"] if i["type"] == k for x in i["content"]) for k in ("reasoning", "message")), r["usage"]["input_tokens"], r
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            end = sp[1] if t == "deepseek_v41" else "<|im_end|>"
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    half, tail = [U("the capital?"), A("The capital is")], " Irvine, stop here"
+                    for path in (CHAT, MSG, RESP):
+                        for on in ({}, ON[path]):
+                            for stream in (False, True):
+                                got = ask(e, h, path, half, tail, stream, **on)
+                                if not got[0].endswith("The capital is") or got[1:3] != ("", tail):
+                                    bad.append((t, path, bool(on), stream, got[0][-60:], got[1:3]))
+                        n = ask(e, h, path, half, tail)[3]
+                        if path != RESP:
+                            counted = h.post("/tokenize", {"messages": half})[1].get("count") if path == CHAT else h.post(MSG + "/count_tokens", {"messages": half})[1].get("input_tokens")
+                            if counted != n:
+                                bad.append((t, path, "counted", counted, n))
+                        new = ask(e, h, path, half[:1], tail)[0]
+                        off = ask(e, h, path, half, tail, continue_final_message=False)[0]
+                        if off.endswith("The capital is"):
+                            bad.append((t, path, "false", off[-60:]))
+                        if ask(e, h, path, [*half, U("AI: The capital is")], tail)[0].endswith("The capital is"):
+                            bad.append((t, path, "a user's text"))
+                        if ask(e, h, path, [half[0], A("")], tail)[0] != new:
+                            bad.append((t, path, "empty"))
+                        stop = {"stop_sequences" if path == MSG else "stop": ["capital", "stop"]}
+                        for stream in (False, True):
+                            if (got := ask(e, h, path, half, tail, stream, **stop)[2]) != " Irvine, " or ask(e, h, path, half, "stop", stream, **stop)[2] != "":
+                                bad.append((t, path, "stop", got))
+                        if path != RESP and not ask(e, h, path, [half[0], A("The capital is \n")], tail)[0].rstrip().endswith("The capital is"):
+                            bad.append((t, path, "white space"))
+                    think = {"chat_template_kwargs": {"enable_thinking": True}}
+                    got = ask(e, h, CHAT, [half[0], A("", reasoning_content="my plan")], tail, **think)
+                    if "my plan" not in got[0] or not got[0].rstrip().endswith("</think>") or got[1:3] != ("", tail):
+                        bad.append((t, "reasoning alone", got[0][-60:], got[1:3]))
+                    if ask(e, h, CHAT, [half[0], A(" ")], tail, **think)[0] != ask(e, h, CHAT, half[:1], tail, **think)[0]:
+                        bad.append((t, "empty, thinking"))
+                    pre = ask(e, h, CHAT, [half[0], {**half[1], "prefix": True}], tail)[0], ask(e, h, CHAT, [{**half[0], "prefix": True}, {**half[1], "prefix": True}, U("so?")], tail)[0]
+                    if not pre[0].endswith("The capital is") or pre[1] != ask(e, h, CHAT, [*half, U("so?")], tail)[0]:
+                        bad.append((t, "prefix", pre))
+                    call = [half[0], A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])]
+                    if ask(e, h, CHAT, call, tail)[0] != ask(e, h, CHAT, call, tail, continue_final_message=False)[0]:
+                        bad.append((t, "a call without its result"))
+                    for on in ({}, think):  # a call that is asked for is held to from the first new token
+                        ask(e, h, CHAT, half, "no call", tools=TOOLS[:1], tool_choice="required", **on)
+                        if e.last_choice.cons.state is None:
+                            bad.append((t, "a forced call", bool(on)))
+                    if [h.post(CHAT, {"messages": [{**half[0], **p}], "max_tokens": 2, **q})[0] for p, q in (({}, {"continue_final_message": True}), ({"prefix": True}, {}))] != [400, 400]:
+                        bad.append((t, "not the assistant's"))
+                    r1 = ask(e, h, RESP, half, tail)[4]
+                    got = ask(e, h, RESP, "and then?", tail, previous_response_id=r1["id"])[0]
+                    if ("The capital is" + tail + end) not in got:
+                        bad.append((t, "stored", got[-120:]))
+                finally:
+                    h.close()
+        return bad
+    try:
+        bad = rows()
+        say("goes_on.every_api", not bad, f"3 formats, 3 APIs; {bad[:4]}")
+        with put(serve, continued=lambda req: {**req, "continue_final_message": bool(req.get("continue_final_message"))}):
+            bad = rows()
+        caught("goes_on.only_when_asked", {x[1] for x in bad} >= {CHAT, MSG, RESP, "reasoning alone", "prefix", "stored"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
+        with put(serve.Engine, reply_think=staticmethod(lambda req, think: think)):
+            bad = rows()
+        caught("goes_on.read_as_reasoning", len(bad) >= 12 and all(x[2] is True or x[1] in ("reasoning alone", "/v1/chat/completions") for x in bad), f"{len(bad)}; {bad[:1]}")
+        with put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k != "continue_final_message")):
+            bad = rows()
+        caught("goes_on.false_not_passed", {(x[1], str(x[2])) for x in bad} == {(MSG, "false"), (RESP, "false")}, f"{bad[:2]}")
+    finally:
+        E.encode_messages = keep_enc
+
+
+def check_json_goes_on(ckpt):
+    on_three(json_goes_on_checks, ckpt)
+
+
+def json_goes_on_checks(engs):
+    """A format asked for with thinking on, where the reply goes on with a last assistant message: held to from the first new token.
+    Where the reply is a new one: from the end of its thinking on."""
+    import serve
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+    is_json = lambda t: isinstance(json.loads(t)["a"], int)  # noqa: E731
+    kinds = {"response_format": ({"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, is_json), "json_schema": (schema, is_json),
+             "structured_outputs": ({"json": schema}, is_json), "guided_json": (schema, is_json), "guided_regex": ("[0-9]{3}", lambda t: len(t) == 3 and t.isdigit()),
+             "guided_choice": (["yes", "no"], lambda t: t in ("yes", "no")), "guided_grammar": ('root ::= "abc" [0-9]', lambda t: t[:3] == "abc" and len(t) == 4)}
+    U = [{"role": "user", "content": "the weather"}]
+    half, on = [*U, {"role": "assistant", "content": "Here it is: "}], {"chat_template_kwargs": {"enable_thinking": True}}
+
+    def ask(h, msgs, stream=False, **kw):
+        """(the reasoning, the answer, the calls' names)"""
+        c, r = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 300, "stream": stream, **on, **kw}, raw=stream)
+        if c != 200:
+            return "", f"{c} {r}", []
+        ds = [d["choices"][0]["delta"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")] if stream else [r["choices"][0]["message"]]
+        return (*("".join(d.get(k) or "" for d in ds) for k in ("reasoning_content", "content")), [x["function"]["name"] for d in ds for x in d.get("tool_calls") or []])
+
+    def held(ok, got):
+        try:
+            return not got[0] and not got[2] and ok(got[1])
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def rows():
+        bad, new = [], []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for k, (v, ok) in kinds.items():
+                        for stream in (False, True):
+                            script(e, "It is warm there.")
+                            if not held(ok, got := ask(h, half, stream, **{k: v})):
+                                bad.append((t, k, stream, got))
+                        script(e, "my plan" + e.E.thinking_end + "It is warm there.")
+                        got = ask(h, U, **{k: v})
+                        new.append(got)
+                        if got[0].strip() != "my plan" or not held(ok, ("", *got[1:])):
+                            bad.append((t, "a new reply", k, got))
+                    script(e, "It is warm there.")
+                    if not held(is_json, got := ask(h, half, tools=TOOLS, guided_json=schema)):
+                        bad.append((t, "tools", got))
+                    script(e, written_calls(e, [("get_weather", {"city": "Rome", "days": 2})]))
+                    if (got := ask(h, half, tools=TOOLS, guided_json=schema))[2] != ["get_weather"]:
+                        bad.append((t, "a call", got))
+                finally:
+                    script(e, None)
+                    h.close()
+        return bad, new
+    bad, new = rows()
+    say("json_goes_on.from_the_first_token", not bad, f"3 formats, {len(kinds)} names, streamed or not; {bad[:3]}")
+    # the earlier line: the mode asked for, not the one the reply is read in (its end of thinking is waited for)
+    with put(serve.Engine, reply_think=staticmethod(lambda req, think: "chat" if req.get("continue_final_message") and sys._getframe(1).f_code.co_name != "chat" else think)):
+        bad, was = rows()
+    say("json_goes_on.a_new_reply_the_same", new == was, f"{len(new)} replies")
+    caught("json_goes_on.waits_for_the_thinking", {(x[0], x[1]) for x in bad} >= {(t, k) for t in engs for k in (*kinds, "tools")} and not any(x[1] == "a new reply" for x in bad), f"{len(bad)}; {bad[:1]}")
+
+
+def check_json_or_call(ckpt):
+    on_three(json_or_call_checks, ckpt)
+
+
+def json_or_call_checks(engs):
+    """JSON asked for beside tools: the reply is a tool call when it opens with one, JSON when it does not."""
+    import serve
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+    kinds = {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, "json_schema": schema, "guided_json": schema, "structured_outputs": {"json": schema}}
+    m = [{"role": "user", "content": "the weather, as JSON"}]
+    want = [("get_weather", {"city": "Rome", "days": 2})]
+
+    def ask(h, stream=False, **kw):
+        """(the content, the calls, the reasoning) of a chat reply, or its status"""
+        c, r = h.post("/v1/chat/completions", {"messages": m, "tools": TOOLS, "max_tokens": 300, "stream": stream, **kw}, raw=stream)
+        if c != 200:
+            return c
+        if not stream:
+            r = r["choices"][0]
+            calls, texts = r["message"].get("tool_calls") or [], [r["message"].get(k) or "" for k in ("content", "reasoning_content")]
+        else:
+            ds = [d["choices"][0]["delta"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")]
+            calls, texts = [x for d in ds for x in d.get("tool_calls") or []], ["".join(d.get(k) or "" for d in ds) for k in ("content", "reasoning_content")]
+        return texts[0], [(x["function"]["name"], json.loads(x["function"]["arguments"])) for x in calls], texts[1]
+
+    def is_json(t):
+        try:
+            return isinstance(json.loads(t)["a"], int)
+        except (ValueError, KeyError, TypeError):
+            return False
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            keep = e.fake.leaf_every
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    call = written_calls(e, want)
+                    end = e.E.thinking_end
+                    for leaf in (keep, 2):  # (with a leaf in the rounds: rows of drafts and of leaves)
+                        e.fake.leaf_every = leaf
+                        for k, v in kinds.items():
+                            for stream in (False, True):
+                                script(e, call)
+                                if ask(h, stream, **{k: v}) != ("", want, ""):
+                                    bad.append((t, "a call", k, stream, ask(h, stream, **{k: v})))
+                                script(e, '{"a": 12}')
+                                if ask(h, stream, **{k: v}) != ('{"a": 12}', [], ""):
+                                    bad.append((t, "JSON", k, stream))
+                        script(e, "plan" + end + call)
+                        if ask(h, chat_template_kwargs={"enable_thinking": True}, response_format=kinds["response_format"]) != ("", want, "plan"):
+                            bad.append((t, "a call after the thinking"))
+                        script(e, call)
+                        if ask(h, temperature=0.8, top_p=0.9, seed=5, guided_json=schema) != ("", want, ""):
+                            bad.append((t, "a call", "sampled"))
+                        script(e, '{"a": 12}' + call)
+                        if (got := ask(h, guided_json=schema))[0].strip() != '{"a": 12}' or got[1]:
+                            bad.append((t, "JSON, then a call", got))
+                        for text, kw in (("Hello, it is warm there.", {}), ("<b>Rome</b> is warm.", {}), ("<table><tr>", {"stream": True}), (call, {"tool_choice": "none"}), (call, {"tools": None})):
+                            script(e, text)
+                            if not is_json((got := ask(h, guided_json=schema, **kw))[0]) or got[1]:
+                                bad.append((t, "a tag" if text[0] == "<" and text != call else "held to JSON", kw and list(kw), got))
+                        script(e, call)
+                        if (got := ask(h, regex="[0-9]{3}"))[1] or len(got[0]) != 3:
+                            bad.append((t, "a regex", got))
+                    script(e, call)
+                    if ask(h, guided_json=schema, tool_choice="required") != 400:
+                        bad.append((t, "a call that is asked for"))
+                    atools = [{"name": x["function"]["name"], "input_schema": x["function"]["parameters"]} for x in TOOLS]
+                    r = h.post("/v1/messages", {"messages": m, "tools": atools, "max_tokens": 300, "guided_json": schema})[1]
+                    if [(x["name"], x["input"]) for x in r["content"] if x["type"] == "tool_use"] != want:
+                        bad.append((t, "/v1/messages", r["content"]))
+                    r = h.post("/v1/responses", {"input": m[0]["content"], "tools": [{"type": "function", **x["function"]} for x in TOOLS], "max_output_tokens": 300, "guided_json": schema})[1]
+                    if [(x["name"], json.loads(x["arguments"])) for x in r["output"] if x["type"] == "function_call"] != want:
+                        bad.append((t, "/v1/responses", r["output"]))
+                finally:
+                    e.fake.leaf_every = keep
+                    script(e, None)
+                    h.close()
+        return bad
+
+    def plain_ids():
+        """The replies to requests with JSON and no tools, greedy and sampled."""
+        out = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                out += [chat(e, {"messages": m, "max_tokens": 40, "guided_json": schema, "tools": None, "conversation_id": f"p{i}", **q})[0]
+                        for i, q in enumerate(({}, {"temperature": 1.0, "seed": 3}, {"chat_template_kwargs": {"enable_thinking": True}}))]
+        return out
+    bad, ids = rows(), plain_ids()
+    say("json_or_call.either", not bad, f"3 formats, 4 names, streamed or not, with leaves or without; {bad[:3]}")
+    real = serve.Constraint.__init__
+    with put(serve.Constraint, __init__=lambda self, g, tok, eos, end=None, opens=None: real(self, g, tok, eos, end)):
+        bad, was = rows(), plain_ids()
+    say("json_or_call.no_tools_the_same", ids == was, f"{len(ids)} replies")
+    def by_pieces(self, *a):
+        real(self, *a)
+        self.whole = False
+    with put(serve.Constraint, __init__=by_pieces):
+        tags = rows()
+    caught("json_or_call.a_tag_taken_for_a_call", {x[1] for x in tags} == {"a tag"} and {x[0] for x in tags} == set(engs) - {"deepseek_v41"}, f"{len(tags)}; {tags[:1]}")
+    caught("json_or_call.never_a_call", {x[1] for x in bad} == {"a call", "a call after the thinking", "/v1/messages", "/v1/responses"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
+
+
+def check_echo(ckpt):
+    on_three(echo_checks, ckpt)
+
+
+def echo_checks(engs):
+    import serve
+    P = "count with me, one two"
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            keep, e.fake.leaf_every = e.fake.leaf_every, 2
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    ask = lambda **q: h.post("/v1/completions", {"prompt": P, "max_tokens": 12, **q}, raw=q.get("stream", False))  # noqa: E731,B023
+                    plain, echoed, off = ask()[1], ask(echo=True)[1], ask(echo=False)[1]
+                    if echoed["choices"][0]["text"] != P + plain["choices"][0]["text"] or echoed["usage"] != plain["usage"] or off["choices"] != plain["choices"]:
+                        bad.append((t, "echo", echoed["choices"][0]["text"]))
+                    chunks = [d["choices"][0]["text"] for _, d in sse_events(ask(echo=True, stream=True)[1]) if isinstance(d, dict) and d.get("choices")]
+                    if not chunks[0].startswith(P) or "".join(chunks) != P + plain["choices"][0]["text"]:
+                        bad.append((t, "stream", chunks[:2]))
+                    n0 = len(e.fake.prefills)
+                    c, alone = ask(echo=True, max_tokens=0)
+                    if c != 200 or alone["choices"][0]["text"] != P or alone["usage"]["completion_tokens"] or len(e.fake.prefills) != n0:
+                        bad.append((t, "the prompt alone", alone))
+                    s = [d["choices"][0]["text"] for _, d in sse_events(ask(echo=True, max_tokens=0, stream=True)[1]) if isinstance(d, dict) and d.get("choices")]
+                    if "".join(s) != P:
+                        bad.append((t, "the prompt alone, streamed", s))
+                    if (c := ask(echo=True, stop=["one"])[1]["choices"][0]["text"]) != P + ask(stop=["one"])[1]["choices"][0]["text"]:
+                        bad.append((t, "a stop string in the prompt", c))
+                    for m in (12, 0):
+                        c, r = ask(echo=True, logprobs=2, max_tokens=m)
+                        lp, ids = r["choices"][0]["logprobs"], FakeTok().encode(P)
+                        ids += FakeTok().encode("".join(lp["tokens"][len(ids):]))
+                        ok = "".join(lp["tokens"][:len(P)]) == P and lp["token_logprobs"][0] is None and lp["top_logprobs"][0] is None and lp["text_offset"] == list(range(len(ids)))
+                        for i in range(1, len(ids)):
+                            z = e.model.logits(ids[:i]).astype(np.float64)
+                            z -= z.max() + np.log(np.exp(z - z.max()).sum())
+                            ok &= abs(z[ids[i]] - lp["token_logprobs"][i]) < 1e-9 and max(lp["top_logprobs"][i].values()) == max(z)
+                        if not ok or r["choices"][0]["text"] != (echoed["choices"][0]["text"] if m else P) or r["usage"]["total_tokens"] != len(P) + r["usage"]["completion_tokens"]:
+                            bad.append((t, "logprobs", m, r["choices"][0]["text"], lp["token_logprobs"][:4]))
+                    codes = [ask(echo="yes")[0], ask(max_tokens=0)[0], ask(echo=True, max_tokens=-1)[0], ask(echo=True, logprobs=2, stream=True)[0]]
+                    if codes != [400] * 4:
+                        bad.append((t, "refused", codes))
+                finally:
+                    e.fake.leaf_every = keep
+                    h.close()
+        return bad
+    bad = rows()
+    say("echo.as_asked", not bad, f"3 formats; {bad[:3]}")
+    real = serve.Engine.prefill_rows
+    with put(serve.Engine, prefill_rows=lambda self, ids, k, alive: (lambda x: x[1:] + x[:1])(real(self, ids, k, alive))):
+        bad = rows()
+    caught("echo.a_row_off", {x[1] for x in bad} == {"logprobs"} and len(bad) == 6, f"{len(bad)}")
+    real_c = serve.Handler.completion
+    with put(serve.Handler, completion=lambda self, req, *a: real_c(self, {k: v for k, v in req.items() if k != "echo"}, *a)):
+        bad = []
+        try:
+            bad = rows()
+        except (KeyError, IndexError, TypeError, AttributeError) as x:  # (max_tokens 0 is then a 400)
+            bad = [repr(x)]
+    caught("echo.ignored", bool(bad), f"{bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -9435,24 +10864,24 @@ def main():
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "stop_think": check_stop_think, "reasoning": check_reasoning, "calls": check_calls, "no_tools": check_no_tools, "end_tokens": check_end_tokens, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
-              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "nodraft": check_nodraft, "draft_head": check_draft_head, "bench_draft": check_bench_draft, "first_run": check_first_run, "price": check_verify_price, "stop_drafts": check_stop_drafts, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "save_fail": check_save_fail,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
-              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
+              "thinks": check_thinks, "no_efforts": check_no_efforts, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "ckpt_merge": check_ckpt_merge, "session_files": check_session_files,
-              "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt,
+              "slot_disk": check_slot_disk, "slot_ckpt": check_slot_ckpt, "slot_types": check_slot_types,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
               "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill, "spill_switch": check_spill_switch,
-              "switch_fails": check_switch_fails,
-              "prefill_mode": check_prefill_mode, "prefill_start": check_prefill_start,
+              "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
+              "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "dev_mode": check_dev_mode, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

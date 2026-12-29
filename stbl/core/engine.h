@@ -389,6 +389,9 @@ struct stbl_model {
     // no read is in flight
     std::vector<int> late_slots;
     int pf_reading = 0;  // pf_mu: prefetch_worker's pieces taken off the queue and not done (with io_uring: Uring::pf_busy / bg_busy)
+    // what a call points elsewhere for a while and back at its end (the stall-time guess: its stream and buffers), each entry the load's
+    // values again: run when a call failed in between (core/read_fail.cu)
+    std::vector<std::function<void()>> put_back;
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

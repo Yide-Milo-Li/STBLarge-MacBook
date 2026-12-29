@@ -1,5 +1,7 @@
 {
   "architecture": "DeepseekV41ForCausalLM",
+  "efforts": ["low", "high", "max"],
+  "fast_prefill": true,
   "files": ["encoding/encoding.py"],
   "default": true,
   "verify_table": true,

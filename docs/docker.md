@@ -10,7 +10,7 @@ docker build -f docker/Dockerfile -t stblarge .
 
 The Docker files are in `docker/`; the build context is the repository's directory. To record the source revision in the copies the container converts, add `--build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD)`.
 
-Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host.
+Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host. Both NVIDIA images are pinned by digest, and Ubuntu's packages come from the archive's snapshot of December 27, 2026, so a later build gets the same Ubuntu packages. For newer ones, add `--build-arg UBUNTU_SNAPSHOT=YYYYMMDDTHHMMSSZ`.
 
 ## Run the server
 
@@ -79,4 +79,4 @@ The container gave the same tokens as the host, and its decode speed was within 
 
 ## A repo id instead of a directory
 
-To give a repo id, also mount the Hugging Face cache (`-v ~/.cache/huggingface:/home/stbl/.cache/huggingface`). A model already in the cache needs no network, and the cache can be mounted read-only (copies not made there are then not made, as above). To download a model, leave out `-e HF_HUB_OFFLINE=1`. To download a model, or to make the copies a model needs, mount the cache writable on a drive with room. The copies are written beside the checkpoint, inside the cache. A stopped download goes on from where it stopped.
+To give a repo id, also mount the Hugging Face cache (`-v ~/.cache/huggingface:/home/stbl/.cache/huggingface`). A model already in the cache needs no network, and the cache can be mounted read-only (copies not made there are then not made, as above). To download a model, leave out `-e HF_HUB_OFFLINE=1`. To download a model, or to make the copies a model needs, mount the cache writable on a drive with room. The copies are written beside the checkpoint, inside the cache. A stopped download keeps the files that are whole, and the same command again fetches the rest.

@@ -22,6 +22,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -66,6 +68,24 @@ def ckpt_dir(root, name, cfg):
     return d
 
 
+def refused(v, path="stbl/models/x/model.json"):
+    """check_entry's line on the model.json v, or None."""
+    try:
+        R.check_entry(path, v)
+    except SystemExit as e:
+        return e.code
+
+
+def cut(v, *path):
+    """A copy of v without the key at path."""
+    v = json.loads(json.dumps(v))
+    o = v
+    for k in path[:-1]:
+        o = o[k]
+    del o[path[-1]]
+    return v
+
+
 def quiet(fn, *a):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -82,6 +102,32 @@ def old_size(model):  # cli.resolve's expression before variants (over the model
 
 def old_convert_type(model):  # cli.convert_model's expression before variants (likewise)
     return next((k for k, v in R.MODELS.items() if "variants" not in v and v.get("repo") == model), None)
+
+
+def entries_part(root):
+    """A model.json that lacks a key the engine needs: one line that names the file, the key and what goes there, no traceback."""
+    good = {**R.MODELS, "stand-in": QWEN_STANDIN}
+    check("every model.json is taken", [refused(v) for v in good.values()] == [None] * len(good), str({t: refused(v) for t, v in good.items() if refused(v)}))
+    v, w = R.MODELS["qwen4_moe"], QWEN_STANDIN
+    cases = [(f"no {k}", cut(v, k), f'"{k}"', R.NEEDED[k]) for k in R.NEEDED]
+    cases += [(f"variant 2 without {k}", cut(w, "variants", 1, k), f'"variants" entry 2: "{k}"', R.NEEDED[k]) for k in ("dir", "repo", "download")]
+    cases += [(f"convert step 2 without {k}", cut(v, "convert", 1, k), f'"convert" step 2: "{k}"', what) for k, (_, what) in R.NEEDED_STEP.items()]
+    cases += [("a convert step without done and check", cut(v, "convert", 0, "done"), '"convert" step 1', '"done"'), ("dir a number", {**v, "dir": 3}, '"dir"', "wrong kind"),
+              ("dir empty", {**v, "dir": ""}, '"dir"', "missing"), ("variants empty", {**w, "variants": []}, '"variants"', "not a list"),
+              ("variants an object", {**w, "variants": {}}, '"variants"', "not a list"), ("a list", [], '"architecture"', "missing")]
+    cases += [(f"efforts {x}", {**v, "efforts": x}, '"efforts"') for x in (["high", "low"], ["low", "huge"], "low")]
+    bad = {n: got for n, x, *want in cases for got in [refused(x)] if not got or "\n" in got or not all(s in got for s in ("stbl/models/x/model.json", *want))}
+    check(f"{len(cases)} broken ones, each named in one line", not bad, str(bad)[:300] or refused(cases[1][1]))
+    tree = os.path.join(root, "tree")  # as a user meets it: stblarge list on a tree with one broken model.json
+    for f in [f for f in os.listdir(HERE) if f.endswith(".py")] + [os.path.join("models", t, "model.json") for t in R.MODELS]:
+        os.makedirs(os.path.dirname(os.path.join(tree, f)), exist_ok=True)
+        shutil.copy(os.path.join(HERE, f), os.path.join(tree, f))
+    path = os.path.join(tree, "models", "qwen4_moe", "model.json")
+    for name, text, want in (("without repo", json.dumps(cut(v, "repo")), '"repo" is missing'), ("cut short", json.dumps(v)[:-9], "is not valid JSON")):
+        with open(path, "w") as f:
+            f.write(text)
+        r = subprocess.run([sys.executable, "-B", os.path.join(tree, "cli.py"), "list"], capture_output=True, text=True)
+        check(f"stblarge list, a model.json {name}: one line", r.returncode == 1 and r.stderr.count("\n") == 1 and path in r.stderr and want in r.stderr, (r.stdout + r.stderr)[-300:])
 
 
 def variants_part(root):
@@ -168,6 +214,7 @@ def variants_part(root):
 
 with tempfile.TemporaryDirectory() as tmp:
     variants_part(tmp)
+    entries_part(tmp)
 
 if "--cpu" in sys.argv[1:]:
     print("errors:", bad)

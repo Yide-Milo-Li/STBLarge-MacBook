@@ -154,9 +154,9 @@ S = chat.S
 # ---- thinking modes and efforts
 levels = tuple(FIX["model_settings_builder"]["reasoning_effort"]["values"])
 default = FIX["model_settings_builder"]["reasoning_effort"]["default"]
-say("efforts: the tokenizer's levels, serve.py's table", chat.levels() == levels == ("low", "high", "max")
-    and serve.TEMPLATE_EFFORTS["mistral_large5"] == (tuple(sorted(levels, key=serve.ANTHROPIC_EFFORTS.index)), "thinking:{}"),
-    f"{chat.levels()} / {serve.TEMPLATE_EFFORTS.get('mistral_large5')}")
+say("efforts: the tokenizer's levels, model.json's", chat.levels() == levels == ("low", "high", "max")
+    and tuple(serve.model_registry.MODELS["mistral_large5"]["efforts"]) == tuple(sorted(levels, key=serve.ANTHROPIC_EFFORTS.index)),
+    f"{chat.levels()} / {serve.model_registry.MODELS['mistral_large5'].get('efforts')}")
 say("efforts: Anthropic's effort to the next level up", [serve.template_effort("mistral_large5", x) for x in serve.ANTHROPIC_EFFORTS]
     == ["thinking:low", "thinking:high", "thinking:high", "thinking:max", "thinking:max"])
 modes = {m: chat.encode([{"role": "user", "content": "x"}], m) for m in ("chat", "thinking", "thinking:low", "thinking:high", "thinking:max")}

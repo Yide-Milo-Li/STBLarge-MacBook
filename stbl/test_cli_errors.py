@@ -39,6 +39,14 @@ def snapshot_download(repo_id, revision=None, local_files_only=False, **kw):
         raise errors.RepositoryNotFoundError("from the stand-in Hub")
     if mode == "sleep":
         time.sleep(60)
+    if mode == "threads":  # as huggingface_hub does: the files in a pool of threads, whose exit waits for them
+        from concurrent.futures import ThreadPoolExecutor
+        blobs = os.path.join(os.environ["HF_HUB_CACHE"], "models--" + repo_id.replace("/", "--"), "blobs")
+        os.makedirs(blobs)
+        parts = [open(os.path.join(blobs, n + ".incomplete"), "w") for n in ("a.0123abcd", "b", "c.4567cdef")]
+        parts.pop().close()  # c: another process's
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(time.sleep, [60, 60]))
     if mode == "download":
         d = os.environ["STUB_HF_DIR"]
         os.makedirs(d, exist_ok=True)
@@ -72,7 +80,7 @@ class _Info:
 class HfApi:
     def model_info(self, repo_id, revision=None, files_metadata=False, **kw):
         mode = os.environ.get("STUB_HF", "")
-        if mode in ("download", "sleep", "files"):
+        if mode in ("download", "sleep", "threads", "files"):
             return _Info(int(os.environ.get("STUB_HF_SIZE", "1000")))
         raise {"notfound": errors.RepositoryNotFoundError, "gated": errors.GatedRepoError,
                "revision": errors.RevisionNotFoundError}[mode]("from the stand-in Hub")
@@ -180,6 +188,8 @@ if broken == "lib_check":
     run.check_lib = lambda lib, backend=None: None
 elif broken == "model_files":
     model_registry.missing_files = lambda d: []
+elif broken == "interrupt":  # Ctrl+C left to Python during a download
+    cli.signal.signal = lambda *a: None
 elif broken == "xet":
     cli.setup = lambda cmd: None
 elif broken == "files_alone":  # a copy that lacks only model.json "files" counts as not here
@@ -287,6 +297,16 @@ def main():
     case("2 run --revision that does not exist (Hub)", ["run", HY, "--revision", "v9"], stub="revision", has=[r"has no revision 'v9'"])
     case("2 run Ctrl+C during a download", ["run", HY, "-p", "x"], stub="sleep", interrupt_after=3, want_rc=130,
          has=[r"stopped \(Ctrl\+C\)"], timeout=60)
+    hub1 = os.path.join(TMP, "hub-stop")
+    case("2 run Ctrl+C during a download in threads: stops at once", ["run", HY, "-p", "x"], stub="threads", interrupt_after=3, want_rc=130,
+         env={"HF_HUB_CACHE": hub1}, has=[r"stopped \(Ctrl\+C\)"], timeout=10)
+    left = sorted(f for _, _, fs in os.walk(hub1) for f in fs)
+    good = left == ["b.incomplete", "c.4567cdef.incomplete"]  # its own part gone; one to go on from and another process's stay
+    print(f"{'ok  ' if good else 'FAIL'} 2 ... and leaves no part of its own that a rerun cannot use: {left}")
+    if not good:
+        FAILED.append("2 parts left after Ctrl+C")
+    counter("2 counter-example, Ctrl+C left to Python (it waits for the files)", ["run", HY, "-p", "x"], stub="threads", interrupt_after=3,
+            env={"STUB_BROKEN": "interrupt", "HF_HUB_CACHE": os.path.join(TMP, "hub-stop2")}, has=[r"stopped \(Ctrl\+C\)"], timeout=10)
 
     # 3: a port in use: said before the model is looked for or fetched
     case("3 serve DIR on a port in use", ["serve", ds_dir, "--port", str(port)], has=[rf"cannot listen on 127.0.0.1:{port}: the port is in use",

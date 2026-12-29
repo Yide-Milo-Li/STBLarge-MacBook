@@ -49,7 +49,7 @@ void HyRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     const int nl = (int)h.eng_layers.size(), per = (h.eng_ngram - 1) * h.eng_heads;
     f.eng_done.reset(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     if (nl) {
-        if (s.eng_ring.ur) row_reap(s.eng_ring, -1);  // the last forward's ring reads
+        if (s.eng_ring.ur) row_drop(s.eng_ring);  // the last forward's ring reads
         RowBatch rb;  // STBL_ENG_DIRECT bit 1: O_DIRECT
         for (int li = 0; li < nl; li++) rb.tab.push_back(&s.layer[h.eng_layers[li]].eng_rows);
         rb.n = n, rb.rows = per, rb.ncap = (size_t)p.ncap, rb.stage = f.eng_stage;

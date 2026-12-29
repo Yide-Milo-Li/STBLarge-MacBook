@@ -42,7 +42,7 @@ void hy_engram_read(stbl_model *m, int n) {
     }
     if (s.eng_ring.ur) {
         RowRing &rr = s.eng_ring;
-        row_reap(rr, -1);  // the last forward's reads (its Engram layers have reaped them unless it failed)
+        row_drop(rr);  // the last forward's reads (its Engram layers have reaped them unless it failed)
         unsigned tail = *rr.ur->sq_tail, queued = 0;
         for (size_t i = 0; i < items->size(); i++) {
             const Item &it = (*items)[i];
@@ -59,9 +59,7 @@ void hy_engram_read(stbl_model *m, int n) {
             for (size_t i; ok && (i = next++) < items->size();)
                 if (!row_read(*(*items)[i].t, (*items)[i].row, (*items)[i].dst)) ok = false;
         };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < 16; t++) pool.emplace_back(work);
-        for (auto &t : pool) t.join();
+        run_pool(16, work);
         if (!ok) throw std::runtime_error("engram row read failed");
     });
 }

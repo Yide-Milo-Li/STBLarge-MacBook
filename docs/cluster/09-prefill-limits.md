@@ -32,7 +32,7 @@ document 7): mean decode 27.66 (exact) and 28.00 (fast) tokens/s, prefill 42 s /
 15,834-token sample and 61 s / 46 s for the 22,435-token one, every figure within run-to-run noise of the table.
 
 The generated tokens of "two, split exact" are identical to the one-machine run's on all 13 samples, in both runs. The fast column's
-tokens differ from the exact ones where fast prefill moves a near-tie ([fast prefill](../fast-prefill.md)); its decode figures are therefore over
+tokens differ from the exact ones where fast prefill moves a near-tie ([fast prefill](../prefill/fast.md)); its decode figures are therefore over
 slightly different texts.
 
 ## Constraint 1: short and multi-turn prompts wait for the drive, not the GPU

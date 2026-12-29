@@ -26,7 +26,7 @@ Before starting it compares the two machines' `libstbl.so` checksums and refuses
 
 Settings by environment: `CTX` (262144), `PORT` (8008), `SESSION_GIB` (6), `WORKER_HEADROOM` (20 GiB left free on the
 worker), `SHARE` (0.45, for `resplit`), `PF_FAST` (0, the exact prefill; 2 for the
-[fast prefill](../fast-prefill.md), which is not bit for bit).
+[fast prefill](../prefill/fast.md), which is not bit for bit).
 
 ## The others
 

@@ -1,5 +1,7 @@
 {
   "architecture": "MistralLarge5ForCausalLM",
+  "efforts": ["low", "high", "max"],
+  "fast_prefill": true,
   "params_keys": ["hybrid_layer_pattern", "gdp"],
   "files": ["tekken.json"],
   "dir": "~/models/NemoChonk-Nano-95B-A7B-Preview",

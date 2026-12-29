@@ -306,10 +306,10 @@ class Pictures:
             elif not r[0]:
                 raise ValueError(f"'{p}': {r[1]}")
             else:
+                self.paths.append(p)  # (before it is read: Chat.answer's Stop looks)
                 part, line = self.take(p)
                 say(line)
                 parts.append(part)
-                self.paths.append(p)
                 cut.append((s, e))
         if not parts:
             return text
@@ -429,12 +429,13 @@ class Stop:
     """Ctrl+C while an answer streams: the turn ends at the engine's next verify forward. t: when Python's handler ran (the turn
     stops from then); key: when the signal arrived. Python runs a handler only once the C call in progress returns (a verify
     forward, or a whole prefill), so the key's time is taken apart: signal.set_wakeup_fd has the signal's C handler write its
-    number to a pipe at once, and a thread reading the pipe notes the time. waits: whether the prompt is still being read in one
-    piece (Chat.answer sets it), which the stop has to wait for: the thread then says so at once."""
+    number to a pipe at once, and a thread reading the pipe notes the time. waits: what the stop has to wait for (Chat.answer
+    sets it: the whole prompt read, where it is read in one piece; else the message's images), None for nothing: the thread then
+    says so at once. asked: whether alive() was asked, as it is before each piece of a prompt and each verify forward."""
 
     def __init__(self):
         self.t = self.key = None
-        self.waits, self.said = lambda: False, False
+        self.waits, self.said, self.asked = lambda: None, False, False
 
     def __enter__(self):
         self.old = signal.signal(signal.SIGINT, self.on)
@@ -450,9 +451,9 @@ class Stop:
             while b := os.read(self.r, 1):
                 if b[0] == signal.SIGINT and self.key is None:
                     self.key = time.monotonic()
-                if b[0] == signal.SIGINT and not self.said and self.waits():
+                if b[0] == signal.SIGINT and not self.said and (what := self.waits()):
                     self.said = True
-                    print("\nstblarge: stopping once the whole prompt is read (Ctrl+C)", file=TERM or sys.stderr, flush=True)
+                    print(f"\nstblarge: stopping once {what} (Ctrl+C)", file=TERM or sys.stderr, flush=True)
         except OSError:
             pass
 
@@ -463,6 +464,7 @@ class Stop:
                 self.key = self.t
 
     def alive(self):
+        self.asked = True
         return self.t is None
 
     def __exit__(self, *exc):
@@ -483,6 +485,8 @@ class Chat:
                   "format": a.format, "verbose": a.verbose, "hidethinking": a.hidethinking, "contextshift": False}
         self.n_sid, self.sid = 0, "cli"
         self.pos = 0  # tokens of the conversation in the engine after the last turn (st["pos"])
+        self.unread = None  # what became of the engine state /load did not read, or lost since, until the next answer
+        self.loaded = False  # /load read an engine state, and no answer since
         self.armed = False  # the last key at the prompt (or the one that stopped the last answer) was Ctrl+C
         self.rl = None
         self.pics = Pictures(ckpt, getattr(a, "no_images", None))
@@ -506,7 +510,11 @@ class Chat:
     def answer(self, text, stop=None, content=None):
         """One turn: the answer streamed on stdout; False when it could not run (the reason said on stderr). content: the
         message's content made already (Pictures.message), else made here from text."""
-        eng, think = self.eng, self.s["think"]
+        eng, think, pr = self.eng, self.s["think"], None
+        if stop and eng.chunk_s <= 0:
+            stop.waits = lambda: "the whole prompt is read" if pr is None or pr.t_first is None else None
+        elif stop:
+            stop.waits = lambda: "the images are ready" if (self.extra or self.pics.paths) and not stop.asked else None
         if content is None:
             try:
                 content = self.pics.message(text, self.extra)
@@ -514,12 +522,10 @@ class Chat:
                 say(str(e))
                 return False
         self.msgs.append({"role": "user", "content": content})
-        cap, pr = self.a.max_tokens, None
+        cap = self.a.max_tokens
         t0 = time.monotonic()
         while True:
             pr = Printer(self.srv, eng, think, self.s["hidethinking"])
-            if stop and eng.chunk_s <= 0:
-                stop.waits = lambda pr=pr: pr.t_first is None
             try:
                 out, st = eng.chat(self.request(cap), self.sid, pr.emit, True, stop.alive if stop else None)
                 break
@@ -535,13 +541,15 @@ class Chat:
                 self.msgs.pop()
                 eng.drop(self.sid)
                 self.new_sid()
+                if self.loaded:
+                    self.loaded, self.unread = False, f"was lost ({e})"
                 say(f"{e}" + (" (the conversation is fed again with the next message)" if stop else ""))
                 return False
         self.extra = []
         pr.emit(out, final=True)  # what was held back
         msg = eng.parse(out, think)
         print(flush=True)
-        self.pos = st["pos"]
+        self.pos, self.unread, self.loaded = st["pos"], None, False
         if stop is None:  # one prompt: the line scripts read
             say(f"{st['gen_tokens']} tokens, {st['decode_tok_s'] or 0} tok/s, prefill {st['prefill_tokens']} tokens {st['prefill_s']} s")
         if self.s["verbose"]:
@@ -674,7 +682,7 @@ class Chat:
             self.eng.drop(self.sid)  # its saved state; the system prompt's prefix snapshot stays
             self.new_sid()
             self.msgs = [m for m in self.msgs[:1] if m["role"] == "system"]
-            self.pos = 0
+            self.pos, self.unread, self.loaded = 0, None, False
             print("Cleared session context")
         elif cmd == "/save":
             self.save(rest)
@@ -780,7 +788,12 @@ class Chat:
         if sess is not None and not sess.turns and (sess.ckpt is not None or sess.ckpt_disk):
             # /load read its checkpoint alone (session_files.load), and no answer since: a save would have no state, the file it came from has
             return print(f"Couldn't save session '{name}': only a part of the loaded session was read, for want of memory. Send a message, then save it.")
-        n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        if self.unread:  # as above: the file it came from has a state, this conversation none
+            return print(f"Couldn't save session '{name}': the loaded session's engine state {self.unread}. Send a message, then save it.")
+        try:
+            n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
+        except (OSError, ValueError, RuntimeError, MemoryError) as e:  # an earlier save of that name is still there
+            return print(f"Couldn't save session '{name}': {getattr(e, 'strerror', None) or e}")
         print(f"Saved session '{name}' ({len(self.msgs)} messages, {n} tokens) in {d}")
 
     def load(self, name):
@@ -788,16 +801,22 @@ class Chat:
         if not name:
             have = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
             return print("Usage:\n  /load <name>" + (f"\nSaved sessions: {', '.join(have)}" if have else f"\nNo saved sessions in {d}"))
-        eng = self.eng
+        eng, sid = self.eng, f"cli-{self.n_sid + 1}"
         try:
-            data, sess, why = session_files.load(eng, os.path.join(d, name), self.srv.Session, f"cli-{self.n_sid + 1}")
-        except (OSError, ValueError) as e:
-            return print(f"Couldn't load session '{name}': {getattr(e, 'strerror', None) or e}")
+            data, sess, why = session_files.load(eng, os.path.join(d, name), self.srv.Session, sid)
+            msgs, s = data["messages"], {**self.s, **{k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")}}
+            eng.enc(eng.placed(msgs + [{"role": "user", "content": "x"}]), s["think"])  # the next request will read them
+            self.srv.Sampler.of({k: s[k] for k in SAMPLING})
+            eng.ratio_of({"draft_accept_ratio": 1.0 if s["accept"] is None else s["accept"]})
+        except (OSError, ValueError, *self.srv.SHAPE_ERRORS) as e:
+            eng.drop(sid)
+            return print(f"Couldn't load session '{name}': {session_files.said(e)}")
         eng.drop(self.sid)
         self.new_sid()
-        self.msgs = data["messages"]
-        self.s.update({k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")})
+        self.msgs, self.s = msgs, s
         self.pos, how = (len(sess.hist) or len(sess.ckpt_ids), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
+        self.unread = f"was not read ({why})" if sess is None and why != "no engine state saved" else None
+        self.loaded = sess is not None
         if why == "saved by another engine build":
             how = "saved by another engine build: " + how
         print(f"Loaded session '{name}' ({len(self.msgs)} messages, {self.pos} tokens): {how}")

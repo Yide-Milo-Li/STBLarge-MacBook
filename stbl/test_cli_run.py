@@ -36,6 +36,7 @@ import sys
 import tempfile
 import termios
 import time
+import unittest.mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -620,7 +621,7 @@ def check_fetch(ckpt, root):
     w = World(root, ckpt, "e", shard_kb=384)
     rc, o, err = w.run(["run", REPO, *P], interrupt=(r"fetching", 0.6), STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.02")
     part = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(cache(w)) for f in fs if not os.path.islink(os.path.join(r, f)))
-    say("E.download_stopped", rc == 130 and "resumes the download" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
+    say("E.download_stopped", rc == 130 and "fetch the rest" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
     rc, o, err = w.run(["run", REPO, *P], HF_HUB_OFFLINE="1")
     say("E.part_not_taken_as_whole", rc != 0 and "is only partly here" in err, err.strip().splitlines()[-1][:120] if err.strip() else "")
     rc, o, err = w.run(["run", REPO, *P], FAKE_BROKEN="missing_files", HF_HUB_OFFLINE="1", FAKE_FREE_GB="0.0000001")  # (no room: no copy)
@@ -1617,7 +1618,7 @@ def check_resume(ckpt, root):
 
 def check_load_part(ckpt, root):
     """/load with memory for the checkpoint alone (session_files.load), then /save: before the next answer nothing is written, under
-    any name, and the message says what to do; after it, also one stopped in its prefill, the file has a state and goes on from it. A
+    any name, and the message says what to do (nor when the state was not read at all: another build's, longer than the context, ...); after it, also one stopped in its prefill, the file has a state and goes on from it. A
     conversation not loaded is saved as ever: with nothing said, with its first message stopped."""
     import contextlib
     import inspect
@@ -1683,6 +1684,66 @@ def check_load_part(ckpt, root):
         caught("load_part.saved_without_a_state", len(bad) == 3, f"{bad[:1]}")
     finally:
         chat_cli.Chat.save = real
+    # a state that is not read at all: the save it came from stays as it is until the next answer, or /clear
+    def edit(d, **kw):
+        p = os.path.join(d, "chats", "a.json")
+        js = json.load(open(p))
+        js.update({k: v for k, v in kw.items() if k != "session"})
+        js["session"].update(kw.get("session", {}))
+        json.dump(js, open(p, "w"))
+    spoil = {"another_build": lambda d: edit(d, lib_md5="0" * 32), "other_weights": lambda d: edit(d, fp="other"), "bad_checksum": lambda d: edit(d, session={"state_sha256": "0" * 64}),
+             "cut_short": lambda d: os.truncate(os.path.join(d, "chats", "a.state"), 8), "longer_than_the_context": None}
+
+    def not_read():
+        bad = []
+        for what, how in spoil.items():
+            for name, then in (("a", None), ("b", None), ("a", "word " * 9000), ("a", "next question"), ("a", "/clear")):
+                d, _ = saved()
+                (how or (lambda d: None))(d)
+                old, c = files(d), new(d)
+                if how is None:
+                    c.eng.max_len = lambda: 8
+                do(c, "/load a")
+                if how is None:
+                    del c.eng.max_len
+                if then:
+                    do(c, then)
+                said, now = do(c, f"/save {name}"), files(d)
+                want = "Saved session" in said and now != old if then in ("next question", "/clear") else now == old and "Send a message" in said and "not read" in said
+                if not want or then == "next question" and "it goes on from its saved state" not in do(new(d), "/load a"):
+                    bad.append((what, name, (then or "")[:9], said[:90]))
+        return bad
+    bad = not_read()
+    say("load_part.state_not_read", not bad, f"{len(spoil)} reasons, 5 cases each; {len(bad)} {bad[:2]}")
+    # a save whose .json has a value of another type, at every place: /load says why, and the conversation goes on as it was; or it is
+    # loaded, and the next message is answered
+    d, old = saved()
+    p, js, tried, bad = os.path.join(d, "chats", "a.json"), json.loads(old["a.json"]), {}, []
+    for where, v, wrong in ts.wrong_types(js):
+        if where == "settings.temperature" and v == 7:  # one that is taken (so hot that the stand-in model writes tokens its tokenizer has not)
+            continue
+        json.dump(wrong, open(p, "w"))
+        c = new(d)
+        do(c, "first question")
+        had = c.sid, list(c.msgs), dict(c.s), list(c.eng.store.get(c.sid).hist), sorted(c.eng.sessions)
+        try:
+            said = do(c, "/load a")
+            same = had == (c.sid, c.msgs, c.s, list(c.eng.store.get(c.sid).hist), sorted(c.eng.sessions)) if "Couldn't load" in said else "Loaded session" in said
+            n = len(c.msgs)
+            do(c, "next")
+            ok = same and len(c.msgs) == n + 2
+        except Exception as e:  # noqa: BLE001
+            said, ok = repr(e), False
+        tried[said[:8]] = tried.get(said[:8], 0) + 1
+        if not ok:
+            bad.append((where, v, said[:120]))
+    say("load_part.another_type", not bad and tried.get("Couldn't", 0) > 100, f"{tried}; {len(bad)} {bad[:3]}")
+    d = tempfile.mkdtemp(prefix="load-part-", dir=root)
+    do(new(d), "/save a")  # a save without a state, loaded and saved again
+    c = new(d)
+    do(c, "/load a")
+    said = [do(c, "/save a"), do(c, "/save b")]
+    say("load_part.no_state_to_lose", all("Saved session" in x for x in said) and list(files(d)) == ["a.json", "b.json"], f"{said}")
     rows = {}
     for what, text, key in (("answered", "next question", 10 ** 9), ("stopped_in_the_prefill", "word " * 400, 1), ("stopped_at_once", "next", 0)):
         d, _ = saved()
@@ -1709,6 +1770,106 @@ def check_load_part(ckpt, root):
         said = do(c, "/save a")
         rows[what] = "Saved session 'a'" in said and list(files(d)) == (["a.json", "a.state"] if text else ["a.json"])
     say("load_part.others_saved", all(rows.values()), f"{rows}")
+
+    # a save that fails: the reason said, the earlier save of that name as it was and loadable, the conversation goes on
+    import session_files
+
+    def full(at):  # the disk full at the sync of the at-th file written (1: the state, 2: the .json)
+        n, real = [0], os.fsync
+
+        def fsync(fd):
+            n[0] += 1
+            if n[0] == at:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(fd)
+        return lambda c: unittest.mock.patch.object(session_files.os, "fsync", fsync)
+
+    def gone(c):  # its state on disk (--session-disk-gib), and the file is not there
+        s = c.eng.store.get(c.sid)
+        c.eng.cur, s.state, s.disk = None, None, (os.path.join(root, "no-such-file"), 1)
+        return contextlib.nullcontext()
+
+    def refused(c):  # the engine does not give its state
+        return unittest.mock.patch.object(c.eng, "save_state", unittest.mock.Mock(side_effect=RuntimeError("state save: refused")))
+
+    def failing():
+        rows = {}
+        for what, how, why in (("full_at_the_state", full(1), "No space left"), ("full_at_the_json", full(2), "No space left"),
+                               ("state_file_gone", gone, "state on disk is missing"), ("engine_refuses", refused, "state save: refused")):
+            d, old = saved()
+            c = new(d)
+            do(c, "/load a")
+            do(c, "second question")
+            with how(c):
+                try:
+                    said = do(c, "/save a")
+                except Exception as e:  # noqa: BLE001  (it ends the chat)
+                    rows[what] = repr(e)
+                    continue
+            kept = files(d) == old and "it goes on from its saved state" in do(new(d), "/load a")
+            c.eng.sessions[c.sid].disk = None
+            n = len(c.msgs)
+            do(c, "more")
+            ok = "Couldn't save session 'a'" in said and why in said and kept and len(c.msgs) == n + 2 and "Saved session" in do(c, "/save a")
+            rows[what] = ok or said[:120]
+        return rows
+    rows = failing()
+    say("save_fails.said", all(v is True for v in rows.values()), f"{rows}")
+    src = inspect.getsource(chat_cli.Chat.save).replace("except (OSError, ValueError, RuntimeError, MemoryError) as e", "except () as e")
+    names = dict(vars(chat_cli))
+    exec("class Before(Chat):\n" + src, names)
+    chat_cli.Chat.save = names["Before"].save
+    try:
+        rows = failing()
+        caught("save_fails.ends_the_chat", all(isinstance(v, str) and "Error" in v for v in rows.values()), f"{rows}")
+    finally:
+        chat_cli.Chat.save = real
+
+    # the state /load read is lost to an engine error before the first answer: the save it came from stays until the next answer, or /clear
+
+    def broken(c, text="next question"):
+        with unittest.mock.patch.object(c.eng, "chat", side_effect=RuntimeError("engine step failed")):
+            return do(c, text)
+
+    def lost():
+        bad = []
+        for part in (None, 1):  # (1: memory for the checkpoint alone)
+            for name, then in (("a", None), ("b", None), ("a", "error"), ("a", "next question"), ("a", "/clear")):
+                d, old = saved()
+                c = new(d, part)
+                do(c, "/load a")
+                broken(c)
+                if then:
+                    broken(c) if then == "error" else do(c, then)
+                said, now = do(c, f"/save {name}"), files(d)
+                want = "Saved session" in said and now != old if then in ("next question", "/clear") else now == old and "Send a message" in said and "was lost (engine step failed)" in said
+                if not want or then == "next question" and "it goes on from its saved state" not in do(new(d), "/load a"):
+                    bad.append((part, name, then, said[:120]))
+        return bad
+    bad = lost()
+    say("load_lost.kept", not bad, f"10 cases; {len(bad)} {bad[:2]}")
+    src = inspect.getsource(chat_cli.Chat.answer).replace("if self.loaded:", "if False:")
+    names = dict(vars(chat_cli))
+    exec("class Before(Chat):\n" + src, names)
+    real_answer, chat_cli.Chat.answer = chat_cli.Chat.answer, names["Before"].answer
+    try:
+        bad = lost()
+        caught("load_lost.saved_without_a_state", len(bad) == 6 and all("Saved session" in x[3] for x in bad), f"{len(bad)} {bad[:1]}")
+    finally:
+        chat_cli.Chat.answer = real_answer
+    rows = {}
+    for what in ("not_loaded", "loaded_and_answered", "loaded_without_a_state"):
+        d = saved()[0] if what == "loaded_and_answered" else tempfile.mkdtemp(prefix="load-part-", dir=root)
+        c = new(d)
+        if what == "loaded_without_a_state":
+            do(c, "/save a")
+        if what != "not_loaded":
+            do(c, "/load a")
+        if what != "loaded_without_a_state":
+            do(c, "a question")
+        broken(c)
+        rows[what] = "Saved session 'a'" in do(c, "/save a")
+    say("load_lost.others_saved", all(rows.values()), f"{rows}")
 
 
 def main():

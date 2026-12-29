@@ -16,22 +16,33 @@
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
-**Single NVIDIA DGX Spark • 131 GB memory • single stream • cold start**
+**Single NVIDIA DGX Spark • 131 GB memory • single stream • cold start • greedy decode**
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.png">
-    <img src=".github/assets/speed.png" alt="Speed of each sample and the average, for each supported model on one DGX Spark" width="880">
+    <img src=".github/assets/speed.png" alt="Speed of each sample and the average, for DeepSeek-V4.1-Flash-1214, Qwen3.8-Flash-Next, and Qwen4-35B-A3B on one DGX Spark" width="880">
   </picture>
 </p>
 
 <details>
-<summary>NemoChonk-Nano-95B-A7B-Preview (by <a href="https://github.com/yhayato">yhayato</a>), GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview (by <a href="https://github.com/yhayato">yhayato</a>)</summary>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.png">
-    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for NemoChonk-Nano-95B-A7B-Preview and GLM-5.3-Flash on one DGX Spark" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-nemo-dark.png">
+    <img src=".github/assets/speed-nemo.png" alt="Speed of each sample and the average, for NemoChonk-Nano-95B-A7B-Preview on one DGX Spark" width="880">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary>Previously supported older models (DeepSeek-V4.1-Flash-1017, Hy4-flash, GLM-5.3-Flash)</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-old-dark.png">
+    <img src=".github/assets/speed-old.png" alt="Speed of each sample and the average, for DeepSeek-V4.1-Flash-1017, Hy4-flash, and GLM-5.3-Flash on one DGX Spark" width="880">
   </picture>
 </p>
 </details>
@@ -119,24 +130,6 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214
 ```
 
-**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** (510 GB download)
-
-```bash
-stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
-```
-
-**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)** (441 GB download; the one-time conversion takes about 4 minutes; about 776 GB of free space in all)
-
-```bash
-stblarge run tencent/Hy4-flash
-```
-
-**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (328 GB download; the one-time conversion takes about 30 minutes; about 954 GB of free space in all, of which 257 GB is an intermediate copy that can be deleted afterwards)
-
-```bash
-stblarge run zai-org/GLM-5.3-Flash
-```
-
 **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download and a one-time conversion; about 646 GB of free space in all)
 
 ```bash
@@ -166,6 +159,31 @@ stblarge run Qwen/Qwen4-35B-A3B
 ```bash
 stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
+
+<details>
+<summary>Previously supported older models (DeepSeek-V4.1-Flash-1017, Hy4-flash, GLM-5.3-Flash)</summary>
+
+These older models are kept here for reference. They are no longer actively maintained and may have bugs, so I suggest using the currently supported models above instead.
+
+**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** (510 GB download)
+
+```bash
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
+```
+
+**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)** (441 GB download; the one-time conversion takes about 4 minutes; about 776 GB of free space in all)
+
+```bash
+stblarge run tencent/Hy4-flash
+```
+
+**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (328 GB download; the one-time conversion takes about 30 minutes; about 954 GB of free space in all, of which 257 GB is an intermediate copy that can be deleted afterwards)
+
+```bash
+stblarge run zai-org/GLM-5.3-Flash
+```
+
+</details>
 
 `stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. For a model that needs conversion, `stblarge convert MODEL` downloads and converts it without opening a chat.
 
@@ -284,10 +302,11 @@ The internal SSD of my DGX Spark has read more than **8.8 PB**, over 2,000 times
 
 - Faster multi-turn agent sessions
 - Context memory that grows with the conversation
+- Hy4.1-flash
 - Inkling 2 Small with its official weights, on a single DGX Spark
 - GLM-5.3-Flash with NVFP4 weights
 - AMD and macOS ports, by the community
-- Kimi K3.1 Pro on four DGX Sparks, by the community
+- Kimi K3.1 Pro with its official weights, on four DGX Sparks, by the community
 
 ## License
 

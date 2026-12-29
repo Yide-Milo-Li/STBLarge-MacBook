@@ -41,7 +41,8 @@ CHAT_KEYS = ("seed", "top_k", "min_p", "stop", "stop_token_ids", "repetition_pen
              "logit_bias", "min_tokens", "bad_words", "chat_template_kwargs", "thinking_budget", "draft_accept_ratio",
              "context_shift", "guided_choice", "structured_outputs", "dry_multiplier", "dry_base", "dry_allowed_length",
              "dry_penalty_last_n", "dry_sequence_breakers", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau",
-             "mirostat_eta", "guided_regex", "guided_grammar", "guided_json", "grammar", "json_schema")
+             "mirostat_eta", "guided_regex", "guided_grammar", "guided_json", "regex", "ebnf", "grammar", "json_schema",
+             "continue_final_message")
 NOT_TAKEN = ("background", "conversation", "prompt")
 # The keys /v1/responses and /v1/messages know beyond their own fields: each one acts or is a 400 that says what to send. A key
 # none of these tables names is ignored, as OpenAI-compatible servers do (a client library that adds a field keeps working).
@@ -528,7 +529,9 @@ def handle(h, S, req, sid, stream, given):
         S.log(f"{sid} response: tools skipped (run by the API's own servers, not here): {', '.join(map(str, tm.skipped))}")
     rid, created = "resp_" + uuid.uuid4().hex[:24], int(time.time())
     resp = shell(req, rid, created, S.served_name(req), tm)
-    think = eng.think_of(chat)
+    n, chat = len(chat["messages"]), S.continued(chat)
+    conv = conv[:len(conv) - n + len(chat["messages"])]
+    think = eng.reply_think(chat, eng.think_of(chat))
     tools, calls = chat.get("tools"), S.tool_choice(chat)
     forced = S.gen_opts.forced_tools(tools, chat.get("tool_choice"), chat.get("parallel_tool_calls", True))
     emit, ev = None, None
@@ -562,7 +565,7 @@ def handle(h, S, req, sid, stream, given):
     out, st = eng.chat(chat, sid, emit, given, h.alive)
     ch = eng.last_choice
     lp = ch.lp if ch is not None and ch.k is not None else None
-    msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(chat, think))
+    msg = eng.parse(out, think, tools, calls, st["stop_reason"], eng.stops_after(chat, think), chat["continue_final_message"])
     if forced:
         S.read_forced(msg, forced)
     finish = S.finish_of(st, msg["tool_calls"])
@@ -590,7 +593,11 @@ def handle(h, S, req, sid, stream, given):
                 stbl={**st, "skipped_tools": tm.skipped} if tm.skipped else st)
     resp["completed_at"] = int(time.time()) if finish != "length" else None
     if req.get("store", True):
-        h.resp_store.put(rid, resp, conv + [assistant_of(items)])
+        m = assistant_of(items)
+        if chat["continue_final_message"]:  # one answer, of the part that was sent and what it goes on with
+            last = conv.pop()
+            m = {**last, **m, "content": last["content"] + m["content"]}
+        h.resp_store.put(rid, resp, conv + [m])
     if not stream:
         return h.reply(200, resp)
     ev.send("response.incomplete" if finish == "length" else "response.completed", response=resp)

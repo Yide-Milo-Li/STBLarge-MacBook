@@ -257,7 +257,7 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
 int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in,
                     float *h_out, float *pre_out, int stage) {
     try {
-        return m->recipe->block_test(m, il, pos, token, h_in, pre_in, h_out, pre_out, stage);
+        return reads_call(m, [&] { return m->recipe->block_test(m, il, pos, token, h_in, pre_in, h_out, pre_out, stage); });
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
