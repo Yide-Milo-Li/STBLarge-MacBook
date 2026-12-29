@@ -58,7 +58,7 @@ class FakeTok:
         return "".join(SPECIAL[t] if t < BASE else chr(t - BASE) for t in ids)
 
     def token_bytes(self, t):
-        return None if t < BASE else chr(t - BASE).encode()
+        return None if t < BASE else chr(t - BASE).encode("utf-8", "surrogatepass")  # (a model's whole vocabulary: surrogates in it)
 
 
 class Model:
@@ -10249,6 +10249,61 @@ def check_lp_bytes(ckpt):
     caught("lp_bytes.of_the_decoded_token", len(bad) == 6, f"{len(bad)} of 6; {bad[:1]}")
 
 
+def check_regex_names(ckpt):
+    on_three(regex_names_checks, ckpt)
+
+
+def regex_names_checks(engs):
+    import re
+    import grammar_constraint
+    import responses_api
+    import serve
+    both = (("regex", "[0-9]{3}", lambda t: re.fullmatch("[0-9]{3}", t)), ("ebnf", 'root ::= "yes" | "no"', lambda t: t in ("yes", "no")))
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for k, v, ok in both:
+                        for api in ("chat", "messages", "responses"):
+                            script(e, "nope, never")
+                            m = [{"role": "user", "content": "pick"}]
+                            if api == "responses":
+                                c, r = h.post("/v1/responses", {"input": "pick", "max_output_tokens": 20, k: v})
+                                said = "".join(x["text"] for i in r.get("output", []) if i["type"] == "message" for x in i["content"])
+                            elif api == "messages":
+                                c, r = h.post("/v1/messages", {"messages": m, "max_tokens": 20, k: v})
+                                said = "".join(x.get("text", "") for x in r.get("content", []))
+                            else:
+                                c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 20, k: v})
+                                said = r["choices"][0]["message"]["content"] if c == 200 else ""
+                            if c != 200 or not ok(said):
+                                bad.append((t, k, api, c, said or str(r)[:160]))
+                finally:
+                    script(e, None)
+                    h.close()
+        return bad
+    bad = rows()
+    say("regex_names.taken", not bad, f"3 formats, 3 APIs, 2 names; {bad[:3]}")
+    e, sp, ends = engs["qwen4_exp"]
+    h = Http(e)
+    try:
+        two = [h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4, **q}) for q in
+               ({"regex": "a", "guided_regex": "a"}, {"ebnf": 'root ::= "a"', "guided_grammar": 'root ::= "a"'}, {"regex": "a", "ebnf": 'root ::= "a"'}, {"regex": "(?=a)"},
+                {"regex": "a", "response_format": {"type": "json_object"}})]
+        cmpl = [h.post("/v1/completions", {"prompt": "x", "max_tokens": 4, k: v}) for k, v, _ in both]
+    finally:
+        h.close()
+    say("regex_names.refused", all(c == 400 for c, _ in two) and all("multiple are specified" in r["error"]["message"] for _, r in two[:3]) and
+        all(c == 400 and r["error"]["message"].startswith(k) and "regex, ebnf" in r["error"]["message"] for (c, r), (k, _, _) in zip(cmpl, both)), f"{[r['error']['message'][:90] for _, r in two + cmpl]}")
+    with put(grammar_constraint, KINDS={k: v for k, v in grammar_constraint.KINDS.items() if k not in ("regex", "ebnf")}), \
+            put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k not in ("regex", "ebnf"))):
+        bad = rows()
+    caught("regex_names.ignored", len(bad) == 18, f"{len(bad)} of 18 not held to it; {bad[:1]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10275,7 +10330,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

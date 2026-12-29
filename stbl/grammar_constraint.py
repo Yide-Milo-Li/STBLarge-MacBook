@@ -486,13 +486,14 @@ def compile_grammar(text, keep=16):
 
 
 # ---- the request fields
-KINDS = {"guided_choice": "choice", "guided_regex": "regex", "guided_grammar": "grammar", "guided_json": "json"}
+KINDS = {"guided_choice": "choice", "guided_regex": "regex", "guided_grammar": "grammar", "guided_json": "json",
+         "regex": "regex", "ebnf": "grammar"}  # (the last two: SGLang's names)
 
 
 def of_request(req):
     """The automaton a request's structured-output fields ask for (None: none): vLLM's structured_outputs {choice, regex, grammar,
-    json, json_object} and its older top-level guided_choice / guided_regex / guided_grammar / guided_json, llama.cpp's
-    top-level grammar and json_schema. One kind at most (as vLLM); ValueError (400) for a refused one. json goes through
+    json, json_object} and its older top-level guided_choice / guided_regex / guided_grammar / guided_json, SGLang's top-level
+    regex and ebnf, llama.cpp's top-level grammar and json_schema. One kind at most (as vLLM); ValueError (400) for a refused one. json goes through
     json_constraint (response_format's keywords), choice through its choice_grammar, as before."""
     so = req.get("structured_outputs")
     if so is None:

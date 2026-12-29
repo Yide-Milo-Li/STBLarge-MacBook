@@ -3390,7 +3390,7 @@ class Handler(BaseHTTPRequestHandler):
         if held:  # not taken here: never left without effect
             raise ValueError(f"{', '.join(held)}: structured outputs are not taken on /v1/completions; /v1/chat/completions and "
                              "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
-                             "guided_json, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
+                             "guided_json, regex, ebnf, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
         eng.check_text(req["prompt"])
         ids = eng.tok.encode(req["prompt"])

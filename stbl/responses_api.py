@@ -41,7 +41,7 @@ CHAT_KEYS = ("seed", "top_k", "min_p", "stop", "stop_token_ids", "repetition_pen
              "logit_bias", "min_tokens", "bad_words", "chat_template_kwargs", "thinking_budget", "draft_accept_ratio",
              "context_shift", "guided_choice", "structured_outputs", "dry_multiplier", "dry_base", "dry_allowed_length",
              "dry_penalty_last_n", "dry_sequence_breakers", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau",
-             "mirostat_eta", "guided_regex", "guided_grammar", "guided_json", "grammar", "json_schema")
+             "mirostat_eta", "guided_regex", "guided_grammar", "guided_json", "regex", "ebnf", "grammar", "json_schema")
 NOT_TAKEN = ("background", "conversation", "prompt")
 # The keys /v1/responses and /v1/messages know beyond their own fields: each one acts or is a 400 that says what to send. A key
 # none of these tables names is ignored, as OpenAI-compatible servers do (a client library that adds a field keeps working).
