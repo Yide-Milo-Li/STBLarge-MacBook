@@ -10392,6 +10392,87 @@ def file_parts_checks(engs):
     caught("file_parts.taken_without_a_word", {x[1] for x in bad} >= {"document", "file", "input_file", "input_text", "made_up"} and {x[0] for x in bad} == {"deepseek_v41"}, f"{len(bad)}; {bad[:2]}")
 
 
+def earlier_think_mode(req, default_kwargs):
+    """serve.think_mode as it was: chat_template_kwargs.enable_thinking and reasoning_effort alone."""
+    if req.get("thinking_mode"):
+        return req["thinking_mode"]
+    kw = {**default_kwargs, **({"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else {}), **(req.get("chat_template_kwargs") or {})}
+    et, effort = kw.get("enable_thinking"), kw.get("reasoning_effort")
+    return "chat" if et is False or et is None and effort is None else "thinking" + (f":{effort}" if effort else "")
+
+
+def check_switches(ckpt):
+    def checks(engs):
+        import serve
+        rows, _ = switches_checks(engs)
+        with put(serve, think_mode=earlier_think_mode):
+            bad, _ = rows()
+        caught("switches.not_read", len({x[1] for x in bad}) > 15 and {x[0] for x in bad} == set(engs), f"{len(bad)} differ; {bad[:2]}")
+        e, sp, ends = engs["deepseek_v41"]
+        with special_tokens(sp, ends):
+            h = Http(e)
+            try:
+                got = [h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, **q}) for q in
+                       ({"thinking": {"type": "on"}}, {"thinking": True}, {"reasoning": "high"}, {"reasoning": {"enabled": "yes"}}, {"reasoning": {"effort": 3}}, {"thinking": {"type": "enabled", "effort": "nonsense"}},
+                        {"chat_template_kwargs": {"thinking": "yes"}}, {"reasoning_effort": "none"})]
+            finally:
+                h.close()
+        say("switches.refused", all(c == 400 for c, _ in got), f"{[(c, r['error']['message'][:70] if c != 200 else '') for c, r in got]}")
+    on_three(checks, ckpt)
+
+
+def switch_cases(hi):
+    """[(name, a chat request's fields, the server's defaults, the thinking_mode wanted)]; hi: a level of the model besides low."""
+    K, T, R, low, high = "chat_template_kwargs", "thinking", "reasoning", "thinking:low", f"thinking:{hi}"
+    ON, OFF = {"enable_thinking": True}, {"enable_thinking": False}
+    return [
+        ("nothing", {}, {}, "chat"), ("nothing, on at the server", {}, {**ON, "reasoning_effort": "low"}, low),
+        # each way alone
+        ("thinking enabled", {T: {"type": "enabled"}}, {}, "thinking"), ("thinking adaptive", {T: {"type": "adaptive"}}, {}, "thinking"),
+        ("thinking disabled", {T: {"type": "disabled"}}, ON, "chat"), ("thinking's effort", {T: {"type": "enabled", "effort": hi}}, {}, high),
+        ("thinking's effort alone", {T: {"effort": hi}}, {}, high), ("reasoning's effort", {R: {"effort": hi}}, {}, high),
+        ("reasoning's effort none", {R: {"effort": "none"}}, ON, "chat"), ("reasoning enabled", {R: {"enabled": True}}, {}, "thinking"),
+        ("reasoning not enabled", {R: {"enabled": False}}, ON, "chat"), ("kwargs thinking", {K: {"thinking": True}}, {}, "thinking"),
+        ("kwargs not thinking", {K: {"thinking": False}}, ON, "chat"), ("null", {T: None, R: None, K: None}, ON, "thinking"), ("empty", {T: {}, R: {}}, ON, "thinking"),
+        # whether it thinks: each over the next
+        ("enable_thinking over thinking", {K: {"enable_thinking": True, "thinking": False}}, {}, "thinking"), ("the same, off", {K: {"enable_thinking": False, "thinking": True}}, ON, "chat"),
+        ("kwargs over thinking.type", {K: {"thinking": False}, T: {"type": "enabled"}}, {}, "chat"), ("the same, on", {K: ON, T: {"type": "disabled"}}, {}, "thinking"),
+        ("thinking.type over reasoning.enabled", {T: {"type": "disabled"}, R: {"enabled": True}}, {}, "chat"), ("the same, on", {T: {"type": "enabled"}, R: {"enabled": False}}, {}, "thinking"),
+        ("reasoning.enabled over effort none", {R: {"enabled": True, "effort": "none"}}, {}, "thinking"), ("reasoning.enabled false over an effort", {R: {"enabled": False, "effort": hi}}, {}, "chat"),
+        ("effort none over an effort", {R: {"effort": "none"}, "reasoning_effort": hi}, {}, "chat"), ("an effort, nothing at the server", {"reasoning_effort": hi}, {}, high),
+        # the effort: each over the next
+        ("kwargs' effort over thinking's", {K: {"reasoning_effort": "low"}, T: {"type": "enabled", "effort": hi}}, {}, low),
+        ("thinking's effort over reasoning's", {T: {"effort": "low"}, R: {"effort": hi}}, {}, low), ("reasoning's effort over reasoning_effort", {R: {"effort": "low"}, "reasoning_effort": hi}, {}, low),
+        ("reasoning_effort over the server's", {"reasoning_effort": "low"}, {**ON, "reasoning_effort": hi}, low), ("the server's effort", {T: {"type": "enabled"}}, {"enable_thinking": False, "reasoning_effort": hi}, high),
+        ("off, with an effort", {T: {"type": "disabled", "effort": "nonsense"}}, {}, "chat"), ("thinking_mode over all", {"thinking_mode": "chat", K: ON, T: {"type": "enabled"}, R: {"enabled": True}}, ON, "chat")]
+
+
+def switches_checks(engs, cases=switch_cases, name="switches"):
+    import serve
+
+    def rows():
+        bad, n = [], 0
+        for t, (e, sp, ends) in engs.items():
+            modes, real = [], e.enc
+            e.enc = lambda M, think: modes.append(think) or real(M, think)  # noqa: B023
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    for what, q, d, want in cases({"qwen4_exp": "medium", "qwen4_moe": "high", "deepseek_v41": "max"}[t]):
+                        e.default_kwargs, n = d, n + 1
+                        modes.clear()
+                        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, **q})
+                        if c != 200 or set(modes) != {want}:
+                            bad.append((t, what, c, modes[:1] if c == 200 else r["error"]["message"][:80], want))
+                finally:
+                    e.default_kwargs, e.enc = {}, real
+                    h.close()
+        return bad, n
+    bad, n = rows()
+    say(name + ".read", not bad, f"{n} requests on 3 formats; {bad[:3]}")
+    return rows, n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10418,7 +10499,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

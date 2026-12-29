@@ -2630,22 +2630,39 @@ def defaults_arg(keys):
 
 
 def think_mode(req, default_kwargs):
-    """The engine's thinking_mode for a request: its own "thinking_mode"; else enable_thinking and reasoning_effort from the
-    server's --default-chat-template-kwargs, then the request's top-level reasoning_effort, then its chat_template_kwargs
-    (each over the one before, as vLLM merges them for the chat template, where an effort without enable_thinking means
-    thinking); with neither, "chat" (no thinking)."""
+    """The engine's thinking_mode for a request: its own "thinking_mode"; else whether it thinks and its effort, each from the
+    first of these that says it:
+      whether  chat_template_kwargs' enable_thinking, its thinking; thinking.type (DeepSeek's: enabled, adaptive, disabled);
+               reasoning.enabled (OpenRouter's); reasoning.effort "none": no; the server's enable_thinking
+               (--default-chat-template-kwargs); an effort: yes; else no
+      effort   chat_template_kwargs' reasoning_effort, thinking.effort, reasoning.effort, reasoning_effort, the server's"""
     if req.get("thinking_mode"):
         return req["thinking_mode"]
     kw = req.get("chat_template_kwargs") or {}
     if not isinstance(kw, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    kw = {**default_kwargs, **({"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else {}), **kw}
-    et, effort = kw.get("enable_thinking"), kw.get("reasoning_effort")
-    if et is not None and not isinstance(et, bool):
-        raise ValueError(f"chat_template_kwargs.enable_thinking must be true or false, got {et!r}")
-    if effort is not None and not isinstance(effort, str):
-        raise ValueError(f"reasoning_effort must be a string, got {effort!r}")
-    if et is False or (et is None and effort is None):
+    th, rs = (req.get(k) if req.get(k) is not None else {} for k in ("thinking", "reasoning"))
+    for k, v in (("thinking", th), ("reasoning", rs)):
+        if not isinstance(v, dict):
+            raise ValueError(f"{k} must be an object")
+    if th.get("type") not in (None, "enabled", "adaptive", "disabled"):
+        raise ValueError(f"thinking.type {th['type']!r}: enabled, adaptive or disabled")
+    base = {k: v for k, v in default_kwargs.items() if k not in kw}  # (one the request gives as null is not the server's)
+    off = rs.get("effort") == "none"
+    ons = (("chat_template_kwargs.enable_thinking", kw.get("enable_thinking")), ("chat_template_kwargs.thinking", kw.get("thinking")),
+           ("thinking.type", None if th.get("type") is None else th["type"] != "disabled"), ("reasoning.enabled", rs.get("enabled")),
+           ("reasoning.effort", False if off else None), ("enable_thinking", base.get("enable_thinking")))
+    efforts = (("chat_template_kwargs.reasoning_effort", kw.get("reasoning_effort")), ("thinking.effort", th.get("effort")),
+               ("reasoning.effort", None if off else rs.get("effort")), ("reasoning_effort", req.get("reasoning_effort") or None),
+               ("reasoning_effort", base.get("reasoning_effort")))
+    for k, v in ons:
+        if v is not None and not isinstance(v, bool):
+            raise ValueError(f"{k} must be true or false, got {v!r}")
+    for k, v in efforts:
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"{k} must be a string, got {v!r}")
+    effort = next((v for _, v in efforts if v is not None), None)
+    if not next((v for _, v in ons if v is not None), effort is not None):
         return "chat"
     return "thinking" + (f":{effort}" if effort else "")
 
