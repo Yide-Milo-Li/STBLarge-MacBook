@@ -1924,6 +1924,7 @@ class Engine:
         try:
             msgs = [{k: v for k, v in m.items() if k not in INTERNAL_KEYS} if isinstance(m, dict) and not INTERNAL_KEYS.isdisjoint(m)
                     else m for m in msgs]  # a client's message carries none of serve's own keys
+            msgs = [one_reasoning(m) for m in msgs]
             if not self.dev_keeps:
                 msgs = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in msgs]
             return place_system(msgs, self.mid_system, self.mid_keeps)
@@ -2704,6 +2705,15 @@ def completion_logprobs(tok, lp):
     off = np.cumsum([0] + [len(s) for s in toks[:-1]]).tolist() if toks else []
     return {"tokens": toks, "token_logprobs": [max(v, -9999.0) for _, v, _ in lp],
             "top_logprobs": [{tok.decode([i]): max(w, -9999.0) for i, w in top} for _, _, top in lp], "text_offset": off}
+
+
+def one_reasoning(m):
+    """A client's message with its reasoning under the one name the chat formats read, reasoning_content: what it gives as reasoning
+    (reasoning_both's other name) when it has no reasoning_content (null: none)."""
+    if not isinstance(m, dict) or "reasoning" not in m:
+        return m
+    r = m["reasoning"] if m.get("reasoning_content") is None else m["reasoning_content"]
+    return {**{k: v for k, v in m.items() if k not in ("reasoning", "reasoning_content")}, **({"reasoning_content": r} if r is not None else {})}
 
 
 def reasoning_both(k, v):

@@ -10138,6 +10138,60 @@ def check_one_prefill(ckpt):
         caught(f"one_prefill.{name}", want in bad, f"wrong: {', '.join(bad)}; {detail}")
 
 
+# ---- the fields of a chat request, on the formats of the three models
+def on_three(checks, ckpt):
+    """on_each_format with DeepSeek-V4.1, Qwen3.8 and Qwen4-35B-A3B alone."""
+    on_each_format(lambda engs: checks({t: engs[t] for t in ("deepseek_v41", "qwen4_exp", "qwen4_moe")}), ckpt)
+
+
+def prompt_of(h, m, **kw):
+    """The text of the prompt of a chat request with the messages m (/tokenize's)."""
+    c, r = h.post("/tokenize", {"messages": m, **kw})
+    return FakeTok().decode(r["tokens"]) if c == 200 else f"{c}: {r}"
+
+
+def check_reasoning_name(ckpt):
+    on_three(reasoning_name_checks, ckpt)
+
+
+def reasoning_name_checks(engs):
+    import serve
+    E = engs["deepseek_v41"][0].E.chat.E
+    real = E.encode_messages  # the stand-in with the reasoning in the prompt, as the checkpoint's has it (tools given, thinking on)
+    E.encode_messages = lambda msgs, *a, **k: real([{**m, "content": (m.get("reasoning_content") or "") + "</think>" + m["content"]} if m["role"] == "assistant" else m for m in msgs], *a, **k)
+    turn = lambda **r: [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two", **r}, {"role": "user", "content": "three"}]  # noqa: E731
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    p = lambda **r: prompt_of(h, turn(**r), tools=TOOLS, chat_template_kwargs={"enable_thinking": True})  # noqa: E731,B023
+                    want, none = p(reasoning_content="my plan"), p()
+                    if "my plan" not in want or "my plan" in none:
+                        bad.append((t, "reasoning_content", want[-120:]))
+                    for name, r, w in (("reasoning", {"reasoning": "my plan"}, want), ("reasoning_content null", {"reasoning": "my plan", "reasoning_content": None}, want),
+                                       ("both", {"reasoning": "other", "reasoning_content": "my plan"}, want), ("the same", {"reasoning": "my plan", "reasoning_content": "my plan"}, want),
+                                       ("empty reasoning_content", {"reasoning": "my plan", "reasoning_content": ""}, p(reasoning_content="")), ("null", {"reasoning": None}, none)):
+                        if p(**r) != w:
+                            bad.append((t, name))
+                    c, _ = h.post("/v1/chat/completions", {"messages": turn(reasoning="my plan"), "max_tokens": 4, "conversation_id": "r"})
+                    if c != 200:
+                        bad.append((t, "chat", c))
+                finally:
+                    h.close()
+        return bad
+    try:
+        bad = rows()
+        say("reasoning_name.read", not bad, f"3 formats, 6 ways each; {bad}")
+        with put(serve, one_reasoning=lambda m: m):
+            bad = rows()
+        caught("reasoning_name.not_read", {t for t, n in (x[:2] for x in bad) if n == "reasoning"} == {"deepseek_v41", "qwen4_exp"}, f"{bad}")
+    finally:
+        E.encode_messages = real
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10164,7 +10218,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
