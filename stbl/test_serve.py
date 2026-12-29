@@ -3827,7 +3827,7 @@ def check_prefill(ckpt):
         f"prompt ends with the assistant's text, continuation equal to one token at a time {o == want}")
     o2, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30})
     o3, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30, "continue_final_message": False})
-    say("prefill.off_unchanged", o2 == o3, "flag false = not given")
+    say("prefill.not_given", o2 == o != o3, "not given = true; false: not continued")
     r = run(lambda: chat(make_engine(ckpt), {"messages": m[:1], "continue_final_message": True}))
     say("prefill.needs_assistant", isinstance(r, str) and r.startswith("ValueError"), str(r)[:70])
     keep = serve.Engine.enc
@@ -10482,6 +10482,133 @@ def switches_checks(engs, cases=switch_cases, name="switches"):
     return rows, n
 
 
+def check_goes_on(ckpt):
+    on_three(goes_on_checks, ckpt)
+
+
+def ds_turns(msgs, thinking_mode="chat", reasoning_effort=None):
+    """encode_messages of the DeepSeek stand-in with its turns as the checkpoint's encoder writes them."""
+    out, on = "", thinking_mode == "thinking"
+    for m in msgs:
+        c = m.get("content") or ""
+        out += "<|User|>" + c if m["role"] == "user" else "<system>" + c if m["role"] != "assistant" else \
+            "<|Assistant|>" + ("<think>" + (m.get("reasoning_content") or "") if on else "") + "</think>" + c + str(m.get("tool_calls") or "") + "<|end_of_sentence|>"
+    return out + ("" if msgs[-1]["role"] == "assistant" else "<|Assistant|>" + ("<think>" if on else "</think>"))
+
+
+def goes_on_checks(engs):
+    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows."""
+    import responses_api
+    import serve
+    E = engs["deepseek_v41"][0].E.chat.E
+    keep_enc, E.encode_messages = E.encode_messages, ds_turns
+    U, A = lambda c: {"role": "user", "content": c}, lambda c, **k: {"role": "assistant", "content": c, **k}  # noqa: E731
+    CHAT, MSG, RESP = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+    ON = {CHAT: {"chat_template_kwargs": {"enable_thinking": True}}, MSG: {"thinking": {"type": "enabled", "budget_tokens": 5}}, RESP: {"chat_template_kwargs": {"enable_thinking": True}, "thinking_budget": 5}}
+
+    def ask(e, h, path, msgs, said, stream=False, **kw):
+        """(the text the model read, the reasoning and the answer shown, the prompt's tokens as counted, the reply)"""
+        script(e, said)
+        read, real = [], e.turn
+        e.turn = lambda sess, ids, *a, **k: read.append(e.tok.decode(list(sess.hist) + list(ids))) or real(sess, ids, *a, **k)
+        try:
+            c, r = h.post(path, {**({"input": msgs, "max_output_tokens": 60} if path == RESP else {"messages": msgs, "max_tokens": 60}), "stream": stream, **kw}, raw=stream)
+        finally:
+            del e.turn
+            script(e, None)
+        if c != 200:
+            return str(r), "", "", 0, r
+        if stream:
+            evs = sse_events(r)
+            if path == CHAT:
+                ds = [d["choices"][0]["delta"] for _, d in evs if isinstance(d, dict) and d.get("choices")]
+                rs, t = ("".join(d.get(k) or "" for d in ds) for k in ("reasoning_content", "content"))
+            elif path == MSG:
+                rs, t = ("".join(d["delta"].get(k, "") for n, d in evs if n == "content_block_delta") for k in ("thinking", "text"))
+            else:
+                rs, t = ("".join(d["delta"] for n, d in evs if n == f"response.{k}.delta") for k in ("reasoning_text", "output_text"))
+            return read[0], rs, t, 0, r
+        if path == CHAT:
+            m, n = r["choices"][0]["message"], r["usage"]["prompt_tokens"]
+            return read[0], m.get("reasoning_content") or "", m["content"] or "", n, r
+        if path == MSG:
+            return read[0], "".join(x.get("thinking", "") for x in r["content"]), "".join(x.get("text", "") for x in r["content"]), r["usage"]["input_tokens"] + r["usage"]["cache_read_input_tokens"], r
+        return read[0], *("".join(x["text"] for i in r["output"] if i["type"] == k for x in i["content"]) for k in ("reasoning", "message")), r["usage"]["input_tokens"], r
+
+    def rows():
+        bad = []
+        for t, (e, sp, ends) in engs.items():
+            end = sp[1] if t == "deepseek_v41" else "<|im_end|>"
+            with special_tokens(sp, ends):
+                h = Http(e)
+                try:
+                    half, tail = [U("the capital?"), A("The capital is")], " Irvine, stop here"
+                    for path in (CHAT, MSG, RESP):
+                        for on in ({}, ON[path]):
+                            for stream in (False, True):
+                                got = ask(e, h, path, half, tail, stream, **on)
+                                if not got[0].endswith("The capital is") or got[1:3] != ("", tail):
+                                    bad.append((t, path, bool(on), stream, got[0][-60:], got[1:3]))
+                        n = ask(e, h, path, half, tail)[3]
+                        if path != RESP:
+                            counted = h.post("/tokenize", {"messages": half})[1].get("count") if path == CHAT else h.post(MSG + "/count_tokens", {"messages": half})[1].get("input_tokens")
+                            if counted != n:
+                                bad.append((t, path, "counted", counted, n))
+                        new = ask(e, h, path, half[:1], tail)[0]
+                        off = ask(e, h, path, half, tail, continue_final_message=False)[0]
+                        if off.endswith("The capital is"):
+                            bad.append((t, path, "false", off[-60:]))
+                        if ask(e, h, path, [*half, U("AI: The capital is")], tail)[0].endswith("The capital is"):
+                            bad.append((t, path, "a user's text"))
+                        if ask(e, h, path, [half[0], A("")], tail)[0] != new:
+                            bad.append((t, path, "empty"))
+                        stop = {"stop_sequences" if path == MSG else "stop": ["capital", "stop"]}
+                        for stream in (False, True):
+                            if (got := ask(e, h, path, half, tail, stream, **stop)[2]) != " Irvine, " or ask(e, h, path, half, "stop", stream, **stop)[2] != "":
+                                bad.append((t, path, "stop", got))
+                        if path != RESP and not ask(e, h, path, [half[0], A("The capital is \n")], tail)[0].rstrip().endswith("The capital is"):
+                            bad.append((t, path, "white space"))
+                    think = {"chat_template_kwargs": {"enable_thinking": True}}
+                    got = ask(e, h, CHAT, [half[0], A("", reasoning_content="my plan")], tail, **think)
+                    if "my plan" not in got[0] or not got[0].rstrip().endswith("</think>") or got[1:3] != ("", tail):
+                        bad.append((t, "reasoning alone", got[0][-60:], got[1:3]))
+                    if ask(e, h, CHAT, [half[0], A(" ")], tail, **think)[0] != ask(e, h, CHAT, half[:1], tail, **think)[0]:
+                        bad.append((t, "empty, thinking"))
+                    pre = ask(e, h, CHAT, [half[0], {**half[1], "prefix": True}], tail)[0], ask(e, h, CHAT, [{**half[0], "prefix": True}, {**half[1], "prefix": True}, U("so?")], tail)[0]
+                    if not pre[0].endswith("The capital is") or pre[1] != ask(e, h, CHAT, [*half, U("so?")], tail)[0]:
+                        bad.append((t, "prefix", pre))
+                    call = [half[0], A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])]
+                    if ask(e, h, CHAT, call, tail)[0] != ask(e, h, CHAT, call, tail, continue_final_message=False)[0]:
+                        bad.append((t, "a call without its result"))
+                    for on in ({}, think):  # a call that is asked for is held to from the first new token
+                        ask(e, h, CHAT, half, "no call", tools=TOOLS[:1], tool_choice="required", **on)
+                        if e.last_choice.cons.state is None:
+                            bad.append((t, "a forced call", bool(on)))
+                    if [h.post(CHAT, {"messages": [{**half[0], **p}], "max_tokens": 2, **q})[0] for p, q in (({}, {"continue_final_message": True}), ({"prefix": True}, {}))] != [400, 400]:
+                        bad.append((t, "not the assistant's"))
+                    r1 = ask(e, h, RESP, half, tail)[4]
+                    got = ask(e, h, RESP, "and then?", tail, previous_response_id=r1["id"])[0]
+                    if ("The capital is" + tail + end) not in got:
+                        bad.append((t, "stored", got[-120:]))
+                finally:
+                    h.close()
+        return bad
+    try:
+        bad = rows()
+        say("goes_on.every_api", not bad, f"3 formats, 3 APIs; {bad[:4]}")
+        with put(serve, continued=lambda req: {**req, "continue_final_message": bool(req.get("continue_final_message"))}):
+            bad = rows()
+        caught("goes_on.only_when_asked", {x[1] for x in bad} >= {CHAT, MSG, RESP, "reasoning alone", "prefix", "stored"} and {x[0] for x in bad} == set(engs), f"{len(bad)}; {bad[:1]}")
+        with put(serve.Engine, reply_think=staticmethod(lambda req, think: think)):
+            bad = rows()
+        caught("goes_on.read_as_reasoning", len(bad) >= 12 and all(x[2] is True or x[1] in ("reasoning alone", "/v1/chat/completions") for x in bad), f"{len(bad)}; {bad[:1]}")
+        with put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k != "continue_final_message")):
+            bad = rows()
+        caught("goes_on.false_not_passed", {(x[1], str(x[2])) for x in bad} == {(MSG, "false"), (RESP, "false")}, f"{bad[:2]}")
+    finally:
+        E.encode_messages = keep_enc
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10508,7 +10635,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
