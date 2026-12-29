@@ -2633,8 +2633,8 @@ def think_mode(req, default_kwargs):
     """The engine's thinking_mode for a request: its own "thinking_mode"; else whether it thinks and its effort, each from the
     first of these that says it:
       whether  chat_template_kwargs' enable_thinking, its thinking; thinking.type (DeepSeek's: enabled, adaptive, disabled);
-               reasoning.enabled (OpenRouter's); reasoning.effort "none": no; the server's enable_thinking
-               (--default-chat-template-kwargs); an effort: yes; else no
+               reasoning.enabled (OpenRouter's); reasoning.effort "none": no; an effort the request gives:
+               yes; the server's enable_thinking (--default-chat-template-kwargs); an effort of the server's: yes; else no
       effort   chat_template_kwargs' reasoning_effort, thinking.effort, reasoning.effort, reasoning_effort, the server's"""
     if req.get("thinking_mode"):
         return req["thinking_mode"]
@@ -2651,10 +2651,11 @@ def think_mode(req, default_kwargs):
     off = rs.get("effort") == "none"
     ons = (("chat_template_kwargs.enable_thinking", kw.get("enable_thinking")), ("chat_template_kwargs.thinking", kw.get("thinking")),
            ("thinking.type", None if th.get("type") is None else th["type"] != "disabled"), ("reasoning.enabled", rs.get("enabled")),
-           ("reasoning.effort", False if off else None), ("enable_thinking", base.get("enable_thinking")))
+           ("reasoning.effort", False if off else None))
     efforts = (("chat_template_kwargs.reasoning_effort", kw.get("reasoning_effort")), ("thinking.effort", th.get("effort")),
                ("reasoning.effort", None if off else rs.get("effort")), ("reasoning_effort", req.get("reasoning_effort") or None),
                ("reasoning_effort", base.get("reasoning_effort")))
+    ons += (("an effort", True if any(v is not None for _, v in efforts[:-1]) else None), ("enable_thinking", base.get("enable_thinking")))
     for k, v in ons:
         if v is not None and not isinstance(v, bool):
             raise ValueError(f"{k} must be true or false, got {v!r}")

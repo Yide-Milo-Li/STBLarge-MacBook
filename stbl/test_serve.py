@@ -10417,6 +10417,15 @@ def check_switches(ckpt):
                         {"chat_template_kwargs": {"thinking": "yes"}}, {"reasoning_effort": "none"})]
             finally:
                 h.close()
+        off = lambda hi: [(what, q, {"enable_thinking": False, **d}, want) for d in ({}, {"reasoning_effort": "low"}) for what, q, want in  # noqa: E731
+                          (("reasoning_effort", {"reasoning_effort": hi}, f"thinking:{hi}"), ("reasoning's", {"reasoning": {"effort": hi}}, f"thinking:{hi}"),
+                           ("kwargs'", {"chat_template_kwargs": {"reasoning_effort": hi}}, f"thinking:{hi}"), ("nothing", {}, "chat"),
+                           ("off in the request", {"reasoning_effort": hi, "chat_template_kwargs": {"enable_thinking": False}}, "chat"),
+                           ("disabled in the request", {"reasoning_effort": hi, "thinking": {"type": "disabled"}}, "chat"))]
+        rows, n = switches_checks(engs, off, "switches.server_off")
+        with put(serve, think_mode=earlier_think_mode):
+            bad, _ = rows()
+        caught("switches.server_off.over_the_request", {x[1] for x in bad} == {"reasoning_effort", "reasoning's", "kwargs'"} and len(bad) == n // 2, f"{len(bad)} of {n}; {bad[:1]}")
         say("switches.refused", all(c == 400 for c, _ in got), f"{[(c, r['error']['message'][:70] if c != 200 else '') for c, r in got]}")
     on_three(checks, ckpt)
 
