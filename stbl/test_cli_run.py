@@ -1823,6 +1823,52 @@ def check_load_part(ckpt, root):
     finally:
         chat_cli.Chat.save = real
 
+    # the state /load read is lost to an engine error before the first answer: the save it came from stays until the next answer, or /clear
+
+    def broken(c, text="next question"):
+        with unittest.mock.patch.object(c.eng, "chat", side_effect=RuntimeError("engine step failed")):
+            return do(c, text)
+
+    def lost():
+        bad = []
+        for part in (None, 1):  # (1: memory for the checkpoint alone)
+            for name, then in (("a", None), ("b", None), ("a", "error"), ("a", "next question"), ("a", "/clear")):
+                d, old = saved()
+                c = new(d, part)
+                do(c, "/load a")
+                broken(c)
+                if then:
+                    broken(c) if then == "error" else do(c, then)
+                said, now = do(c, f"/save {name}"), files(d)
+                want = "Saved session" in said and now != old if then in ("next question", "/clear") else now == old and "Send a message" in said and "was lost (engine step failed)" in said
+                if not want or then == "next question" and "it goes on from its saved state" not in do(new(d), "/load a"):
+                    bad.append((part, name, then, said[:120]))
+        return bad
+    bad = lost()
+    say("load_lost.kept", not bad, f"10 cases; {len(bad)} {bad[:2]}")
+    src = inspect.getsource(chat_cli.Chat.answer).replace("if self.loaded:", "if False:")
+    names = dict(vars(chat_cli))
+    exec("class Before(Chat):\n" + src, names)
+    real_answer, chat_cli.Chat.answer = chat_cli.Chat.answer, names["Before"].answer
+    try:
+        bad = lost()
+        caught("load_lost.saved_without_a_state", len(bad) == 6 and all("Saved session" in x[3] for x in bad), f"{len(bad)} {bad[:1]}")
+    finally:
+        chat_cli.Chat.answer = real_answer
+    rows = {}
+    for what in ("not_loaded", "loaded_and_answered", "loaded_without_a_state"):
+        d = saved()[0] if what == "loaded_and_answered" else tempfile.mkdtemp(prefix="load-part-", dir=root)
+        c = new(d)
+        if what == "loaded_without_a_state":
+            do(c, "/save a")
+        if what != "not_loaded":
+            do(c, "/load a")
+        if what != "loaded_without_a_state":
+            do(c, "a question")
+        broken(c)
+        rows[what] = "Saved session 'a'" in do(c, "/save a")
+    say("load_lost.others_saved", all(rows.values()), f"{rows}")
+
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":

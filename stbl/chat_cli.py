@@ -485,7 +485,8 @@ class Chat:
                   "format": a.format, "verbose": a.verbose, "hidethinking": a.hidethinking, "contextshift": False}
         self.n_sid, self.sid = 0, "cli"
         self.pos = 0  # tokens of the conversation in the engine after the last turn (st["pos"])
-        self.unread = None  # why /load did not read the saved engine state, until the next answer
+        self.unread = None  # what became of the engine state /load did not read, or lost since, until the next answer
+        self.loaded = False  # /load read an engine state, and no answer since
         self.armed = False  # the last key at the prompt (or the one that stopped the last answer) was Ctrl+C
         self.rl = None
         self.pics = Pictures(ckpt)
@@ -540,13 +541,15 @@ class Chat:
                 self.msgs.pop()
                 eng.drop(self.sid)
                 self.new_sid()
+                if self.loaded:
+                    self.loaded, self.unread = False, f"was lost ({e})"
                 say(f"{e}" + (" (the conversation is fed again with the next message)" if stop else ""))
                 return False
         self.extra = []
         pr.emit(out, final=True)  # what was held back
         msg = eng.parse(out, think)
         print(flush=True)
-        self.pos, self.unread = st["pos"], None
+        self.pos, self.unread, self.loaded = st["pos"], None, False
         if stop is None:  # one prompt: the line scripts read
             say(f"{st['gen_tokens']} tokens, {st['decode_tok_s'] or 0} tok/s, prefill {st['prefill_tokens']} tokens {st['prefill_s']} s")
         if self.s["verbose"]:
@@ -679,7 +682,7 @@ class Chat:
             self.eng.drop(self.sid)  # its saved state; the system prompt's prefix snapshot stays
             self.new_sid()
             self.msgs = [m for m in self.msgs[:1] if m["role"] == "system"]
-            self.pos, self.unread = 0, None
+            self.pos, self.unread, self.loaded = 0, None, False
             print("Cleared session context")
         elif cmd == "/save":
             self.save(rest)
@@ -786,7 +789,7 @@ class Chat:
             # /load read its checkpoint alone (session_files.load), and no answer since: a save would have no state, the file it came from has
             return print(f"Couldn't save session '{name}': only a part of the loaded session was read, for want of memory. Send a message, then save it.")
         if self.unread:  # as above: the file it came from has a state, this conversation none
-            return print(f"Couldn't save session '{name}': the loaded session's engine state was not read ({self.unread}). Send a message, then save it.")
+            return print(f"Couldn't save session '{name}': the loaded session's engine state {self.unread}. Send a message, then save it.")
         try:
             n, _ = session_files.save(eng, sess, os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
         except (OSError, ValueError, RuntimeError, MemoryError) as e:  # an earlier save of that name is still there
@@ -812,7 +815,8 @@ class Chat:
         self.new_sid()
         self.msgs, self.s = msgs, s
         self.pos, how = (len(sess.hist) or len(sess.ckpt_ids), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
-        self.unread = why if sess is None and why != "no engine state saved" else None
+        self.unread = f"was not read ({why})" if sess is None and why != "no engine state saved" else None
+        self.loaded = sess is not None
         if why == "saved by another engine build":
             how = "saved by another engine build: " + how
         print(f"Loaded session '{name}' ({len(self.msgs)} messages, {self.pos} tokens): {how}")
