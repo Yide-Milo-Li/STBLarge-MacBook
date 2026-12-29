@@ -56,7 +56,7 @@ New kernels go in a new `kernels_*.cu` file in the model's directory, and new ho
   - Layer-wise prefill: the recipe's `pf_layerwise()`. When it returns false, the prompt goes in a few positions at a time, with the same result but slower.
   - Images: `vision_serve.py`, and `"images_checked": true` in `model.json`. Image support does not need PyTorch at run time; its Python packages go in an optional extra in `pyproject.toml`, which `stblarge run` installs the first time it starts the model. Without them, a request with an image gets a 400 error that says why.
   - `--parallel`: a batched forward (`ConcOps`), and the model's name in `SLOTS_MODELS`. Without them, the server stops at start when `--parallel` is above 1, and says why.
-  - Fast prefill (`STBL_PF_FAST`), as [docs/fast-prefill.md](docs/fast-prefill.md) describes, and `"fast_prefill": true` in `model.json`. Without it, `--prefill fast` prints one line and reads the prompt as usual.
+  - Fast prefill (`STBL_PF_FAST`), as [docs/prefill/fast.md](docs/prefill/fast.md) describes, and `"fast_prefill": true` in `model.json`. Without it, `--prefill fast` prints one line and reads the prompt as usual.
 - **The checks.** `main` does not have the model, so all three checks run on your branch alone. In check 1, compare the model with its official implementation, as that check describes. The checks also run on a model without a draft head.
 
 We check ourselves that the existing models stay unchanged, and the README credits the model to you with your numbers.

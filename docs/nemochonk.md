@@ -55,7 +55,7 @@ experts (MXFP4) and every other weight keep their published bits.
 
 ## Fast prefill
 
-On this model `stblarge serve --prefill fast` ([fast-prefill.md](fast-prefill.md)) runs two groups of products in the
+On this model `stblarge serve --prefill fast` ([prefill/fast.md](prefill/fast.md)) runs two groups of products in the
 layer-wise prefill through cuBLAS. The MXFP8 trunk weights (attention wq / wk / wv / wo, indexer
 wq_b, dense FFN and shared expert w1 / w2, and the draft head's mtp_linear) run as BF16 GEMMs: their served values are exact in
 BF16, and their inputs are MXFP8-quantized by the model's own rule. The BF16 matrices (GDP in-proj and wo, latent down / up,
