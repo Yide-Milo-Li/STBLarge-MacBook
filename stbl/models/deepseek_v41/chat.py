@@ -104,6 +104,10 @@ def mode_of(thinking_mode):
 
 
 class Chat:
+    # a prompt whose middle is to be written: the start token and a marker, the text before, a marker, the text after, a marker.
+    # DeepSeek's API gives fill-in-the-middle on this model; the order is that of its published DeepSeek-Coder-V2 prompts
+    infill = ("<｜begin▁of▁sentence｜>", "<｜fim▁begin｜>", "<｜fim▁hole｜>", "<｜fim▁end｜>")
+
     def __init__(self, ckpt):
         sys.path.insert(0, os.path.join(ckpt, "encoding"))
         import encoding

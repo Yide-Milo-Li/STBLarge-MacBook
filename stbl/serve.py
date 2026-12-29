@@ -1872,6 +1872,13 @@ class Engine:
             return msgs, None
         return msgs[:head] + msgs[js[lo]:], {"dropped_messages": js[lo] - head, "dropped_tokens": n0 - found}
 
+    def infill_ids(self):
+        """The ids of the model's fill-in-the-middle markers (its chat.py's infill); ValueError for a model without."""
+        ids = [self.tok.encode(x, add_special_tokens=False) for x in getattr(self.E.chat, "infill", ())]
+        if not ids or any(len(x) != 1 for x in ids):
+            raise ValueError("suffix is not supported on this model: its publisher documents no fill-in-the-middle prompt for it")
+        return [x[0] for x in ids]
+
     def think_end_id(self):
         """The end-of-thinking token (where a response_format starts in thinking mode); ValueError when it is not one token."""
         ids = self.tok.encode(self.E.thinking_end, add_special_tokens=False)
@@ -3475,8 +3482,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def completion(self, req, sid, stream):
         """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat. echo: the prompt before the completion, in a
-        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too."""
+        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too. suffix: the completion is what stands
+        between the prompt and it, on a model with a documented prompt for that (infill)."""
         eng, echo = self.eng, req.get("echo")
+        suffix, marks = req.get("suffix") or "", ()
+        if not isinstance(suffix, str):
+            raise ValueError("suffix must be a string")
+        if suffix:
+            if echo:
+                raise ValueError("echo does not go with suffix")
+            marks = eng.infill_ids()
+            req = {**req, "stop_token_ids": [*(req.get("stop_token_ids") or []), *marks[1:]]}  # one of them again: the middle is over
         if echo is not None and not isinstance(echo, bool):
             raise ValueError(f"echo must be true or false, got {echo!r}")
         head = req["prompt"] if echo else ""
@@ -3504,8 +3520,12 @@ class Handler(BaseHTTPRequestHandler):
                              "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
                              "guided_json, regex, ebnf, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
-        eng.check_text(req["prompt"])
-        ids = eng.tok.encode(req["prompt"])
+        eng.check_text(req["prompt"] + suffix)
+        if suffix:
+            pre, post = (eng.tok.encode(x, add_special_tokens=False) for x in (req["prompt"], suffix))
+            ids = [*marks[:2], *pre, marks[2], *post, marks[3]]
+        else:
+            ids = eng.tok.encode(req["prompt"])
         if not ids:  # "" where the tokenizer adds no start token: before any session is touched
             raise ValueError("prompt is empty: at least one token is required")
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)

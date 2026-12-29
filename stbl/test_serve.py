@@ -10854,6 +10854,63 @@ def echo_checks(engs):
     caught("echo.ignored", bool(bad), f"{bad[:1]}")
 
 
+def check_suffix(ckpt):
+    on_three(suffix_checks, ckpt)
+
+
+def suffix_checks(engs):
+    import serve
+    e, sp, ends = engs["deepseek_v41"]
+    sp = [*sp, "<\uff5cbegin\u2581of\u2581sentence\uff5c>", "<\uff5cfim\u2581begin\uff5c>", "<\uff5cfim\u2581hole\uff5c>", "<\uff5cfim\u2581end\uff5c>"]
+
+    def rows():
+        bad = []
+        with special_tokens(sp, ends):
+            S, B, H, E = (sp.index(x) for x in sp[-4:])
+            tok, h, fed, real = FakeTok(), Http(e), [], e.turn
+            e.turn = lambda sess, ids, *a, **k: fed.append(list(sess.hist) + list(ids)) or real(sess, ids, *a, **k)
+            try:
+                ask = lambda **q: h.post("/v1/completions", {"prompt": "def f(a):", "max_tokens": 40, **q}, raw=q.get("stream", False))  # noqa: E731
+                for stream in (False, True):
+                    for mark in ("", *sp[-3:]):
+                        fed.clear()
+                        script(e, " return a" + mark + (" no more" if mark else ""))
+                        c, r = ask(suffix="\\nprint(f(1))", stream=stream)
+                        said = "".join(d["choices"][0]["text"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")) if stream else r["choices"][0]["text"]
+                        if c != 200 or fed != [[S, B, *tok.encode("def f(a):"), H, *tok.encode("\\nprint(f(1))"), E]] or said != " return a":
+                            bad.append((stream, mark, said))
+                script(e, None)
+                fed.clear()
+                plain = [ask(**q)[1]["choices"] for q in ({}, {"suffix": None}, {"suffix": ""})]
+                if plain[1:] != plain[:1] * 2 or fed != [tok.encode("def f(a):")] * 3:
+                    bad.append(("not given", plain))
+                codes = [ask(suffix="x", echo=True)[0], ask(suffix=3)[0]]
+                if codes != [400, 400]:
+                    bad.append(("refused", codes))
+            finally:
+                del e.turn
+                script(e, None)
+                h.close()
+        return bad
+    bad = rows()
+    say("suffix.between", not bad, f"{bad[:3]}")
+    codes = {}
+    for t in ("qwen4_exp", "qwen4_moe"):
+        x, sq, en = engs[t]
+        with special_tokens(sq, en):
+            h = Http(x)
+            try:
+                c, r = h.post("/v1/completions", {"prompt": "def f(a):", "suffix": "x", "max_tokens": 4})
+                codes[t] = c, r["error"]["message"][:40] if c != 200 else ""
+            finally:
+                h.close()
+    say("suffix.refused_without_a_prompt_for_it", all(c == 400 and m.startswith("suffix is not supported") for c, m in codes.values()), f"{codes}")
+    real = serve.Handler.completion
+    with put(serve.Handler, completion=lambda self, req, *a: real(self, {k: v for k, v in req.items() if k != "suffix"}, *a)):
+        bad = rows()
+    caught("suffix.ignored", len(bad) >= 8, f"{len(bad)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10880,7 +10937,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "suffix": check_suffix, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
