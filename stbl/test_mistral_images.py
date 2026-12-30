@@ -203,7 +203,7 @@ def check_before():
              ("empty", "", "empty"), ("BMP", url(other_format("BMP")), "not a PNG, JPEG, GIF or WebP"),
              ("TIFF", url(other_format("TIFF")), "not a PNG, JPEG, GIF or WebP"),
              ("over the pixel bound", url(png_header(20000, 20000)), "over the 178956970"),
-             ("animated GIF", url(animated_gif()), "16-bit or animated"), ("cut PNG", url(ok_png[:60]), "cannot decode")]
+             ("animated GIF", url(animated_gif()), "it has 3 frames; animated images are not taken"), ("cut PNG", url(ok_png[:60]), "cannot decode")]
     bad = []
     for name, src, words in cases:
         try:

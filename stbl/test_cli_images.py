@@ -521,12 +521,18 @@ del big_url
 for name in ("cmyk.jpg", "deep16.png", "alpha.png", "exif6.jpg", "apng3.png"):
     r, said = msg(f"{P[name]} what")
     say(f"files: {name}: sent (what it decodes to is serve's)", isinstance(r, list) and len(r) == 2, said.strip())
-for name, words_ in [("anim.gif", "(16-bit or animated images are not taken)"), ("bomb.gif", "(16-bit or animated images are not taken)"),
+for name, words_ in [("anim.gif", " frames; animated images are not taken"), ("bomb.gif", " frames; animated images are not taken"),
                      ("outside.gif", "outside its 16 x 16 canvas")]:
     r, said = msg(f"{P[name]} what")
     serve_err = run(lambda: V.REAL["load"](V.url(open(P[name], "rb").read()), PX.cfg.max_px))
     say(f"files: {name}: refused before decoding with serve's words, nothing sent", isinstance(r, ValueError) and words_ in str(r)
         and str(r) == f"'{P[name]}': {serve_err}", f"{r} | serve: {serve_err}")
+import vision_decode  # noqa: E402
+why = {k: str(run(lambda k=k: vision_decode.load(V.url(open(P[k], "rb").read()), None, lambda: (None, None, None), lambda: "torchvision")))
+       for k in ("anim.gif", "deep16.png")}
+each = lambda w: ("animated" in w["anim.gif"] and "16" not in w["anim.gif"] and "16-bit" in w["deep16.png"] and "animated" not in w["deep16.png"])  # noqa: E731
+say("files: an animated image and a 16-bit one, each refused with its own reason", each(why), why)
+caught("files counter-example: one sentence for both", not each(dict.fromkeys(why, "image: decodes to X (16-bit or animated images are not taken)")), "")
 r, said = msg(f"{P['meta80k.jpg']} what")
 say("files: a JPEG with 80 KB of metadata before its size: sent (64 x 48)", isinstance(r, list) and "(64 x 48 pixels" in said, said.strip()[:160])
 

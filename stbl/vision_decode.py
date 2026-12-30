@@ -211,9 +211,8 @@ def check(raw, max_px=None):
     w, h, frames, nbytes = structure(raw)
     if w <= 0 or h <= 0:
         raise ValueError(f"image: its header gives {w} x {h} pixels")
-    if frames > MAX_FRAMES:  # the words decode_image's result would get (load), said before it allocates the frames
-        shape = f"torch.uint8 ({frames}, 3, {h}, {w})" if raw[:3] == b"GIF" else f"an animation of {frames} frames"
-        raise ValueError(f"image: decodes to {shape} (16-bit or animated images are not taken)")
+    if frames > MAX_FRAMES:  # said before the decoder allocates the frames
+        raise ValueError(f"image: it has {frames} frames; animated images are not taken (send one frame)")
     if max_px is not None and w * h > max_px:
         raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {max_px} the image processor gives the model at most")
     if max_px is not None and nbytes > 6 * max_px:
@@ -279,13 +278,12 @@ def load_rgb(raw, libs):
     decode_image reads it (tv_orientation) and applied on a JPEG or a PNG only ("Only applies to JPEG and PNG images");
     convert("RGB"), which drops an alpha channel or a transparent colour as decode_image's RGB mode does (nothing composited);
     channels first, a view of the channels-last pixels (an RGB image without an orientation: decoded straight into an RGBX
-    buffer, _decode_into). A 16-bit PNG is refused with the words torchvision's uint16 result got
-    (Pillow would give it as 8 bits)"""
+    buffer, _decode_into). A 16-bit PNG is refused, as torchvision's uint16 result was (Pillow
+    would give it as 8 bits)"""
     Image, ImageOps, np = libs()
     b = raw if isinstance(raw, bytes) else bytes(raw)
     if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 33 and b[24] == 16:
-        w, h = int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
-        raise ValueError(f"image: decodes to torch.uint16 (3, {h}, {w}) (16-bit or animated images are not taken)")
+        raise ValueError("image: a PNG of 16 bits a channel; 16-bit images are not taken (send it with 8 bits a channel)")
     if b[:3] == b"GIF":
         b = _gif_tables(b)  # an index past a small colour table reads black, as torchvision's padded tables give it
     if b[:8] == b"\x89PNG\r\n\x1a\n":
@@ -307,7 +305,7 @@ def load_rgb(raw, libs):
     except Exception as e:
         raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
     if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] not in (3, 4):
-        raise ValueError(f"image: decodes to {a.dtype} {tuple(a.shape)} (16-bit or animated images are not taken)")
+        raise ValueError(f"image: decodes to {a.dtype} {tuple(a.shape)}; one 8-bit RGB image is taken")
     return np.moveaxis(a[..., :3], -1, 0)  # a view: vision_np's loops read it as it is
 
 
