@@ -51,8 +51,40 @@ These runs predate retention. They do not measure its effect on this build.
 budgets cost more there: with 128, 192 and 384 MiB the first 128 tokens were 11%, 17% and 21% slower. Those runs are from an earlier
 session with 5,120 slots, before the [shared weight reads](results.md#shared-weight-reads).
 
-All of this is off by default. The table is from one prompt. Longer comparisons on more prompts gave no valid result, because macOS
-compressed memory during them.
+All of this is off by default. The table is from one prompt. In that earlier session macOS compressed memory
+during the longer comparisons, so the table excludes them.
+
+## What retention changes
+
+On a 48 GiB M5 Pro, keeping experts across spans improved prefill and the first 128 tokens of prose
+relative to the same pipeline with retention off.
+By tokens 129 through 256, both settings read the same number of experts in all three cases below.
+The change in time in that window was smaller than the variation between repeat runs. Retention remains opt-in.
+
+The table compares the same F11 pipeline with retention off and on at `3d95c416`. Each run started with an empty expert
+cache of 3,072 slots, a 64 MiB span budget and an 8,192-position context. Each 4,096-token prompt repeated either
+1,556 tokens of prose or 295 tokens of code. Less repetitive prompts may see less reuse.
+
+| Input | Prefill slot reads | Prefill, tok/s | First 128, tok/s | Next 128, tok/s | Fewer logical GiB per run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prose | 44,354 → 30,620 | 81.66 → 90.57 | 19.67 → 21.13 | 21.22 → 21.04 | 59.49 |
+| Code | 35,621 → 21,351 | 82.93 → 90.29 | 18.56 → 18.78 | 19.53 → 19.28 | 59.35 |
+| Prose with MTP | 44,354 → 30,620 | 81.27 → 89.79 | 35.36 → 39.04 | 37.29 → 37.25 | 59.98 |
+
+Each row ran off, on, on, off in separate processes. Rates divide total tokens by total time for each setting.
+Prompt logits, generated tokens and final saved state matched within each row. The last column counts expert slot
+reads over all three phases at 4,374,528 bytes per slot. Physical SSD traffic can differ.
+
+Two further prose comparisons without drafts held the total allowance for slots and span storage fixed.
+Using the 64 MiB pipeline with retention instead of eight-position prefill with 3,087 slots raised prefill
+from 36.20 to 90.50 tok/s. Decode matched the eight-position schedule within repeat variation in both windows.
+Combined decode reads rose from 3,249 to 3,307 slots.
+
+With retention on both sides, enabling `STBL_METAL_PREFILL_BATCH_SWIGLU=1` and packing the prompt into one
+242 MiB span left 3,029 slots. Prefill rose from 90.56 to 94.93 tok/s, but both decode windows slowed
+by more than the repeat variation. The 64 MiB budget keeps the extra 43 slots for decode.
+
+## Diagnostics
 
 `stbl_metal_prefill_stats(model, out, count)` writes up to five numbers about the last prompt: spans, positions of a full span, bytes
 of the shared buffer, cache slots, and whether the block checks ran in parallel. The first three are zero after a default prefill.

@@ -33,7 +33,8 @@ A local checkpoint directory works in place of the name. The loader takes the re
 or by the notes that `hf download --local-dir` leaves for each shard. A directory copied without those notes is refused, and
 `stblarge doctor` prints the `hf download` command that checks its files and writes the notes.
 
-The first run makes the expert store `$CKPT.f11` (46.8 GB) and the resident matrices `$CKPT.f11res` (2.7 GB) beside the checkpoint.
+The first run makes the expert store `$CKPT.f11` and the resident matrices `$CKPT.f11res` beside the checkpoint.
+Their binaries take 46.85 GB and 2.58 GB respectively, including the index and exception bytes.
 Both keep the exact bits of the released weights. The converters leave 100 GB of the disk free. The server answers HTTP 503 until
 the stores are ready. Later starts reuse them. An interrupted conversion goes on where it stopped when the command is repeated.
 
@@ -50,6 +51,11 @@ make -C stbl/metal/weights verify CKPT="$CKPT" MODE=full JSON="$PWD/f11-full.jso
 
 Check `passed` and the coverage counts. The report's `store_bytes.expert.binary_total` includes the layers, index and
 exception list. Resident matrices expand to BF16 on load. The router and shared expert reuse the verified copies.
+
+On the pinned checkpoint, the two stores represent 69.61 GB of BF16 data in 49.43 GB, a 28.99% reduction.
+A full comparison on an M5 Pro matched all 20,992 expert blocks and 564 resident matrices word for word,
+including the draft layer. The scan used a separate verifier build with page-aligned source reads. The engine
+did not use that reader. The figures exclude manifests, the original checkpoint and 820 tensors outside the comparison.
 
 On macOS, add `UNCACHED=1` to this command for a one-pass comparison with file caching and read-ahead disabled
 on the weight descriptors. The verifier reports `uncached_reads: true` only after applying both settings.
