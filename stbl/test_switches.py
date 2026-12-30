@@ -75,7 +75,7 @@ def stops(**env):
 
 
 for k, good, wrong, want in (("STBL_DRAFT", "01", ("false", "2"), "0 or 1"), ("STBL_CONVERT", "01", ("/x/copy", "on"), "0 or 1"),
-                             ("STBL_VISION", ("0", "1", "auto"), ("2", "off"), "0 or 1 or auto"),
+                             ("STBL_VISION", ("0", "1", "auto"), ("2", "off"), "0, 1, or auto"),
                              ("STBL_GLOBAL_RESERVE_GIB", ("0", "2.5"), ("x", "-1", "nan", "inf"), "a number of GiB, 0 or more"),
                              ("STBL_ENGINE_RESERVE_GIB", ("0", "2.5"), ("8G", "-1"), "a number of GiB, 0 or more")):
     check(f"{k}: its values pass", all(isinstance(stops(**{k: v}), tuple) for v in good), f"{list(good)}")

@@ -42,7 +42,7 @@ def apply(env=None):
     env = os.environ if env is None else env
     for name, ok in ALLOWED.items():
         if env.get(name) and env[name] not in ok:
-            sys.exit(f"stblarge: {name}={env[name]}: give it {' or '.join(ok)}")
+            sys.exit(f"stblarge: {name}={env[name]}: give it {' or '.join(ok) if len(ok) < 3 else ', '.join(ok[:-1]) + ', or ' + ok[-1]}")
     for name in ("STBL_GLOBAL_RESERVE_GIB", "STBL_ENGINE_RESERVE_GIB"):
         if env.get(name) and not _gib(env[name]):
             sys.exit(f"stblarge: {name}={env[name]}: give it a number of GiB, 0 or more")

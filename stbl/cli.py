@@ -653,7 +653,7 @@ def convert(kind, argv):
 
 def entx_convert(argv):
     ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The entropy-coded copy of a checkpoint's FP8 routed experts "
-                                 "in the layout the GPU decodes (stbl/entxconv.cpp), from ent-convert's; in a directory beside the checkpoint by default.")
+                                 "in the layout the GPU decodes (stbl/entxconv.cpp), from ent-convert's output; in a directory beside the checkpoint by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
     ap.add_argument("--src", help="the copy it converts (default: the checkpoint directory + .ent, ent-convert's)")
     ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, where a GLM-5.3-Flash load looks first)")

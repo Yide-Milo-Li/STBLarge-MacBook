@@ -3708,7 +3708,8 @@ def main(prepare=None):
     switches.apply()
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                    "own headroom (default: STBL_GLOBAL_RESERVE_GIB, else 15 GiB left free in all, 10.75 at --ctx 65536)")
+                    "own headroom (default: STBL_GLOBAL_RESERVE_GIB, else enough to leave 15 GiB free in all; at --ctx 65536 that is "
+                    "a reserve of 10.75 GiB)")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
@@ -3719,8 +3720,8 @@ def main(prepare=None):
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
     ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
     ap.add_argument("--session-disk-gib", type=float, default=None,
-                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0, and with "
-                         "--parallel N: dropped)")
+                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0: dropped; "
+                         "with --parallel N above 1: dropped too, but one still in an idle slot loses only its checkpoint)")
     ap.add_argument("--keep-old-prefixes", action="store_true",
                     help="keep the prefix snapshots other engine builds of this model saved, which this build cannot load (default: removed "
                          "at start, with a line)")
@@ -3751,7 +3752,8 @@ def main(prepare=None):
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
                          "pieces before), so a client that leaves stops it within about S seconds; with the default prefill the state is bit "
                          "for bit the same as one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
-                         "leaves stops the turn after its prefill; a request that does not stream: always one call)")
+                         "leaves stops the turn after its prefill; a request that does not stream: always one call). "
+                         "With --parallel N above 1, while another request needs the engine, a prompt is split into small pieces regardless of S")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line (0: none)")
     ap.add_argument("--message-checkpoints", action="store_true",
