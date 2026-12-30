@@ -221,7 +221,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const bool adaptive = plan.policy == KvPolicy::Auto && plan.hot;
     const bool limited = expert_slots <= 0 && (with_limits || adaptive) &&
                          stbl::metal::engine::read_cache_limits(ctx, m->budget, adaptive);
-    const auto kv = kv_settings(plan.hot);
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
@@ -257,9 +256,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                                 root + "/models/qwen4_moe/metal/kernels_qwen4.metal", drafts, err)) {
         throw std::runtime_error("the Metal kernels under " + root + ": " + err.format());
     }
-    if (kv.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
-        throw std::runtime_error("tiered KV shader: " + err.format());
-
     weights::Error werr;
     DecodeWeights staged;
 #ifdef STBL_DECODE_FIXTURE
@@ -307,8 +303,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
 
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
-    config.kv = kv;
-    config.lazy_staging = adaptive;
+    config.kv.hot = plan.hot;
     config.prefetch_on_fill = prefetch_on_fill;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
@@ -321,6 +316,27 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
+    uint64_t resident = 0, selected = 0, smaller = 0;
+    if (limited || adaptive) {
+        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
+        const auto estimate = [&](uint32_t window) {
+            auto candidate = config;
+            candidate.kv.hot = window;
+            uint64_t bytes;
+            if (!decoder_budget_bytes(*m->disp, s, candidate, stream_config.forward_width, depth, bytes, why))
+                throw std::runtime_error("the decoder memory budget: " + why);
+            return bytes;
+        };
+        resident = estimate(0);
+        selected = config.tiered_kv() ? estimate(plan.hot) : resident;
+        plan.prefer_resident_if_cheaper(resident, selected);
+        if (!plan.hot) selected = resident;
+        if (limited && adaptive && plan.hot) smaller = estimate(stbl::metal::engine::kSmallWindow);
+    }
+    config.kv = kv_settings(plan.hot);
+    config.lazy_staging = adaptive && plan.hot;
+    if (plan.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
+        throw std::runtime_error("tiered KV shader: " + err.format());
     if (limited) {
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
         m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 : layer_prefill_max_bytes(s, stream_config.shape, ctx);
@@ -330,22 +346,13 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         check_kv_disk(s, config, drafts);
     }
     const auto plan_buffers = [&](const stbl::metal::cache::CacheConfig &cc, stbl::metal::cache::CacheBudget &b) {
-        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
-        const auto pending = [&](uint32_t window) {
-            auto candidate = config;
-            candidate.kv.hot = window;
-            uint64_t bytes;
-            if (!decoder_budget_bytes(*m->disp, s, candidate, stream_config.forward_width, depth, bytes, why))
-                throw std::runtime_error("the decoder memory budget: " + why);
+        const auto pending = [&](uint64_t bytes) {
             if (!checked_add_u64(bytes, b.pending, bytes))
                 throw std::runtime_error("the decoder memory budget overflows uint64");
             return bytes;
         };
-        const uint64_t resident = pending(0);
-        const uint64_t selected = config.tiered_kv() ? pending(plan.hot) : resident;
-        const uint64_t smaller = adaptive ? pending(stbl::metal::engine::kSmallWindow) : 0;
         stbl::metal::engine::choose_kv_window(plan, ctx, cc, m->disp->device_caps().max_buffer_length_bytes,
-                                             b, resident, selected, smaller);
+                                             b, pending(resident), pending(selected), smaller ? pending(smaller) : 0);
         config.kv.hot = plan.hot;
         check_kv_disk(s, config, drafts);
     };

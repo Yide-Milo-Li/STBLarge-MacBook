@@ -105,7 +105,11 @@ def kv_policy(lib, model, a, opened):
     require(policy["policy"] == KV_POLICIES.index(mode), "wrong KV policy")
     require(opened and opened["hot"] == hot, "KV statistics disagree with the selected window")
     if mode == "auto":
-        require(hot in ((16384, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
+        require(hot in ((0, 16384, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
+        if not hot and a.context > 32768:
+            require(policy["resident_pending_bytes"] == policy["selected_pending_bytes"]
+                    and policy["resident_slots"] == policy["selected_slots"]
+                    and (policy["resident_pending_bytes"] or a.capacity), "unverified resident fallback")
         require(not opened["staging_bytes"], "automatic KV staging allocated before use")
     else:
         expected = (a.hot or 32768) if mode == "tiered" else 0
@@ -273,7 +277,7 @@ def probe(a, prompt):
         selected = report["kv_policy"] = kv_policy(lib, m, a, report["kv_open"])
         hot = report["hot"] = selected["effective_hot"] if selected else a.hot
         report["tiered"] = 0 < hot < a.context
-        limited = bool(a.reserve or (a.kv_policy == "auto" and report["tiered"] and not a.capacity))
+        limited = bool(a.reserve or (a.kv_policy == "auto" and a.context > 32768 and not a.capacity))
         cost = VerifyCost() if a.drafts else None
         begin = perf_counter()
         head = lib.stbl_prefill(m, tokens, len(prompt), None)

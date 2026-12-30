@@ -39,7 +39,7 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(probe.kv_policy(lib, 1, options, opened)["effective_hot"], effective)
 
     def test_refuse_ignored_or_mislabeled_auto(self):
-        args = SimpleNamespace(kv_policy="auto", context=65536, hot=0)
+        args = SimpleNamespace(kv_policy="auto", context=65536, hot=0, capacity=0)
         for read in (None, counter(2, 32768), counter(0, 0, 0, 0, 0, 0, 96, 96),
                      counter(2, 0, 0, 0, 0, 96, 96, 0), counter(2, 32768, 128, 100, 60, 92, 96, 5)):
             with self.subTest(read=read), self.assertRaises(ValueError):
@@ -129,10 +129,12 @@ def fixture(args):
         pinned = run("pinned", "auto", *fixed)
         probe.require(not pinned["kv_policy"]["extra_slots"], "automatic KV changed a fixed capacity")
         short = run("short", "auto", *fixed, context=32768)
+        edge = run("edge", "auto", *reserve, context=32769, available=available)
+        probe.require(not edge["tiered"] and not edge["hot"], "ring padding displaced an expert near the threshold")
         cold = run("cold", "tiered", *fixed, "--hot", "4")
         probe.require(not short["tiered"] and not short["kv_end"]["staging_bytes"], "short context was tiered")
         probe.require(cold["kv_end"]["read_groups"] and cold["kv_end"]["write_groups"], "missing cold traffic")
-        probe.require(len({r["output_sha256"] for r in (base, auto, default, pinned, short, cold)}) == 1, "output mismatch")
+        probe.require(len({r["output_sha256"] for r in (base, auto, default, pinned, short, edge, cold)}) == 1, "output mismatch")
         print(f"PASS equal token IDs with {plan['resident_slots']} resident and {plan['selected_slots']} automatic slots")
 
 

@@ -62,7 +62,10 @@ class TieredSessions(unittest.TestCase):
                             metal_experts=slots)
         lib = fake.FakeLib(fake.Model())
         lib.stbl_metal_kv_stats = lambda *args: 0
-        lib.stbl_metal_kv_policy = lambda *args: 0
+        def report_policy(model, out, count):
+            out[0], out[1] = 2, 32768 if ctx >= 65536 else 0
+            return 8
+        lib.stbl_metal_kv_policy = report_policy
         with mock.patch.object(ctypes, "CDLL", return_value=fake.LibProxy(lib)), \
                 mock.patch.object(serve.backends, "SYSTEM", "Darwin" if metal else "Linux"), \
                 mock.patch.dict(os.environ, STBL_METAL_KV_HOT=hot, STBL_METAL_KV_POLICY=policy, STBL_DSPARK="1"):
@@ -119,7 +122,8 @@ class TieredSessions(unittest.TestCase):
 
     def test_session_policy(self):
         for policy, hot, ctx, tiered in (("resident", "bad", 65536, False), ("auto", "4", 32768, False),
-                                        ("auto", "bad", 32769, True), ("tiered", "0", 32768, False),
+                                        ("auto", "bad", 32769, False), ("auto", "bad", 65536, True),
+                                        ("tiered", "0", 32768, False),
                                         ("tiered", "", 65536, True), ("tiered", "4", 4096, True)):
             with self.subTest(policy=policy, hot=hot, ctx=ctx):
                 eng = self.engine(policy=policy, hot=hot, ctx=ctx)

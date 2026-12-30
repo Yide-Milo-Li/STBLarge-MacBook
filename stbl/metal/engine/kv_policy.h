@@ -25,6 +25,11 @@ struct KvPlan {
         return selected_slots > resident_slots ? selected_slots - resident_slots : 0;
     }
 
+    // A nearly full window can cost more than the whole history once the ring guard and maps are included.
+    void prefer_resident_if_cheaper(uint64_t resident, uint64_t windowed) {
+        if (policy == KvPolicy::Auto && resident <= windowed) hot = 0;
+    }
+
     // A fresh VM snapshot already reflects resident pages. Charge only the unallocated gather
     // and keep both reserves intact when deciding how much optional prefill scratch to request.
     uint64_t prefill_room(cache::CacheBudget budget, uint64_t available, bool staged) const {

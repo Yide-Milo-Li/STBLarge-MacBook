@@ -33,7 +33,8 @@ STBL_METAL_KV_HOT=32768 stblarge serve Qwen/Qwen4-35B-A3B --ctx 65536
 ## How automatic sizing works
 
 At open, the context limit determines the allocation. For a larger context
-the initial target is 32,768 hot positions. The engine prices resident and
+the initial target is 32,768 hot positions. If padding and staging would
+erase the saving, the engine keeps the full history resident. It prices resident and
 windowed layouts using one VM snapshot after staging the weights. It includes
 the full cost of future gather buffers, the draft layer if enabled and the
 prefill workspace. A slot consumes a whole block in the expert buffer.

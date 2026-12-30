@@ -1155,6 +1155,15 @@ class Engine:
         self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         if self.draft:
             self.m = first_run(lib, self.m, self.tok, CKPT, load)  # (a first run measures here, before the server is ready)
+        if self.tiered_kv and backends.auto_tiered(self.ctx):
+            # A window just below the context limit can cost more than the resident state.
+            policy = lib.stbl_metal_kv_policy
+            policy.argtypes, policy.restype = [V, ctypes.POINTER(U64), ctypes.c_size_t], I
+            decision = (U64 * 2)()
+            if policy(self.m, decision, len(decision)) < 2 or decision[0] != 2:
+                lib.stbl_close(self.m)
+                sys.exit("stbl: the Metal library did not report the requested auto KV policy")
+            self.store.tiered_kv = self.tiered_kv = 0 < decision[1] < self.ctx
         self.vocab = lib.stbl_vocab(self.m)  # what is read of the model from here on: of the one opened last
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1

@@ -55,6 +55,9 @@ static void test_kv_policy() {
     assert(!kv_plan("resident", "bad", 65536).hot);
     assert(!kv_plan("auto", "4", 32768).hot);
     assert(kv_plan("auto", "bad", 32769).hot == 32768);
+    auto near_limit = kv_plan("auto", "", 32769);
+    near_limit.prefer_resident_if_cheaper(100, 101);
+    assert(!near_limit.hot);
     for (const auto *mode : {"bad", "tiered", ""}) {
         try {
             kv_plan(mode, mode[0] == 'b' ? "4" : "6", 65536);
