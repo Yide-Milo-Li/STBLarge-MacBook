@@ -174,6 +174,12 @@ at the same context length.
 For a fixed-length engine probe use the same training IDs, context, slot count
 and draft mode in separate processes with `--hot 0` and the candidate window.
 The probe's `--capacity` sets the expert count that the clients call `--experts`.
+To test automatic sizing, replace `--capacity 2304` with `--reserve 12`.
+The probe clears inherited `STBL_CACHE_*` limits so the reserve adds to the
+engine's default headroom. On builds with cache counters, `cache_policy`
+reports the budget, the retention target, gaps at handoff and protected
+decode slots. A requested policy may be inactive. For example, drafting
+disables segmented LRU.
 The example needs at least 4,096 input IDs and a fresh output path.
 
 ```sh

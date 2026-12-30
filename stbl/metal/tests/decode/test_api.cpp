@@ -148,30 +148,9 @@ static uint64_t test_slot_boundary(const std::string &ckpt, int context) {
 }
 #endif
 
-// Run last. A context exactly as long as the prompt used to leave no
-// allowance for the recency table even when the cache hit the user's cap.
-static void test_limited_retention(const std::string &ckpt, const std::vector<int> &ids, uint64_t slot, bool fixture) {
-    constexpr int n = 17;
-    int prompt[n];
-    for (int i = 0; i < n; ++i) prompt[i] = ids[i % ids.size()];
-    char cap[64];
-    snprintf(cap, sizeof cap, "%.17g", slot * (fixture ? 96.5 : 512.5) / (1ULL << 30));
-    setenv("STBL_CACHE_MAX_GIB", cap, 1);
-    if (fixture) setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
-    setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
-    setenv("STBL_METAL_LAYER_PREFILL_BYTES", "67108864", 1);
-    setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
-#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
-    if (fixture) {
-        setenv("STBL_METAL_KV_HOT", "0", 1);
-        const auto resident = test_slot_boundary(ckpt, n);
-        setenv("STBL_METAL_KV_HOT", "4", 1);
-        check(test_slot_boundary(ckpt, n) != resident, "cache limits ignored the tiered KV layout");
-    }
-#endif
+static void check_retention(const std::string &ckpt, const int *prompt, int n, bool expect_cold) {
     setenv("STBL_METAL_PREFILL_RETAIN", "1", 1);
     setenv("STBL_METAL_DECODE_SLRU", "1", 1);
-    setenv("STBL_DSPARK", "0", 1);
     Opened limited(ckpt, n, 0, true);
     auto *m = limited.m;
     std::vector<float> logits(stbl_vocab(m)), control(logits.size());
@@ -184,13 +163,11 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
     setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
     check(stbl_prefill(m, prompt, n, logits.data()) == expected && save(m) == state &&
           !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "budgeted retention changed the output");
-#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
-    if (fixture) {
+    if (expect_cold) {
         uint64_t kv[6] = {};
         check(!stbl_metal_kv_stats(m, kv, 6) && kv[0] == 4 && kv[1] && kv[2] && kv[3],
               "budgeted retention did not exercise cold KV");
     }
-#endif
     uint64_t io[6] = {};
     check(stbl_metal_expert_io(m, io, 6) == 6 && io[4] && !io[3], "budgeted full-context retention did not run");
     uint64_t budget[8] = {};
@@ -204,6 +181,34 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
     stbl_reset(m);
     check(!stbl_metal_decode_protection_limit(m), "reset retained decode protection");
     std::cout << "PASS retained full context with automatic cache limits\n";
+}
+
+// Run last. A context exactly as long as the prompt used to leave no
+// allowance for the recency table even when the cache hit the user's cap.
+static void test_limited_retention(const std::string &ckpt, const std::vector<int> &ids, uint64_t slot, bool fixture) {
+    constexpr int n = 17;
+    int prompt[n];
+    for (int i = 0; i < n; ++i) prompt[i] = ids[i % ids.size()];
+    char cap[64];
+    snprintf(cap, sizeof cap, "%.17g", slot * (fixture ? 96.5 : 512.5) / (1ULL << 30));
+    setenv("STBL_CACHE_MAX_GIB", cap, 1);
+    setenv("STBL_METAL_PREFETCH_FILL", "0", 1);
+    setenv("STBL_METAL_LAYER_PREFILL_BYTES", "67108864", 1);
+    setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
+    setenv("STBL_DSPARK", "0", 1);
+#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
+    if (fixture) {
+        setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+        setenv("STBL_METAL_KV_HOT", "0", 1);
+        const auto resident = test_slot_boundary(ckpt, n);
+        check_retention(ckpt, prompt, n, false);
+        setenv("STBL_METAL_KV_HOT", "4", 1);
+        check(test_slot_boundary(ckpt, n) != resident, "cache limits ignored the tiered KV layout");
+        check_retention(ckpt, prompt, n, true);
+        return;
+    }
+#endif
+    check_retention(ckpt, prompt, n, false);
 }
 
 // `slots` is the expert cache's capacity. It must stay below the model's expert count: the

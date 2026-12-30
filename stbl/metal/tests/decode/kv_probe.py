@@ -29,7 +29,8 @@ SWITCHES = (
     "STBL_DRAFT_RETRY", "STBL_DSPARK", "STBL_METAL_ANY_SHAPE", "STBL_METAL_BF16_TILES", "STBL_METAL_F11_COLUMNS",
     "STBL_METAL_KV_HOT", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END", "STBL_METAL_LAYER_PREFILL",
     "STBL_METAL_LAYER_PREFILL_BYTES", "STBL_METAL_PREFETCH_FILL", "STBL_METAL_PREFILL_BATCH_SWIGLU",
-    "STBL_METAL_PREFILL_PIPELINE", "STBL_MTP_DRAFTS", "STBL_QW_CAL_PRIOR", "STBL_QW_DRAFT_ROWS",
+    "STBL_METAL_PREFILL_PIPELINE", "STBL_METAL_PREFILL_RETAIN", "STBL_METAL_DECODE_SLRU",
+    "STBL_MTP_DRAFTS", "STBL_QW_CAL_PRIOR", "STBL_QW_DRAFT_ROWS",
     "STBL_QW_MTP_HNORM", "STBL_VCOST_CARRY", "STBL_VPRIOR_AS", "STBL_VPRIOR_HOLD", "STBL_VPRIOR_SCALE",
 )
 
@@ -83,6 +84,31 @@ def experts(lib, model):
     lib.stbl_stats(model, ct.byref(hits), ct.byref(misses))
     lib.stbl_draft_stats(model, ct.byref(dh), ct.byref(dm))
     return dict(hits=hits.value, misses=misses.value, mtp_hits=dh.value, mtp_misses=dm.value)
+
+
+def cache_policy(lib, model, slots, reserve):
+    """Capture the policy after prefill, before a restore or reset can clear it."""
+    policy = {}
+    budget = getattr(lib, "stbl_metal_cache_budget", None)
+    require(not reserve or budget is not None, "this library cannot verify automatic sizing")
+    if budget is not None:
+        budget.argtypes, budget.restype = [ct.c_void_p, ct.c_void_p, ct.c_size_t], ct.c_int
+        words = (ct.c_uint64 * 8)()
+        require(budget(model, words, len(words)) == len(words), "incomplete cache budget")
+        require(words[5] == slots and bool(words[0]) == bool(reserve), "unexpected cache sizing policy")
+        policy["budget"] = dict(zip(("available_bytes", "pending_bytes", "headroom_bytes", "host_reserve_bytes",
+                                     "slot_bytes", "slots", "minimum_slots", "cache_max_bytes"), words, strict=True))
+    io = getattr(lib, "stbl_metal_expert_io", None)
+    if io is not None:
+        io.argtypes, io.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
+        words = (ct.c_uint64 * 6)()
+        require(io(model, words, len(words)) == len(words) and not words[3], "missing or failed expert reads")
+        policy.update(retention_slots=words[4], handoff_gaps=words[5])
+    protection = getattr(lib, "stbl_metal_decode_protection_limit", None)
+    if protection is not None:
+        protection.argtypes, protection.restype = [ct.c_void_p], ct.c_uint32
+        policy["protected_slots"] = protection(model)
+    return policy
 
 
 def fingerprint(words):
@@ -164,10 +190,15 @@ def check_replay(a, report):
 def probe(a, prompt):
     # Match run.py's adaptive draft rule, with no tokenizer or stop token in
     # this fixed-length engine probe. Each process opens exactly one model.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from run import VerifyCost
+    from run import VerifyCost, apply_reserve
 
     lib = bind(a.lib)
+    open_model = lib.stbl_open
+    if a.reserve:
+        open_model = getattr(lib, "stbl_metal_open_with_limits", None)
+        require(open_model is not None, "this library has no Metal cache limits")
+        open_model.argtypes, open_model.restype = lib.stbl_open.argtypes, lib.stbl_open.restype
+        apply_reserve(a.reserve, None, a.context)
     ptr, size, num = ct.c_void_p, ct.c_size_t, ct.c_int
     if hasattr(lib, "stbl_metal_kv_stats"):
         lib.stbl_metal_kv_stats.argtypes, lib.stbl_metal_kv_stats.restype = [ptr, ptr, size], num
@@ -182,7 +213,7 @@ def probe(a, prompt):
     tokens = (num * len(prompt))(*prompt)
     report = dict(input_sha256=fingerprint(prompt), prompt=len(prompt), context=a.context, decode=a.tokens,
                   hot=a.hot, tiered=0 < a.hot < a.context, drafts=a.drafts, capacity=a.capacity,
-                  layer_prefill_bytes=a.layer_prefill, traced=bool(a.trace),
+                  layer_prefill_bytes=a.layer_prefill, reserve_gib=a.reserve, traced=bool(a.trace),
                   switches={k: os.environ[k] for k in SWITCHES if k in os.environ},
                   library_sha256=hashlib.sha256(a.lib.read_bytes()).hexdigest(),
                   config_sha256=hashlib.sha256((a.ckpt / "config.json").read_bytes()).hexdigest(),
@@ -190,7 +221,7 @@ def probe(a, prompt):
     report["vm_before"] = vm()
     report["process_before"] = process_usage()
     start = perf_counter()
-    m = lib.stbl_open(os.fsencode(a.ckpt), a.context, a.capacity, error, len(error))
+    m = open_model(os.fsencode(a.ckpt), a.context, a.capacity, error, len(error))
     require(m, error.value.decode(errors="replace"))
     try:
         report["open_s"] = perf_counter() - start
@@ -207,6 +238,7 @@ def probe(a, prompt):
         require(report["prefill"] and (not a.capacity or report["prefill"]["slots"] == a.capacity),
                 "unexpected effective slot count")
         validate_prefill(report["prefill"], len(prompt), report["prefill"]["slots"], a.layer_prefill)
+        report["cache_policy"] = cache_policy(lib, m, report["prefill"]["slots"], a.reserve)
         report["kv_prefill"] = kv_words(lib, m)
         report["experts_prefill"] = experts(lib, m)
         out, report["generation"] = decode(lib, m, cost, head, a.tokens, a.drafts)
@@ -238,6 +270,9 @@ def probe(a, prompt):
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from run import reserve_arg
+
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("lib", "ckpt", "ids", "out"):
         p.add_argument("--" + key, type=Path, required=True)
@@ -246,12 +281,15 @@ def main():
     p.add_argument("--fixture", action="store_true", help="use a test build and converted synthetic checkpoint")
     p.add_argument("--hot", type=int, default=0)
     p.add_argument("--capacity", type=int, default=0)
+    p.add_argument("--reserve", type=reserve_arg, default=0, metavar="GIB", help="size slots with extra headroom")
     p.add_argument("--drafts", type=int, choices=(0, 1), default=0)
     p.add_argument("--layer-prefill", type=int, default=0, metavar="BYTES", help="span budget, 0 for chunked prefill")
     p.add_argument("--prompt", type=int, required=True)
     p.add_argument("--tokens", type=int, default=256, help="retained decode positions after prefill")
     p.add_argument("--context", type=int, required=True)
     a = p.parse_args()
+    if a.reserve and a.capacity:
+        p.error("use either a fixed --capacity or a positive --reserve")
     require(0 < a.tokens and 0 < a.prompt and a.prompt + a.tokens <= a.context <= 1 << 30, "invalid lengths")
     require(0 <= a.hot <= 1 << 30 and a.hot % 4 == 0 and 0 <= a.capacity < 1 << 31 and
             0 <= a.layer_prefill < 1 << 63, "invalid cache options")
@@ -259,10 +297,11 @@ def main():
     require(not a.out.exists() and (not a.trace or a.trace.resolve() != a.out.resolve()), "use fresh output paths")
     words = [int(t) for t in a.ids.read_text().split()[:a.prompt]]
     require(len(words) == a.prompt and all(0 <= t < 1 << 31 for t in words), "expected enough nonnegative token IDs")
-    # A leftover trace or dump would instrument a run that is reported as plain. A library built
-    # with the prefill trace refuses to run without its file.
+    # Keep instrumentation and sizing under the probe's control. A shell's server headroom
+    # would otherwise change the meaning of the same --reserve across runs.
     for name in ("STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END",
-                 "STBL_METAL_PREFILL_TRACE_FILE", "STBL_DUMP", "STBL_DUMP_ROUTES"):
+                 "STBL_METAL_PREFILL_TRACE_FILE", "STBL_DUMP", "STBL_DUMP_ROUTES",
+                 "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB"):
         os.environ.pop(name, None)
     if a.trace:
         os.environ["STBL_METAL_KV_TRACE"] = str(a.trace)
