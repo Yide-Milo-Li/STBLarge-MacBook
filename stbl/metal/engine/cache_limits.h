@@ -32,6 +32,11 @@ inline uint64_t limit_bytes(const char *name, const char *value, bool upper_boun
     return static_cast<uint64_t>(upper_bound ? bytes : std::ceil(bytes));
 }
 
+// Match kTurboBaseGiB and kHostPerPos in core/engine_types.h.
+inline uint64_t default_headroom(uint32_t context) {
+    return (4ull << 30) + uint64_t{context} * 4096;
+}
+
 inline bool read_cache_limits(uint32_t context, cache::CacheBudget &budget, bool use_defaults = false) {
     const char *head = std::getenv("STBL_CACHE_HEADROOM_GIB");
     const char *host = std::getenv("STBL_CACHE_RESERVE_GIB");
@@ -39,9 +44,7 @@ inline bool read_cache_limits(uint32_t context, cache::CacheBudget &budget, bool
     budget.host_reserve = host && *host ? limit_bytes("STBL_CACHE_RESERVE_GIB", host) : 0;
     budget.cache_max = cap && *cap ? limit_bytes("STBL_CACHE_MAX_GIB", cap, true) : 0;
     if (!use_defaults && (!head || !*head) && !budget.host_reserve && !budget.cache_max) return false;
-    // Match kTurboBaseGiB and kHostPerPos in core/engine_types.h.
-    budget.headroom = head && *head ? limit_bytes("STBL_CACHE_HEADROOM_GIB", head)
-                                    : (4ULL << 30) + uint64_t{context} * 4096;
+    budget.headroom = head && *head ? limit_bytes("STBL_CACHE_HEADROOM_GIB", head) : default_headroom(context);
     return true;
 }
 

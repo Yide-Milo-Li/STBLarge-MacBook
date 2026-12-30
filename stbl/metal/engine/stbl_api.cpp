@@ -384,7 +384,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                     // A fixed slot request cannot be shrunk to make the fallback fit.
                     stbl::metal::cache::CacheBudget room;
                     room.available = available_memory(fixture);
-                    room.headroom = (4ull << 30) + uint64_t{ctx} * 4096;
+                    room.headroom = stbl::metal::engine::default_headroom(ctx);
                     room.pending = pending(resident);
                     if (room.slots_that_fit(cc, buffer_limit) < cc.capacity) throw;
                 }
@@ -398,7 +398,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
             throw std::runtime_error("tiered KV shader: " + err.format());
         if (automatic) {
             auto &mem = m->kv_memory;
-            mem.reserve = limited ? b.headroom : (4ull << 30) + uint64_t{ctx} * 4096;
+            mem.reserve = limited ? b.headroom : stbl::metal::engine::default_headroom(ctx);
             mem.planned = limited ? plan.selected_pending - m->prefill_limit : pending(plan.hot ? selected : resident);
             if (!checked_add_u64(mem.planned, b.host_reserve, mem.planned))
                 throw std::runtime_error("the session allowance overflows uint64");
