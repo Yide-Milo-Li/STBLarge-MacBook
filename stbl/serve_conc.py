@@ -19,9 +19,17 @@ The scheduler:
     (stbl_sample_gpu, stbl_top1, stbl_logit_at: sampling on the GPU, the lenient knob) is read from its own columns (stbl_conc_sample_gpu
     / _top1 / _logit_at), and no member's rollback runs before every member has read; with a library before those, or on a model whose
     output head is read from the drive by rows (GLM-5.3-Flash), such rounds run single;
-  - prefills go in chunks of `chunk` tokens taking turns with the rounds while others decode, in one call when no one else does;
+  - prefills go in chunks of `chunk` tokens while another request needs the engine: one that decodes, has a call waiting, or is
+    reading its prompt (not one that waits for a conversation another request holds, nor one whose answer is written). They take
+    turns with the rounds of those that decode. Else in one call (a request that arrives during that call waits for its end);
+  - of the prefills waiting, the one with the fewest tokens left goes first (SGLang's shortest-prefill-first), so a short prompt
+    does not wait for the rest of a long one. A later request's chunks go before an earlier one's at most PASSES times in a row:
+    then the earliest request passed over so often has its chunk. A request reads its prompt in several calls (the session's state,
+    the history, the generation prompt), a moment apart: another's chunk waits up to GAP_S for the next of them, and the rounds of those that
+    decode go on meanwhile. A prompt read a few tokens a call (echo with logprobs): each such forward counts as a chunk before
+    every prefill waiting;
   - a request whose call finds the engine free and no other request decoding (or that is in its own single round) makes the call
-    from its own thread, under the scheduler's lock: no hand-over to the scheduler thread.
+    from its own thread, under the scheduler's lock: no hand-over to the scheduler thread. A prefill: only when no other needs the engine.
 Statistics: the response's stbl.conc and the log line (slot, seconds queued, first token, rounds single / batched and their tokens).
 """
 
@@ -38,6 +46,8 @@ import numpy as np
 import model_registry
 from run import VerifyCost
 
+PASSES = 4  # the chunks of later requests that go before an earlier request's next one, at most
+GAP_S = 0.02  # the time a request has between two calls of its prompt before another's chunk runs, seconds
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
 # the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive),
 # Qwen4-35B-A3B, GLM-5.3-Flash and Hy4-flash (their experts read from the drive)
@@ -60,6 +70,9 @@ class Lane:
         self.wait_s = 0.0  # seconds waited for other requests: at its calls outside rounds and prefills (a state saved, ...), for scv
         self.slot, self.sessions, self.sids = None, set(), set()
         self.batchable, self.phase, self.t_between, self.gap, self.last_round = False, "other", 0.0, None, 0.0
+        self.passed = 0  # the prefill chunks of later requests since its own last one, its prefill waiting
+        self.reading, self.t_called = True, time.monotonic()  # a turn's prompt, until its first round; the end of its last call
+        self.waits = False  # for a conversation another request holds
         self.err, self.gone, self.stopped = b"", False, None
         self.st = {"single_rounds": 0, "single_tokens": 0, "batch_rounds": 0, "batch_tokens": 0, "batch_sizes": {}}
 
@@ -132,6 +145,8 @@ class Sched:
             if lane is not None and name in ROUND_START and lane.phase == "between":
                 g = job.t - lane.t_between
                 lane.gap = g if lane.gap is None else lane.gap + 0.2 * (g - lane.gap)
+            if lane is not None and name in ROUND_START:
+                lane.reading = False
             if lane is not None and name not in ROUND_START and not (self.round and lane in self.round.lanes and lane not in self.round.rolled):
                 lane.phase = "other"
             kind = self.direct(lane, name)
@@ -158,7 +173,7 @@ class Sched:
     def direct(self, lane, name):
         """(under cv) The kind of unit the call is when the request's thread may make it itself, else None: nothing queued or running,
         and either the request is in its own single round, or no round is open and no other request is between or in rounds (a round
-        it starts could not be batched) and, for a prefill, none is decoding (it goes in one call)."""
+        it starts could not be batched) and, for a prefill, no other request needs the engine (it goes in one call)."""
         if lane is None or self.busy or self.running or self.jobs:
             return None
         rd = self.round
@@ -166,7 +181,9 @@ class Sched:
             return "raw" if rd.kind == "single" and lane in rd.lanes else None
         if any(x is not lane and x.phase in ("between", "round") for x in self.lanes):
             return None
-        return "single" if name in ROUND_START else "prefill" if name == "stbl_prefill" else "raw"
+        if name == "stbl_prefill":
+            return None if self.others_running(lane) else "prefill"
+        return "single" if name in ROUND_START else "raw"
 
     def join(self, lane):
         with self.cv:
@@ -192,6 +209,8 @@ class Sched:
     # ---- the scheduler's side
     def finish(self, job, res=None, exc=None):
         job.res, job.exc = res, exc
+        if job.lane is not None:
+            job.lane.t_called = time.monotonic()
         job.done.set()
 
     def loop(self):
@@ -245,13 +264,29 @@ class Sched:
                 self.cv.wait()
                 continue
             misc = [j for j in self.jobs if j.name not in ROUND_START and j.name != "stbl_prefill"]
-            if misc:
-                return self.take("raw", misc[0])
             pre = [j for j in self.jobs if j.name == "stbl_prefill"]
+            if any(j.lane.passed >= PASSES for j in pre):  # a prompt read a few tokens a call: its next forward after that chunk
+                misc = [j for j in misc if j.name != "stbl_step_n"]
+            if misc:
+                if misc[0].name == "stbl_rollback":  # (the end of such a forward)
+                    for j in pre:
+                        j.lane.passed += 1
+                return self.take("raw", misc[0])
             starts = [j for j in self.jobs if j.name in ROUND_START]
             if pre and (not starts or self.last_kind == "round"):
-                self.last_kind = "prefill"
-                return "prefill", pre[0]  # stays queued until its last chunk
+                job = self.next_prefill(pre)
+                left = self.next_call_in(job)
+                if left <= 0:
+                    self.last_kind = "prefill"
+                    for j in pre:
+                        if j is job:
+                            j.lane.passed = 0
+                        elif j.lane.no < job.lane.no:
+                            j.lane.passed += 1
+                    return "prefill", job  # stays queued until its last chunk
+                if not starts:
+                    self.cv.wait(left)
+                    continue
             if not starts:
                 self.cv.wait()
                 continue
@@ -261,6 +296,21 @@ class Sched:
                 continue
             self.last_kind = "round"
             return self.take(*d)
+
+    @staticmethod
+    def next_prefill(pre):
+        """The prefill whose chunk goes next (module docstring): the fewest tokens left, the earlier request between equals; the
+        earliest of those passed over PASSES times before it."""
+        late = [j for j in pre if j.lane.passed >= PASSES]
+        return min(late, key=lambda j: j.lane.no) if late else min(pre, key=lambda j: (j.args[2] - j.off, j.lane.no))
+
+    def next_call_in(self, job):
+        """(under cv) The seconds the chunk of `job` waits for another request's next call of its prompt (GAP_S); a request passed over
+        PASSES times does not wait."""
+        if job.lane.passed >= PASSES:
+            return 0
+        last = [x.t_called for x in self.lanes if x is not job.lane and x.reading and all(j.lane is not x for j in self.jobs)]
+        return max(last, default=0) + GAP_S - time.monotonic()
 
     @staticmethod
     def rollback_ready(rd, mine, want):
@@ -445,15 +495,23 @@ class Sched:
                 x.phase, x.t_between, x.last_round = "between", now, now
         self.cv.notify_all()
 
-    def others_busy(self, lane):
-        return any(x is not lane and (x.phase in ("round", "between") or any(j.lane is x for j in self.jobs)) for x in self.lanes)
+    def others_running(self, lane):
+        """Whether another request needs the engine soon (module docstring): a prefill of this one's goes in chunks."""
+        return any(x is not lane and (x.phase in ("between", "round") or x.reading and not x.waits or any(j.lane is x for j in self.jobs))
+                   for x in self.lanes)
+
+    def turn_over(self, lane):
+        """The lane's answer is written: what is left of the request (its reply) needs no engine."""
+        with self.cv:
+            lane.phase, lane.reading = "other", False
+            self.cv.notify_all()
 
     def run_prefill(self, job):
         m, arr, n, logits = job.args
         with self.cv:
             queued = job in self.jobs  # (not: the request's thread makes the call itself, in one piece)
             left = n - job.off
-            c = min(self.chunk, left) if queued and self.others_busy(job.lane) else left
+            c = min(self.chunk, left) if queued and self.others_running(job.lane) else left
         part = (ctypes.c_int * c).from_address(ctypes.addressof(arr) + 4 * job.off)
         last = job.off + c == n
         if self.events is not None:
@@ -772,11 +830,20 @@ def conc_engine(srv):
                 self.lane().wait_s += time.time() - t0
                 yield
 
+        def wait_conversation(self):
+            """(under scv) Until another request lets go of what it holds."""
+            lane = self.lane()
+            lane.waits = True
+            try:
+                self.scv.wait()
+            finally:
+                lane.waits = False
+
         def hold_sid(self, sid):
             """(under scv) Conversation sid for this request alone: another request on it is waited for."""
             lane = self.lane()
             while self.sid_owner.get(sid) not in (None, lane):
-                self.scv.wait()
+                self.wait_conversation()
             self.sid_owner[sid] = lane
             lane.sids.add(sid)
 
@@ -786,7 +853,7 @@ def conc_engine(srv):
                 self.hold_sid(sid)
                 s = self.store.get(sid)
                 while s is not None and getattr(s, "lane", None) not in (None, lane):
-                    self.scv.wait()
+                    self.wait_conversation()
                     s = self.store.get(sid)
                 if s is None:
                     return
@@ -844,7 +911,7 @@ def conc_engine(srv):
             lane = self.lane()
             with self.conversations():
                 while getattr(sess, "lane", None) not in (None, lane):
-                    self.scv.wait()
+                    self.wait_conversation()
                 sess.lane = lane
                 lane.sessions.add(sess)
                 k = self.vacate(sess)
@@ -882,7 +949,7 @@ def conc_engine(srv):
                 self.hold_sid(sid)
                 old = self.store.get(sid)
                 while old is not None and getattr(old, "lane", None) not in (None, self.lane()):
-                    self.scv.wait()
+                    self.wait_conversation()
                     old = self.store.get(sid)
                 if fresh or old is None:
                     self.vacate(old)  # before old goes: if this fails, so does the request, and old is still there
@@ -951,7 +1018,7 @@ def conc_engine(srv):
                     self.hold_sid(sid)
                     s = self.store.get(sid)
                     while s is not None and getattr(s, "lane", None) not in (None, lane):
-                        self.scv.wait()
+                        self.wait_conversation()
                         s = self.store.get(sid)
                     if s is not None:
                         s.lane = lane
@@ -972,7 +1039,11 @@ def conc_engine(srv):
                     first[0] = time.time()
                 if emit:
                     emit(out)
-            out, st = super().turn(sess, ids, cap, em, fed_before, ckpt_at, ch, alive, stopper, budget, marks, stream, spans, imgs)
+            lane.reading = True  # (another answer of the request: its prompt again)
+            try:
+                out, st = super().turn(sess, ids, cap, em, fed_before, ckpt_at, ch, alive, stopper, budget, marks, stream, spans, imgs)
+            finally:
+                self.sched.turn_over(lane)
             lane.stopped = st.get("stopped")
             d ={k: (lane.st[k] - s0[k]) for k in ("single_rounds", "single_tokens", "batch_rounds", "batch_tokens")}
             d["batch_sizes"] = {r: c - s0["batch_sizes"].get(r, 0) for r, c in lane.st["batch_sizes"].items() if c - s0["batch_sizes"].get(r, 0)}
