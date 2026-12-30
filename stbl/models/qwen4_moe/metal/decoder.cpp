@@ -450,6 +450,12 @@ void Qwen4Decoder::bind_kv(std::shared_ptr<KvAttention> workspace) {
     }
 }
 
+bool Qwen4Decoder::prepare_kv_staging(std::string &error) {
+    if (!kv_attention_) return true;
+    ComputeError err;
+    return kv_attention_->ensure(disp_, err) || refuse(error, "the tiered KV workspace: " + err.format());
+}
+
 std::array<uint64_t, 8> Qwen4Decoder::kv_stats() const {
     std::array<uint64_t, 8> out{config_.kv.hot};
     const auto add = [&](const Qwen4Decoder &d) {

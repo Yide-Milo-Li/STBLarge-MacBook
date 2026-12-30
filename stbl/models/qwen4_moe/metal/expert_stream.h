@@ -161,7 +161,7 @@ struct LoadAllReport {
 class ExpertStream {
 public:
     // Run once with the actual slot geometry and guarded exceptions, before allocating the slot pool.
-    using PlanBuffers = std::function<void(const stbl::metal::cache::CacheConfig &, stbl::metal::cache::CacheBudget &)>;
+    using PlanBuffers = std::function<void(const stbl::metal::cache::CacheConfig &, uint64_t exception_bytes)>;
     // Reads the catalog, verifies a sample of the store, allocates the cache buffer
     // (capacity * slot_bytes) and the exception list with its guard, reads the list, opens the
     // layer files and starts the cache with LRU eviction. `dispatcher` and `store` must outlive

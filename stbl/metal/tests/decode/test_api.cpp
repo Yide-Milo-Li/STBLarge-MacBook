@@ -152,14 +152,14 @@ static uint64_t test_slot_boundary(const std::string &ckpt, int context) {
 static void test_auto_headroom(const std::string &ckpt, const int *prompt, int n) {
     setenv("STBL_METAL_KV_POLICY", "auto", 1);
     setenv("STBL_METAL_KV_HOT", "4", 1);  // A stale fixed window must not force early spill.
-    Opened limited(ckpt, 65536, 0, true);
+    Opened limited(ckpt, 65536, 96);
     auto *m = limited.m;
     uint64_t p[9] = {}, b[8] = {}, kv[6] = {}, spans[5] = {};
     p[8] = 99;
     check(stbl_metal_kv_policy(m, p, 9) == 8 && p[8] == 99 && p[0] == 2 && p[1] == 32768 && p[2],
           "auto layout or policy ABI");
-    check(stbl_metal_cache_budget(m, b, 8) == 8 && b[5] == p[6] && p[5] == p[6] && !p[7],
-          "auto exceeded the fixed buffer cap");
+    check(stbl_metal_cache_budget(m, b, 8) == 8 && b[5] == p[6] && p[5] == 96 && p[6] == 96 && !p[7],
+          "auto changed the fixed capacity");
     std::vector<float> logits(stbl_vocab(m)), control(logits.size());
     // Other programs took the remaining headroom after startup. A prefill must still work.
     setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "0", 1);
@@ -172,6 +172,22 @@ static void test_auto_headroom(const std::string &ckpt, const int *prompt, int n
           !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "pressure fallback changed output");
     check(stbl_metal_prefill_stats(m, spans, 5) == 5 && spans[0] && spans[3] == p[6], "did not recover scratch");
     check(!stbl_metal_kv_stats(m, kv, 6) && !kv[1] && !kv[2] && !kv[3] && !kv[5], "short auto prompt touched cold KV");
+    stbl_reset(m);
+    setenv("STBL_METAL_LAYER_PREFILL", "0", 1);
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "0", 1);
+    FILE *log = tmpfile();
+    const int saved = dup(STDERR_FILENO);
+    check(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0, "capture headroom warning");
+    const int actual = stbl_prefill(m, prompt, n, nullptr);
+    fflush(stderr);
+    check(dup2(saved, STDERR_FILENO) >= 0, "restore stderr");
+    close(saved);
+    rewind(log);
+    char warning[1024] = {};
+    const size_t len = fread(warning, 1, sizeof warning - 1, log);
+    fclose(log);
+    check(actual == expected && len && has(warning, "limited VM headroom"), "no warning with layer prefill off");
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
     unsetenv("STBL_METAL_KV_POLICY");
     std::cout << "PASS auto KV budget, pressure fallback and recovery with exact state and logits\n";
 }

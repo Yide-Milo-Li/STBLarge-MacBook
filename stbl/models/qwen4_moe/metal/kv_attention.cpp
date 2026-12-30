@@ -56,6 +56,10 @@ bool KvAttention::prepare(const Dispatcher &d, const ModelShape &s, uint64_t max
     return true;
 }
 
+bool KvAttention::ensure(const Dispatcher &d, ComputeError &err) {
+    return !max_cold_ || storage_.valid() || allocate(d, max_cold_, layout_, err);
+}
+
 bool KvAttention::allocate(const Dispatcher &d, uint64_t max_cold, const KvStagingLayout &layout, ComputeError &err) {
     try {
         // A failed first gather must leave no partial maps or buffer behind on retry.
@@ -139,7 +143,7 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
         err = {"tiered KV", "the state does not address this layer's hot ring"};
         return false;
     }
-    if (!storage_.valid() && !allocate(d, max_cold_, layout_, err)) return false;
+    if (!ensure(d, err)) return false;
     auto *storage = static_cast<uint8_t *>(storage_.contents());
     const auto *scratch = static_cast<const uint8_t *>(v.scratch.buffer->contents()) + v.scratch.offset_bytes;
     try {

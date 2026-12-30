@@ -297,6 +297,8 @@ public:
     const ModelShape &shape() const { return weights_.shape; }
     const Qwen4DecoderConfig &config() const { return config_; }
     const DecodeLayout &layout() const { return layout_; }
+    // Before a call can spill or read cold rows. Failure leaves the reversible suffix intact.
+    bool prepare_kv_staging(std::string &error);
     std::array<uint64_t, 8> kv_stats() const;
     void trace_feed(const char *phase) { trace_feed_ = phase; }
     // The vectors of the last step and the state after it. Read them between steps only.

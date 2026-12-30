@@ -275,6 +275,7 @@ void check_budget(Fixture &f) {
         const uint64_t maps = (cold + groups) * sizeof(uint32_t);
         const uint64_t staging = d->kv_stats()[5];
         require(bool(staging) == bool(cold), "wrong tiered staging boundary");
+        require(d->prepare_kv_staging(why) && d->kv_stats()[5] == staging, "preflight changed an eager or empty workspace");
         for (uint32_t drafts : {0u, 1u, 7u}) {
             uint64_t budget = 0;
             require(decoder_budget_bytes(*f.device, f.shape, config, kForwardWidth, drafts, budget, why), why);
@@ -431,6 +432,35 @@ bool fails_at(int64_t allocation, F call) {
     if (allocation >= 0)
         require(injected == !ok, "operation result disagrees with allocation fault at " + std::to_string(allocation));
     return !ok;
+}
+
+void check_staging_preflight(Fixture &f, const Expected &e) {
+    auto config = f.options();
+    config.lazy_staging = true;
+    MtpDecoder *head;
+    auto d = f.decoder(config, head);
+    std::string why;
+    feed(*d, 0, kHot);
+    const auto committed = save(*d);
+    // A next token would complete the first cold group. Refusing the workspace must
+    // leave the caller free to reject the entire pending block and try again.
+    for (int64_t i : {0, 1}) {
+        feed(*d, kHot, 3);
+        const auto before = d->kv_stats();
+        why.clear();
+        require(fails_at(i, [&] { return d->prepare_kv_staging(why); }) && why.find("tiered KV workspace") != std::string::npos,
+                "preflight did not report the failed allocation");
+        require(d->position() == kHot + 3 && d->kv_stats() == before && !before[5], "failed preflight changed the pending block");
+        require(d->rollback(0, why), why);
+        require(save(*d) == committed, "failed preflight changed the committed prefix");
+    }
+    load(*d, e.prefix);
+    require(!d->kv_stats()[5], "cold restore allocated staging before preflight");
+    require(d->prepare_kv_staging(why), why);
+    const auto ready = d->kv_stats();
+    const auto allocations = count_allocations([&] { require(d->prepare_kv_staging(why), why); });
+    require(ready[5] && !allocations && d->kv_stats() == ready, "repeated staging preflight changed an active workspace");
+    check_continues(*d, *head, e, "preflight after a cold restore");
 }
 
 // A refused load leaves the live sequence of both decoders alone.
@@ -711,6 +741,7 @@ int main(int argc, char **argv) {
             check_uncertain(*d, *head, expected);
             d.reset();
             check_lazy_staging(f, expected);
+            check_staging_preflight(f, expected);
             check_step_memory(f, expected);
             check_api(f);
         }

@@ -248,10 +248,10 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     uint64_t slot_total = 0, exception_total = 0;
     if (!checked_add_u64(s->catalog_.exception_bytes(), guard, exception_total))
         return refuse(error, "the exception list overflows uint64");
+    if (plan) plan(cc, exception_total);
     if (budget) {
         if (!checked_add_u64(budget->pending, exception_total, budget->pending))
             return refuse(error, "the pending memory budget overflows uint64");
-        if (plan) plan(cc, *budget);
         if (!budget->limit(cc, dispatcher.device_caps().max_buffer_length_bytes, error)) return false;
         s->config_.capacity = cc.capacity;
     }

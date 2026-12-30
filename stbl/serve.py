@@ -53,7 +53,8 @@ with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
 (--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
 (--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
-Metal keeps its default slot count unless an explicit cache limit is given.
+Metal keeps its default slot count unless a cache limit or long-context automatic KV sizing is requested.
+Above 32K, --kv-policy auto on its own uses the engine's headroom plus the session budget.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
 on start it reads them back into free cache slots between requests.
 
@@ -3842,7 +3843,8 @@ def main(prepare=None):
     ap = argparse.ArgumentParser()
     mem = ap.add_mutually_exclusive_group()
     mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom (default: --mode agent's, 15 GiB free in all; Metal keeps its default slot count)")
+                     "own headroom. Defaults to agent mode (15 GiB total). Metal normally keeps its default slots. Above 32K, "
+                     "--kv-policy auto alone uses the engine's headroom and the session budget with no extra reserve.")
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
@@ -3979,7 +3981,10 @@ def main(prepare=None):
     a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, experts=slots,
                                        session_budget=a.session_budget_gib)
     backends.refuse_features(a.lib, a.backend, features)
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
+    # Automatic KV sizing alone should not spend the saved memory on an implicit 15 GiB headroom.
+    auto_only = (a.open_entry == "stbl_metal_open_with_limits" and backends.auto_tiered(a.ctx)
+                 and not any(os.environ.get(k) for k in backends.CACHE_LIMIT_VARS))
+    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if auto_only else "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again

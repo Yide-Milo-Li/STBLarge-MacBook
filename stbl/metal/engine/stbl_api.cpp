@@ -92,8 +92,8 @@ struct stbl_model {
     std::unique_ptr<Qwen4Decoder> decoder;
     stbl::metal::cache::CacheBudget budget;
     stbl::metal::engine::KvPlan kv_plan;
+    stbl::metal::engine::KvHeadroom kv_memory;
     bool fixture = false;
-    bool warned_prefill = false;
     uint64_t prefill_limit = UINT64_MAX;
     int ctx = 0;
     int vocab = 0;
@@ -186,6 +186,17 @@ uint64_t available_memory(bool fixture) {
 #endif
 }
 
+uint64_t physical_footprint() {
+#ifdef __APPLE__
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS &&
+        count >= TASK_VM_INFO_REV1_COUNT)
+        return vm.phys_footprint;
+#endif
+    return 0;
+}
+
 KvSettings kv_settings(uint32_t hot) {
     KvSettings kv;
     if (!hot) return kv;
@@ -196,7 +207,7 @@ KvSettings kv_settings(uint32_t hot) {
     char path[PATH_MAX];
     struct stat st;
     if (!realpath(dir && *dir ? dir : "/tmp", path) || stat(path, &st) || !S_ISDIR(st.st_mode) || access(path, W_OK | X_OK))
-        throw std::invalid_argument("STBL_METAL_KV_DIR must name a writable scratch directory");
+        throw std::runtime_error("STBL_METAL_KV_DIR must name a writable scratch directory");
     kv.directory = path;
     return kv;
 }
@@ -219,6 +230,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     auto &plan = m->kv_plan;
     plan = stbl::metal::engine::kv_plan(policy ? policy : "", hot ? hot : "", ctx);
     const bool adaptive = plan.policy == KvPolicy::Auto && plan.hot;
+    const bool automatic = plan.policy == KvPolicy::Auto;
+    const auto explicit_kv = automatic ? KvSettings{} : kv_settings(plan.hot);
     const bool limited = expert_slots <= 0 && (with_limits || adaptive) &&
                          stbl::metal::engine::read_cache_limits(ctx, m->budget, adaptive);
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
@@ -317,7 +330,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     uint64_t resident = 0, selected = 0, smaller = 0;
-    if (limited || adaptive) {
+    if (limited || automatic) {
         const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
         const auto estimate = [&](uint32_t window) {
             auto candidate = config;
@@ -333,28 +346,63 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         if (!plan.hot) selected = resident;
         if (limited && adaptive && plan.hot) smaller = estimate(stbl::metal::engine::kSmallWindow);
     }
-    config.kv = kv_settings(plan.hot);
-    config.lazy_staging = adaptive && plan.hot;
-    if (plan.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
-        throw std::runtime_error("tiered KV shader: " + err.format());
+    if (!automatic) {
+        config.kv = explicit_kv;
+        check_kv_disk(s, config, drafts);
+    }
+    if (automatic) m->kv_memory.footprint_at_open = physical_footprint();
     if (limited) {
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
         m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 : layer_prefill_max_bytes(s, stream_config.shape, ctx);
         m->budget.pending = m->prefill_limit;
         m->budget.available = available_memory(fixture);
-    } else {
-        check_kv_disk(s, config, drafts);
     }
-    const auto plan_buffers = [&](const stbl::metal::cache::CacheConfig &cc, stbl::metal::cache::CacheBudget &b) {
+    const auto plan_buffers = [&](const stbl::metal::cache::CacheConfig &cc, uint64_t exceptions) {
+        auto &b = m->budget;
+        const uint64_t buffer_limit = m->disp->device_caps().max_buffer_length_bytes;
         const auto pending = [&](uint64_t bytes) {
-            if (!checked_add_u64(bytes, b.pending, bytes))
+            if (!checked_add_u64(bytes, b.pending, bytes) || !checked_add_u64(bytes, exceptions, bytes))
                 throw std::runtime_error("the decoder memory budget overflows uint64");
             return bytes;
         };
-        stbl::metal::engine::choose_kv_window(plan, ctx, cc, m->disp->device_caps().max_buffer_length_bytes,
-                                             b, pending(resident), pending(selected), smaller ? pending(smaller) : 0);
+        if (limited) {
+            stbl::metal::engine::choose_kv_window(plan, ctx, cc, buffer_limit, b, pending(resident), pending(selected),
+                                                 smaller ? pending(smaller) : 0, s.top_k);
+            // ExpertStream charges its exception list immediately after this callback.
+            b.pending -= exceptions;
+        }
+        if (automatic && plan.hot) {
+            try {
+                config.kv = kv_settings(plan.hot);
+                check_kv_disk(s, config, drafts);
+            } catch (const std::runtime_error &e) {
+                if (limited) {
+                    if (plan.resident_slots < cc.minimum_slots()) throw;
+                    plan.selected_pending = plan.resident_pending;
+                    b.pending = plan.resident_pending - exceptions;
+                } else {
+                    // A fixed slot request cannot be shrunk to make the fallback fit.
+                    stbl::metal::cache::CacheBudget room;
+                    room.available = available_memory(fixture);
+                    room.headroom = (4ull << 30) + uint64_t{ctx} * 4096;
+                    room.pending = pending(resident);
+                    if (room.slots_that_fit(cc, buffer_limit) < cc.capacity) throw;
+                }
+                fprintf(stderr, "stbl: automatic KV, %s, using resident KV\n", e.what());
+                plan.hot = 0;
+            }
+        }
         config.kv.hot = plan.hot;
-        check_kv_disk(s, config, drafts);
+        config.lazy_staging = automatic && plan.hot;
+        if (plan.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
+            throw std::runtime_error("tiered KV shader: " + err.format());
+        if (automatic) {
+            auto &mem = m->kv_memory;
+            mem.reserve = limited ? b.headroom : (4ull << 30) + uint64_t{ctx} * 4096;
+            mem.planned = limited ? plan.selected_pending - m->prefill_limit : pending(plan.hot ? selected : resident);
+            if (!checked_add_u64(mem.planned, b.host_reserve, mem.planned))
+                throw std::runtime_error("the session allowance overflows uint64");
+        }
     };
     if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why, limited ? &m->budget : nullptr,
                             plan_buffers))
@@ -366,7 +414,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         KvStagingLayout layout;
         if (!kv_staging_layout(s, config.max_cold_groups(), layout, err)) throw std::runtime_error(err.format());
         plan.staging_bytes = layout.device_bytes;
-        plan.map_bytes = layout.host_bytes;
+        m->kv_memory.staging = layout.device_bytes + layout.host_bytes;
+    }
+    if (automatic) {
+        const uint64_t slots = m->stream->catalog().slot_bytes() * capacity;
+        if (!checked_add_u64(m->kv_memory.planned, slots, m->kv_memory.planned))
+            throw std::runtime_error("the automatic KV budget overflows uint64");
     }
     if (limited) {
         auto &b = m->budget;
@@ -431,9 +484,11 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                 plan.hot, ctx, stats[4] / 1048576.0, stats[5] / 1048576.0,
                 config.tiered_kv() ? "tiered" : "fully resident");
     }
-    if (adaptive) {
-        fprintf(stderr, "stbl: automatic KV, %.2f MiB planned staging, %u expert slots (%u with resident KV, +%u)\n",
-                plan.staging_bytes / 1048576.0, capacity, plan.resident_slots, plan.extra_slots());
+    if (automatic) {
+        fprintf(stderr, "stbl: automatic KV, %s, %.2f MiB planned staging, %u expert slots "
+                        "(%u with resident KV under the same limits, +%u, ceiling %u)\n",
+                plan.hot ? "tiered" : "resident", plan.staging_bytes / 1048576.0, capacity, plan.resident_slots,
+                plan.extra_slots(), stream_config.capacity);
     }
 }
 
@@ -470,22 +525,45 @@ void write_dumps(stbl_model *m, uint32_t column) {
 // The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
 enum class Feed { Step, Verify, Prefill };
 
-uint64_t prefill_budget(stbl_model *m) {
-    const auto limit = std::min(m->prefill_limit, layer_prefill_budget());
-    const auto &plan = m->kv_plan;
-    if (!limit || plan.policy != KvPolicy::Auto || !plan.hot || !m->budget.available) return limit;
+uint64_t check_headroom(stbl_model *m, uint64_t requested, uint32_t length) {
+    auto &mem = m->kv_memory;
+    uint64_t need = 0;
+    if (requested) {
+        const auto &d = *m->decoder;
+        const auto &cc = m->stream->cache().config();
+        const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length);
+        need = std::min(requested, span + layer_prefill_retention_bytes(cc, d.shape().top_k, span));
+    }
     uint64_t room = 0;
     try {
-        room = plan.prefill_room(m->budget, available_memory(m->fixture), m->decoder->kv_stats()[5] != 0);
+        room = mem.room(available_memory(m->fixture), physical_footprint(), mem.staged);
     } catch (const std::runtime_error &) {
-        // The bounded chunked path still works if a later VM sample cannot be obtained.
+        if (!mem.warned) fprintf(stderr, "stbl: automatic KV, VM sample unavailable, using chunked prefill\n");
+        mem.warned = true;
+        return 0;
     }
-    if (room < limit && !m->warned_prefill) {
-        fprintf(stderr, "stbl: automatic KV, limited VM headroom, reducing the prefill scratch limit from %llu to %llu bytes\n",
-                static_cast<unsigned long long>(limit), static_cast<unsigned long long>(room));
-        m->warned_prefill = true;
+    const bool low = !room || room < need;
+    if (low && !mem.warned) {
+        fprintf(stderr, "stbl: automatic KV, limited VM headroom, %llu bytes for optional prefill scratch, "
+                        "%llu requested\n", static_cast<unsigned long long>(room), static_cast<unsigned long long>(need));
     }
-    return std::min(limit, room);
+    mem.warned = low;
+    return room < need ? room : requested;
+}
+
+// Allocate before mutating any part of the first call that can spill a complete group.
+// A restored cold session can enter through draft prediction instead of a prompt.
+uint64_t prepare_kv(stbl_model *m, uint32_t n, bool prefill, uint64_t limit) {
+    const auto &p = m->kv_plan;
+    if (p.policy != KvPolicy::Auto) return limit;
+    const bool first = p.staging_bytes && !m->kv_memory.staged && m->decoder->position() + n >= p.hot + 4;
+    if (prefill || first) limit = check_headroom(m, limit, n);
+    if (first) {
+        std::string why;
+        if (!m->decoder->prepare_kv_staging(why)) throw std::runtime_error(why);
+        m->kv_memory.staged = true;
+    }
+    return limit;
 }
 
 void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
@@ -497,8 +575,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
-    const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
-                            ? prefill_budget(m) : 0;
+    const auto limit = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
+                           ? std::min(m->prefill_limit, layer_prefill_budget()) : 0;
+    const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
     if (m->decoder->config().kv_trace)
         m->decoder->trace_feed(feed == Feed::Prefill ? "prefill" : feed == Feed::Verify ? "verify" : "main");
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
@@ -619,6 +698,7 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
             throw std::runtime_error("draft requires a prefix, token and output buffers");
         if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) || !std::isfinite(price->draft)))
             throw std::runtime_error("invalid verify price");
+        prepare_kv(m, 0, false, 0);
         end_block(m);
         // A zero-draft decision or a failed projection can leave the hint
         // unclaimed. A main-layer acquire cannot retire group 1 holds.

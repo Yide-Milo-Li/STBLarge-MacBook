@@ -272,6 +272,23 @@ class MetalInstall(unittest.TestCase):
                     self.assertIn("lacks stbl_metal_kv_policy", client(name, "--kv-policy", "tiered", "--experts", "512"))
 
             lib.stbl_metal_open_with_limits = MagicMock(side_effect=Reached)
+            lib.stbl_metal_kv_policy = MagicMock()
+            auto = ["--kv-policy", "auto", "--ctx", "65536"]
+            sessions = {"STBL_CACHE_RESERVE_GIB": "2.0"}
+            agent = {**sessions, "STBL_CACHE_HEADROOM_GIB": "15.0"}
+            self.assertEqual(client("serve", *auto), sessions)
+            self.assertEqual(client("serve", *auto, "--session-budget-gib", "3"), {"STBL_CACHE_RESERVE_GIB": "3.0"})
+            self.assertEqual(client("serve", *auto, "--mode", "agent"), agent)
+            self.assertEqual(client("serve", *auto, "--mode", "turbo"), sessions)
+            self.assertEqual(client("serve", *auto, "--reserve", "4"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "8.25"})
+            self.assertEqual(client("serve", *auto, "--headroom", "6"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "6.0"})
+            self.assertEqual(client("serve", *auto, "--cache-max-gib", "20"), {**agent, "STBL_CACHE_MAX_GIB": "20.0"})
+            with patch.dict(os.environ, STBL_METAL_KV_POLICY="auto"):
+                self.assertEqual(client("serve", "--ctx", "32768"), agent)
+                self.assertEqual(client("serve", "--ctx", "32769"), sessions)
+                for key, value in (("STBL_CACHE_HEADROOM_GIB", "6"), ("STBL_CACHE_RESERVE_GIB", "1.5"), ("STBL_CACHE_MAX_GIB", "20")):
+                    with self.subTest(variable=key), patch.dict(os.environ, {key: value}):
+                        self.assertEqual(client("serve", "--ctx", "65536"), {**agent, key: value})
             del lib.stbl_metal_kv_stats
             with patch.dict(os.environ, STBL_METAL_KV_HOT="4"):
                 for name in ("run", "serve", "run.py"):
@@ -299,6 +316,8 @@ class MetalInstall(unittest.TestCase):
 
             self.cuda.touch()
             with patch.object(backends, "SYSTEM", "Linux"):
+                with patch.dict(os.environ, STBL_METAL_KV_POLICY="auto"):
+                    self.assertEqual(client("serve", "--ctx", "65536"), agent)
                 for name in ("run", "serve", "run.py"):
                     self.assertIn("--kv-policy is available on Metal only", client(name, "--kv-policy", "auto"))
                 for name in ("run", "serve"):
@@ -390,7 +409,8 @@ class MetalInstall(unittest.TestCase):
             server.return_value.serve_forever = serve_forever
             for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
                                           ("Darwin", ["--kv-policy", "auto", "--ctx", "32768"], "not applied on Metal"),
-                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536"], "10.75 GiB"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536"], "0 GiB"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--mode", "agent"], "10.75 GiB"),
                                           ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--mode", "agent"], "10.75 GiB"),

@@ -1,4 +1,4 @@
-"""Host checks for kv_probe, optionally with a Linux simulator and a converted decode fixture."""
+"""Host checks for kv_probe, optionally with a Linux simulator and a converted decode --write-kv-fixture."""
 
 import argparse
 import contextlib
@@ -32,7 +32,7 @@ class ProbeTests(unittest.TestCase):
             ("auto", 0, 65536, 2, 32768), ("auto", 0, 131072, 2, 16384),
         ):
             with self.subTest(requested=requested, hot=hot, context=context):
-                options = SimpleNamespace(kv_policy=requested, hot=hot, context=context)
+                options = SimpleNamespace(kv_policy=requested, hot=hot, context=context, capacity=96)
                 staging = 1024 if effective else 0
                 lib = SimpleNamespace(stbl_metal_kv_policy=counter(code, effective, staging, 0, 0, 96, 96, 0))
                 opened = dict(hot=effective, staging_bytes=0 if code == 2 else staging)
@@ -56,6 +56,30 @@ class ProbeTests(unittest.TestCase):
             probe.cache_policy(lib, 1, 96, True, dict(plan, selected_slots=95))
         with self.assertRaisesRegex(ValueError, "sizing policy"):
             probe.cache_policy(lib, 1, 96, False, plan)
+
+    def test_automatic_fallback(self):
+        args = SimpleNamespace(kv_policy="auto", context=65536, hot=0, capacity=0)
+        opened = dict(hot=0, staging_bytes=0)
+        for capacity, pending in ((0, 100), (96, 0)):
+            args.capacity = capacity
+            lib = SimpleNamespace(stbl_metal_kv_policy=counter(2, 0, 0, pending, pending, 96, 96, 0))
+            self.assertEqual(probe.kv_policy(lib, 1, args, opened)["effective_hot"], 0)
+        args.capacity = 0
+        with self.assertRaisesRegex(ValueError, "unverified resident fallback"):
+            probe.kv_policy(lib, 1, args, opened)
+        with self.assertRaisesRegex(ValueError, "increase expert capacity"):
+            lib = SimpleNamespace(stbl_metal_kv_policy=counter(2, 32768, 128, 100, 60, 96, 96, 0))
+            probe.kv_policy(lib, 1, args, dict(hot=32768, staging_bytes=0))
+
+    def test_staging_boundary(self):
+        plan = dict(policy=2, planned_staging_bytes=1024, effective_hot=32768)
+        staged = dict(staging_bytes=1024, read_groups=0)
+        with self.assertRaisesRegex(ValueError, "before the first spill"):
+            probe.check_staging(plan, staged, 32771)
+        probe.check_staging(plan, staged, 32772)
+        probe.check_staging(plan, dict(staged, read_groups=1), 32773)
+        with self.assertRaisesRegex(ValueError, "unexpected KV staging"):
+            probe.check_staging(plan, dict(staging_bytes=0, read_groups=1), 32773)
 
     def test_isolate_policy_from_shell(self):
         def capture(a, words):
@@ -100,10 +124,10 @@ def fixture(args):
     # Use an identical VM snapshot in both arms. On macOS the engine takes a real snapshot.
     probe.require(sys.platform == "linux", "slot comparison requires the Linux fixture's simulated VM snapshot")
     with tempfile.TemporaryDirectory() as tmp:
-        def run(name, policy, *flags, context=65536, available=16 << 30):
+        def run(name, policy, *flags, context=65536, available=16 << 30, scratch=tmp):
             out = Path(tmp) / (name + ".json")
             env = dict(os.environ, STBL_METAL_TEST_AVAILABLE_BYTES=str(available),
-                       STBL_METAL_KV_DIR=tmp, STBL_METAL_PREFILL_RETAIN="0", STBL_METAL_DECODE_SLRU="0")
+                       STBL_METAL_KV_DIR=str(scratch), STBL_METAL_PREFILL_RETAIN="0", STBL_METAL_DECODE_SLRU="0")
             subprocess.run([sys.executable, "-B", str(Path(probe.__file__).resolve()), "--fixture",
                             "--lib", args.lib, "--ckpt", args.ckpt, "--ids", args.ids, "--out", out,
                             "--kv-policy", policy, "--context", str(context), "--prompt", "13", "--tokens", "4",
@@ -112,7 +136,8 @@ def fixture(args):
 
         # Fit exactly the minimum plus one slot before reclaiming KV bytes.
         reserve = ("--reserve", "0.5")
-        budget = run("calibrate", "resident", *reserve)["cache_policy"]["budget"]
+        calibration = run("calibrate", "resident", *reserve)
+        budget = calibration["cache_policy"]["budget"]
         available = (budget["headroom_bytes"] + budget["host_reserve_bytes"] + budget["pending_bytes"]
                      + (budget["minimum_slots"] + 1) * budget["slot_bytes"])
         base = run("base", "resident", *reserve, available=available)
@@ -125,16 +150,26 @@ def fixture(args):
         # Removing the 0.5 GiB reserve and the same number of available bytes must cancel.
         default = run("default", "auto", available=available - (1 << 29))
         probe.require(default["kv_policy"] == plan, "default automatic sizing ignored the VM snapshot")
+        saturated = run("saturated", "auto", *reserve)
+        probe.require(not saturated["tiered"] and saturated["prefill"]["slots"] == budget["slots"],
+                      "a saturated expert cache should keep resident KV")
+        missing = Path(tmp) / "missing"
+        fallback = run("fallback", "auto", *reserve, available=available, scratch=missing)
+        probe.require(not fallback["tiered"] and fallback["prefill"]["slots"] == plan["resident_slots"],
+                      "fallback did not use the resident slot budget")
         fixed = ("--capacity", str(plan["resident_slots"]))
         pinned = run("pinned", "auto", *fixed)
-        probe.require(not pinned["kv_policy"]["extra_slots"], "automatic KV changed a fixed capacity")
+        probe.require(pinned["tiered"] and not pinned["kv_policy"]["extra_slots"], "wrong fixed capacity policy")
+        pinned_fallback = run("pinned-fallback", "auto", *fixed, scratch=missing)
+        probe.require(not pinned_fallback["tiered"], "fixed capacity did not fall back without scratch space")
         short = run("short", "auto", *fixed, context=32768)
         edge = run("edge", "auto", *reserve, context=32769, available=available)
         probe.require(not edge["tiered"] and not edge["hot"], "ring padding displaced an expert near the threshold")
         cold = run("cold", "tiered", *fixed, "--hot", "4")
         probe.require(not short["tiered"] and not short["kv_end"]["staging_bytes"], "short context was tiered")
         probe.require(cold["kv_end"]["read_groups"] and cold["kv_end"]["write_groups"], "missing cold traffic")
-        probe.require(len({r["output_sha256"] for r in (base, auto, default, pinned, short, edge, cold)}) == 1, "output mismatch")
+        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, cold)
+        probe.require(len({r["output_sha256"] for r in runs}) == 1, "output mismatch")
         print(f"PASS equal token IDs with {plan['resident_slots']} resident and {plan['selected_slots']} automatic slots")
 
 

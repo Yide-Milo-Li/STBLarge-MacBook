@@ -28,6 +28,8 @@ public:
     // Fix the main decoder's geometry at open, even if MTP makes the first cold query.
     bool prepare(const stbl::metal::compute::Dispatcher &dispatcher, const ModelShape &shape, uint64_t max_cold,
                  stbl::metal::compute::ComputeError &err, bool lazy = false);
+    // A deferred allocation can be retried before either decoder commits any state.
+    bool ensure(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::ComputeError &err);
     // Checks the view against the cache and reads the cold groups before the
     // first dispatch. False also reports a failed read or an invalid block list.
     bool encode(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,

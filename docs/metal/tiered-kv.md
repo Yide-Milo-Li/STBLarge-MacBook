@@ -42,21 +42,32 @@ The startup line reports the actual slot count and how many would fit with
 resident KV under the same limits. This comparison is an estimate, not a
 second model load.
 
-Above 131,072 positions the planner can choose a 16,384-position window if
-it frees additional slots. At shorter lengths it uses this fallback only
-if the larger window would miss the minimum slot count. Automatic sizing
-respects the device ceiling and cache limits. A positive `--experts` fixes
-the slot count, so no savings are converted into extra slots. Neither the
-slot pool nor the ring changes size during a live sequence.
+With automatic slots, the engine keeps KV resident when the cache already
+reaches its ceiling or the extra slots would cover less than one token's
+routed experts (eight on Qwen4-35B-A3B). Above 131,072 positions the planner
+can choose 16,384 hot positions if that buys another such group of slots.
+It also tries the smaller window when the larger one would miss the minimum
+slot count. Meeting this minimum takes priority over the eight-slot threshold.
+If scratch space is unavailable, auto can fall back to a resident layout
+that fits the budget.
+
+A positive `--experts` fixes the slot count. Auto can still save KV memory
+with a smaller ring but will not spend those savings on slots. Neither the
+slot pool nor the ring changes size during a live sequence. In long-context
+auto mode, `serve` uses Metal's own headroom plus the session allowance when
+no other limits are set. Use `--mode agent` to request 15 GiB of headroom.
 
 Actual committed tokens determine when data moves. The engine appends
 complete groups of four older positions as they leave the window. Short
-prompts in a large context use the resident attention path. In auto mode
-the first attention query with a cold prefix allocates the shared staging
-buffer, which later turns can reuse. Before each budgeted layer-prefill
-call the engine rechecks available memory. If headroom has shrunk, it
-reduces optional scratch or falls back to chunked prefill and logs a
-warning. This cannot guarantee that macOS will avoid compression or swap.
+prompts in a large context use the resident attention path. Auto allocates
+the shared staging buffer before the first call that can spill a full group,
+or before using a restored cold prefix. Later turns can reuse it.
+Before each prefill and the first staging allocation, auto rechecks available
+memory. It estimates future page use from planned allocations and the change in
+process footprint since startup. Low headroom triggers a warning even with
+fixed slots or layer prefill off. The engine can reduce optional scratch or
+fall back to chunked prefill. This cannot guarantee that macOS will avoid
+compression or swap.
 
 The 16K fallback and contexts beyond 64K are experimental. The allocation
 policy does not extend the model's trained context limit.

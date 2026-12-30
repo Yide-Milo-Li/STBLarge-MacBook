@@ -106,7 +106,10 @@ def kv_policy(lib, model, a, opened):
     require(opened and opened["hot"] == hot, "KV statistics disagree with the selected window")
     if mode == "auto":
         require(hot in ((0, 16384, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
-        if not hot and a.context > 32768:
+        if hot and not a.capacity:
+            require(policy["extra_slots"] and policy["selected_pending_bytes"] < policy["resident_pending_bytes"],
+                    "automatic tiering did not increase expert capacity")
+        elif not hot and a.context > 32768:
             require(policy["resident_pending_bytes"] == policy["selected_pending_bytes"]
                     and policy["resident_slots"] == policy["selected_slots"]
                     and (policy["resident_pending_bytes"] or a.capacity), "unverified resident fallback")
@@ -120,6 +123,14 @@ def kv_policy(lib, model, a, opened):
     selected, resident = policy["selected_slots"], policy["resident_slots"]
     require(selected and policy["extra_slots"] == max(0, selected - resident), "inconsistent extra slot count")
     return policy
+
+
+def check_staging(plan, stats, positions):
+    planned, allocated = plan["planned_staging_bytes"], stats["staging_bytes"]
+    require(allocated in (0, planned) and (not stats["read_groups"] or allocated), "unexpected KV staging allocation")
+    # A forward crossing the first complete cold group may reserve staging before committing it.
+    if plan["policy"] == KV_POLICIES.index("auto") and positions < plan["effective_hot"] + 4:
+        require(not allocated, "automatic KV staging allocated before the first spill")
 
 
 def cache_policy(lib, model, slots, limited, kv):
@@ -300,12 +311,10 @@ def probe(a, prompt):
         report["kv_end"] = kv_words(lib, m)
         report["experts_end"] = experts(lib, m)
         kv = report["kv_end"]
-        for stats in (report["kv_open"], report["kv_prefill"], kv):
+        for stats, positions in ((report["kv_open"], 0), (report["kv_prefill"], len(prompt)), (kv, len(prompt) + a.tokens)):
             require(not stats or stats["hot"] == hot, "wrong effective hot window")
             if selected is not None:
-                planned = selected["planned_staging_bytes"]
-                require(stats["staging_bytes"] in (0, planned) and
-                        (not stats["read_groups"] or stats["staging_bytes"]), "unexpected KV staging allocation")
+                check_staging(selected, stats, positions)
         # A library that fills only the first six words succeeds too, and its zeros would read as free I/O.
         require(not kv or all(bool(kv[f"{op}_ns"]) == bool(a.trace and kv[f"{op}_groups"]) for op in ("read", "write")),
                 "KV store times do not match a run " + ("with" if a.trace else "without") + " a trace: rebuild the library")

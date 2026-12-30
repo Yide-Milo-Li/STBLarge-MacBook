@@ -76,7 +76,7 @@ static void test_kv_policy() {
     b.available = b.headroom + b.host_reserve + resident + 3328 * cc.slot_bytes;
     const auto decide = [&](uint32_t ctx, uint64_t device_cap = UINT64_MAX) {
         auto p = kv_plan("auto", "", ctx);
-        engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, small);
+        engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, small, 8);
         p.selected_slots = b.slots_that_fit(cc, device_cap);
         return p;
     };
@@ -84,16 +84,25 @@ static void test_kv_policy() {
     assert(p.hot == 32768 && p.resident_slots == 3328 && p.selected_slots == 3488 && p.extra_slots() == 160);
     assert(b.pending == tiered && decide(131072).hot == 32768 && decide(131073).hot == 16384);
     b.cache_max = 3300 * cc.slot_bytes;
-    assert(decide(262144).hot == 32768 && !decide(65536).extra_slots());
+    assert(!decide(262144).hot && !decide(65536).extra_slots());
+    b.cache_max = 3335 * cc.slot_bytes;
+    assert(!decide(65536).hot);
+    b.cache_max = 3336 * cc.slot_bytes;
+    assert(decide(65536).hot == 32768 && decide(65536).extra_slots() == 8);
     b.cache_max = 0;
     assert(!decide(65536, 3328 * cc.slot_bytes).extra_slots());
     b.available = b.headroom + b.host_reserve + tiered + cc.minimum_slots() * cc.slot_bytes - 1;
     assert(decide(65536).hot == 16384);
-    p.staging_bytes = 1000;
-    p.map_bytes = 80;
-    const uint64_t edge = b.headroom + b.host_reserve;
-    assert(!p.prefill_room(b, edge - 1, true) && !p.prefill_room(b, edge + 1079, false));
-    assert(p.prefill_room(b, edge + 1081, false) == 1 && p.prefill_room(b, edge + 1081, true) == 1081);
+    constexpr uint64_t gib = 1ull << 30;
+    engine::KvHeadroom monitor{3 * gib, 18 * gib, 4 * gib, 32 << 20};
+    // Untouched slots are future allocations. A session that has been materialized already
+    // reduced available memory and must not be charged again.
+    assert(monitor.room(23 * gib, 3 * gib, false) == gib);
+    assert(!monitor.room(15 * gib, 3 * gib, false));
+    assert(monitor.room(23 * gib - gib / 4, 3 * gib + gib / 4, false) == gib);
+    assert(monitor.room(5 * gib, 25 * gib, false) == gib - (32 << 20));
+    assert(monitor.room(5 * gib, 25 * gib, true) == gib);
+    assert(!monitor.room(gib, 0, true));
 }
 
 static void test_cache_budget() {
