@@ -17,7 +17,10 @@ public:
     virtual const char *name() const = 0;
     // Forgets every slot and sizes the policy for slots 0 .. capacity - 1.
     virtual void reset(uint32_t capacity) = 0;
-    // The slot now holds an expert: most recently used.
+    // Start a new interval with no protected slots. Return the supported
+    // limit. A zero limit restores normal eviction without changing order.
+    virtual uint32_t protect(uint32_t) { return 0; }
+    // The slot now holds an expert: most recent among unprotected slots.
     virtual void inserted(uint32_t slot) = 0;
     // The slot's expert was routed.
     virtual void used(uint32_t slot) = 0;

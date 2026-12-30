@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <new>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -439,6 +441,81 @@ void test_lru_policy() {
     p->inserted(3);
     p->reset(4);
     CHECK(!p->pick(any, s));
+}
+
+void test_segmented_lru() {
+    auto p = make_lru_policy();
+    const auto order = [&] {
+        std::vector<uint32_t> result;
+        p->visit([&](uint32_t slot) { result.push_back(slot); });
+        return result;
+    };
+    p->reset(4);
+    for (uint32_t i = 0; i < 4; ++i) p->inserted(i);
+    CHECK(p->protect(3) == 3);
+    CHECK(order() == std::vector<uint32_t>({3, 2, 1, 0}));
+    for (uint32_t i = 0; i < 3; ++i) p->used(i);
+    p->inserted(3);
+    CHECK(order() == std::vector<uint32_t>({2, 1, 0, 3}));
+    uint32_t victim = kNoSlot;
+    CHECK(p->pick([](uint32_t s) { return s != 3; }, victim) && victim == 0);
+    p->used(3);  // 0 moves out of the protected prefix.
+    p->used(1);
+    CHECK(order() == std::vector<uint32_t>({1, 3, 2, 0}));
+    p->removed(2);
+    p->demoted(3);
+    p->inserted(2);
+    CHECK(order() == std::vector<uint32_t>({1, 2, 0, 3}));
+    CHECK(p->protect(0) == 0);
+    CHECK(order() == std::vector<uint32_t>({1, 2, 0, 3}));
+    p->inserted(3);
+    CHECK(order() == std::vector<uint32_t>({3, 1, 2, 0}));
+
+    // Two independent queues catch stale links when a protected slot is
+    // removed, demoted, or picked because the unprotected ones are pinned.
+    std::mt19937 rng(95831);
+    for (uint32_t capacity : {1U, 2U, 4U, 13U, 80U}) {
+        p->reset(capacity);
+        std::deque<uint32_t> hot, cold;
+        uint32_t limit = 0;
+        for (uint32_t i = 0; i < 2000; ++i) {
+            const uint32_t op = rng() % 100, slot = rng() % capacity;
+            if (op < 2) {
+                limit = rng() % 3 ? capacity * 3 / 4 : 0;
+                CHECK(p->protect(limit) == limit);
+                cold.insert(cold.begin(), hot.begin(), hot.end());
+                hot.clear();
+            } else {
+                for (auto q : {&hot, &cold}) {
+                    auto it = std::find(q->begin(), q->end(), slot);
+                    if (it != q->end()) q->erase(it);
+                }
+                if (op < 12) {
+                    p->removed(slot);
+                } else if (op < 20) {
+                    p->demoted(slot);
+                    cold.push_back(slot);
+                } else if (op < 40) {
+                    p->inserted(slot);
+                    cold.push_front(slot);
+                } else {
+                    p->used(slot);
+                    hot.push_front(slot);
+                    if (hot.size() > limit) {
+                        cold.push_front(hot.back());
+                        hot.pop_back();
+                    }
+                }
+            }
+            std::vector<uint32_t> expected(hot.begin(), hot.end());
+            expected.insert(expected.end(), cold.begin(), cold.end());
+            CHECK(order() == expected);
+            auto eligible = [&](uint32_t s) { return i % 7 && (s + i) % 5 == 0; };
+            auto it = std::find_if(expected.rbegin(), expected.rend(), eligible);
+            CHECK(p->pick(eligible, victim) == (it != expected.rend()));
+            if (it != expected.rend()) CHECK(victim == *it);
+        }
+    }
 }
 
 // ---- the cache ----
@@ -1542,6 +1619,7 @@ int main(int argc, char **argv) {
     test_slot_crc();
     test_slot_table();
     test_lru_policy();
+    test_segmented_lru();
     test_setup_refusals();
     test_load_and_hit();
     test_reader_wakeup();

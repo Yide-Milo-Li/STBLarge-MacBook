@@ -70,6 +70,12 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
     opened = prefill_stats(lib, model)
     if (batch_swiglu or retain) and opened is None:
         raise ValueError("comparison requires Metal prefill statistics")
+    protection = getattr(lib, "stbl_metal_decode_protection_limit", None)
+    slru = os.getenv("STBL_METAL_DECODE_SLRU") == "1"
+    if slru and protection is None:
+        raise ValueError("segmented LRU requires the Metal decode protection query")
+    if protection is not None:
+        protection.argtypes, protection.restype = [ct.c_void_p], ct.c_uint32
     if retain:
         get_io = lib.stbl_metal_expert_io
         get_io.argtypes, get_io.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
@@ -82,6 +88,8 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
 
     def restore():
         ok(lib.stbl_state_load(model, initial, len(initial)))
+        if protection is not None and protection(model):
+            raise ValueError("session load retained decode protection")
         if prefill_stats(lib, model) != opened:
             raise ValueError("state restore retained stale span statistics")
 
@@ -119,6 +127,9 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
             io = (ct.c_uint64 * 6)()
             if get_io(model, io, len(io)) != len(io) or io[3] or bool(io[4]) != bool(requested):
                 raise ValueError(f"unexpected retention or failed loads: {tuple(io)}")
+            expected_limit = slots * 3 // 4 if requested and slru and not draft else 0
+            if protection is not None and protection(model) != expected_limit:
+                raise ValueError(f"unexpected decode protection limit, expected {expected_limit}")
             if requested and stats["spans"] < 2:
                 raise ValueError("retention check needs multiple spans, lower --budget or raise --positions")
             if requested:

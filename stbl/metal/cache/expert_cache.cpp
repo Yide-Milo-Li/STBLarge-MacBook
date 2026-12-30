@@ -595,8 +595,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
             m.promote(loads[i]);
         }
     }
-    // In rank order: a cached key is used and a miss takes a slot, so the route ends most recently
-    // used in rank order.
+    // Apply hits and misses in rank order, including within each segment of a split LRU.
     for (uint32_t i = 0; i < count; ++i) {
         ++m.stats.lookups;
         if (slots[i].cached) {
@@ -777,6 +776,13 @@ CacheStats ExpertCache::stats() const {
     CacheStats s = m.stats;
     s.quarantined_slots = m.table.quarantined_slots();
     return s;
+}
+
+uint32_t ExpertCache::protect_decode(bool enabled) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    const uint32_t n = enabled ? static_cast<uint32_t>(uint64_t{m.cfg.capacity} * 3 / 4) : 0;
+    return m.policy->protect(n);
 }
 
 uint32_t ExpertCache::free_slots() const {

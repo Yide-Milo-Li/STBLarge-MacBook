@@ -86,6 +86,8 @@ struct stbl_model {
     int last_positions = 0;
     uint64_t prefill_spans = 0, span_capacity = 0, span_bytes = 0;
     uint32_t retention_slots = 0, handoff_gaps = 0;
+    bool decode_slru = false;
+    uint32_t protection_limit = 0;
     bool reversible = false, lazy = false;
     DraftEnvironment environment;
     MtpDecoder *mtp = nullptr;  // owned by decoder
@@ -179,6 +181,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     const bool drafts = draft_option("STBL_DSPARK", 0);
+    m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", 0) && !drafts && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
@@ -463,6 +466,13 @@ int guarded(stbl_model *m, F call) {
     }
 }
 
+// A new prompt, append or restored session keeps cached bytes but clears protection.
+void clear_prefill(stbl_model *m) {
+    if (m->protection_limit) m->protection_limit = m->stream->cache().protect_decode(false);
+    m->prefill_spans = m->span_capacity = m->span_bytes = 0;
+    m->retention_slots = m->handoff_gaps = 0;
+}
+
 void end_block(stbl_model *m) {
     m->verified = m->reversible = false;
     m->last_positions = 0;
@@ -580,13 +590,13 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // logits: the last position's. Returns the greedy token after it.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     return guarded(m, [&] {
-        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
-        m->retention_slots = m->handoff_gaps = 0;
+        clear_prefill(m);
         int next = -1;
 #ifdef STBL_METAL_PREFILL_TRACE
         PrefillTrace trace(n);
 #endif
         forward(m, tokens, n, Feed::Prefill, logits, &next);
+        if (m->decode_slru && m->retention_slots) m->protection_limit = m->stream->cache().protect_decode(true);
 #ifdef STBL_METAL_PREFILL_TRACE
         trace.finish(m->stream->config().readers);
 #endif
@@ -603,6 +613,10 @@ int stbl_metal_prefill_stats(const stbl_model *m, uint64_t *out, int n) {
     constexpr int count = sizeof values / sizeof values[0];
     if (out && n > 0) std::copy_n(values, std::min(n, count), out);
     return count;
+}
+
+uint32_t stbl_metal_decode_protection_limit(const stbl_model *m) {
+    return m ? m->protection_limit : 0;
 }
 
 // Expert read bytes include preloads and prefetches. Only the last two
@@ -653,8 +667,7 @@ void stbl_reset(stbl_model *m) {
     if (!m) return;
     try {
         m->decoder->restart();
-        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
-        m->retention_slots = m->handoff_gaps = 0;
+        clear_prefill(m);
         end_block(m);
     } catch (const std::exception &e) { m->err = e.what(); }
 }
@@ -684,8 +697,7 @@ int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
 int stbl_state_load(stbl_model *m, const void *src, size_t len) {
     return guarded(m, [&] {
         m->decoder->load_state(src, len);
-        m->prefill_spans = m->span_capacity = m->span_bytes = 0;
-        m->retention_slots = m->handoff_gaps = 0;
+        clear_prefill(m);
         end_block(m);
         return 0;
     });

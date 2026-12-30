@@ -240,6 +240,9 @@ public:
     const CacheConfig &config() const;
     CacheStats stats() const;
     uint32_t free_slots() const;
+    // When enabled, up to three quarters of the slots may hold repeat hits.
+    // This changes victim preference only. A protected slot remains evictable.
+    uint32_t protect_decode(bool enabled);
     // Manifest keys are layer << 32 | expert. Warming uses only free slots and
     // inserts at the cold end. Neither operation changes demand hit counters.
     uint32_t manifest(uint64_t *keys, uint32_t capacity) const;

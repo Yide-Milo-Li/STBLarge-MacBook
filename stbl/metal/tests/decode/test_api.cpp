@@ -41,6 +41,7 @@
 extern "C" stbl_model *stbl_metal_open_with_limits(const char *, int, int, char *, int);
 extern "C" int stbl_metal_cache_budget(const stbl_model *, uint64_t *, size_t);
 extern "C" int stbl_metal_expert_io(const stbl_model *, uint64_t *, int);
+extern "C" uint32_t stbl_metal_decode_protection_limit(const stbl_model *);
 
 using namespace stbl::models::qwen4_moe::metal;
 namespace ref = stbl::models::qwen4_moe::metal::reference;
@@ -162,12 +163,15 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
     if (fixture) test_slot_boundary(ckpt, n);
 #endif
     setenv("STBL_METAL_PREFILL_RETAIN", "1", 1);
+    setenv("STBL_METAL_DECODE_SLRU", "1", 1);
+    setenv("STBL_DSPARK", "0", 1);
     Opened limited(ckpt, n, 0, true);
     auto *m = limited.m;
     std::vector<float> logits(stbl_vocab(m)), control(logits.size());
     setenv("STBL_METAL_LAYER_PREFILL", "0", 1);
     const int expected = stbl_prefill(m, prompt, n, control.data());
     check(expected >= 0, "chunked full context");
+    check(!stbl_metal_decode_protection_limit(m), "chunked prefill activated segmented LRU");
     const auto state = save(m);
     stbl_reset(m);
     setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
@@ -175,6 +179,16 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
           !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "budgeted retention changed the output");
     uint64_t io[6] = {};
     check(stbl_metal_expert_io(m, io, 6) == 6 && io[4] && !io[3], "budgeted full-context retention did not run");
+    uint64_t budget[8] = {};
+    check(stbl_metal_cache_budget(m, budget, 8) == 8 && budget[5] &&
+          stbl_metal_decode_protection_limit(m) == budget[5] * 3 / 4, "wrong decode protection limit");
+    check(stbl_state_load(m, state.data(), state.size()) == 0 && !stbl_metal_decode_protection_limit(m),
+          "session load retained decode protection");
+    stbl_reset(m);
+    check(stbl_prefill(m, prompt, n, nullptr) == expected && stbl_metal_decode_protection_limit(m),
+          "second retained prefill lost decode protection");
+    stbl_reset(m);
+    check(!stbl_metal_decode_protection_limit(m), "reset retained decode protection");
     std::cout << "PASS retained full context with automatic cache limits\n";
 }
 
@@ -363,7 +377,7 @@ int main(int argc, char **argv) try {
     const std::pair<const char *, const char *> malformed[] = {
         {"STBL_METAL_LAYER_PREFILL", "on"}, {"STBL_METAL_LAYER_PREFILL_BYTES", "64M"},
         {"STBL_METAL_PREFILL_PIPELINE", "2"}, {"STBL_METAL_PREFILL_RETAIN", "bad"},
-        {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}};
+        {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);
         const std::string kept = given ? given : "";
