@@ -131,6 +131,7 @@ import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 import backends  # noqa: E402
+import switches  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, first_run, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
@@ -1108,7 +1109,7 @@ class Engine:
             t0 = time.time()
             m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
             if not m:
-                sys.exit(f"stbl: {err.value.decode()}")
+                sys.exit(f"stbl: {switches.told(err.value.decode())}")
             self.load_s = time.time() - t0
             return m
         self.m = load()
@@ -3690,6 +3691,7 @@ def main(prepare=None):
     """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
     checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
     global CKPT, MODEL, NAMES
+    switches.apply()
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
                     "own headroom (default: 15 GiB left free in all, 10.75 at --ctx 65536)")

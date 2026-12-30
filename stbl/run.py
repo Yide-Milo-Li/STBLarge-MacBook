@@ -5,8 +5,8 @@ usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--ex
                   [--model DIR]
 The engine, the official tokenizer and the model's chat format (model_registry.py: stbl/models/<model_type>/) read the
 checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/models/DeepSeek-V4.1-Flash-1214). The
-prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
-mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
+prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the draft head (DeepSeek-V4.1: DSpark, the checkpoint's
+mtp.* layers; STBL_DRAFT=0: without it all the same): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import model_registry  # noqa: E402
 import backends  # noqa: E402
+import switches  # noqa: E402
 
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
@@ -457,7 +458,7 @@ def first_run(lib, m, tok, ckpt, load):
 
 
 def use_draft(ckpt):
-    """Before stbl_open: whether ckpt's draft head is loaded. STBL_DSPARK says so (unset: yes); a checkpoint without a draft head the
+    """Before stbl_open: whether ckpt's draft head is loaded. STBL_DRAFT says so (switches.py; unset: yes); a checkpoint without a draft head the
     engine takes (model_registry.no_draft) turns it off, with a line that says why, and decodes one token at a time."""
     if os.environ.setdefault("STBL_DSPARK", "1") in ("", "0"):
         return False
@@ -503,6 +504,7 @@ def before_stop(d, n_d, stop):
 def main():
     noswap()  # before anything else runs
     raise_memlock()  # before the engine library opens
+    switches.apply()
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("out")
     ap.add_argument("--prompt", required=True)
@@ -602,7 +604,7 @@ def main():
         t0 = time.time()
         m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)
         if not m:
-            sys.exit(f"stbl: {err.value.decode()}")
+            sys.exit(f"stbl: {switches.told(err.value.decode())}")
         print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
         return m
     m = load()

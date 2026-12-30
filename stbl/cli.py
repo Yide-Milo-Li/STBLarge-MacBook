@@ -1213,9 +1213,12 @@ def convert_model(argv):
 
 def setup(cmd):
     """Before a command fetches or opens anything, and before any thread: downloads without Hugging Face's xet transfer unless
-    HF_HUB_DISABLE_XET is set (huggingface_hub reads it when it is imported), and, for a command that opens the engine library,
-    the process kept out of swap (run.noswap) and the locked-memory soft limit raised to the hard one (run.raise_memlock)."""
+    HF_HUB_DISABLE_XET is set (huggingface_hub reads it when it is imported), the engine's switches under the names it reads
+    (switches.py), and, for a command that opens the engine library, the process kept out of swap (run.noswap) and the locked-memory
+    soft limit raised to the hard one (run.raise_memlock)."""
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    import switches
+    switches.apply()
     if cmd not in ("list", "doctor"):  # doctor reports the limits as they are
         import run
         run.noswap()
