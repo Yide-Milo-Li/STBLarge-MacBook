@@ -197,14 +197,14 @@ stblarge run zai-org/GLM-5.3-Flash
 - `-p, --prompt TEXT`: one prompt; the answer is printed and the command exits.
 - `-n, --max-tokens N`: tokens per answer at most (default 4096).
 - `--system TEXT`: system prompt.
-- `--think[=LEVEL]`, `--thinking`: thinking mode; the reasoning is printed too. `LEVEL` is an effort the model takes, such as `low`, or `off`.
+- `--thinking[=LEVEL]`: thinking mode; the reasoning is printed too. `LEVEL` is an effort the model takes, such as `low`, or `off`. (`--think` still works.)
 - `--hidethinking`: do not print the reasoning.
 - `--verbose`: after each answer, print the time to the first token and the prefill and generation speeds.
 - `--log`: show the engine's own lines in the terminal. Without it, on a terminal, they go to `run.log` beside the history file (`~/.local/state/stblarge/`), and after an error, the last 12 lines are printed.
 - `--format json`: answer in JSON.
 - `--ctx N`: context length in tokens (default 32768).
-- `--reserve GIB`: memory left to other programs (default 0, the fastest). The answers stay the same.
-- `--prefill-chunk-s S`: in the chat, feed a long prompt in pieces of about S seconds, so Ctrl+C stops it when the current piece is done. With the default prefill, the answer is the same as when the prompt goes in at once, but the prefill is slower. The default is 0: the prompt goes in at once, and Ctrl+C stops only after the whole prompt is read. A prompt given with `-p`, after the model, or from a pipe always goes in at once.
+- `--reserve GIB`: memory left to other programs (default `STBL_GLOBAL_RESERVE_GIB`, else 0, the fastest). The answers stay the same.
+- `--prefill-chunk-s S`: in the chat, feed a long prompt in pieces, so Ctrl+C stops it when the current piece is done. A smaller S gives shorter pieces. With the default prefill, the answer is the same as when the prompt goes in at once, but the prefill is slower. The default is 0: the prompt goes in at once, and Ctrl+C stops only after the whole prompt is read. A prompt given with `-p`, after the model, or from a pipe always goes in at once.
 - `--revision REV`: revision of the Hugging Face repo (default: the revision this release was checked with; when only another complete revision is on this machine, that one is used, with a note, and nothing is downloaded; a newer upstream revision is only reported).
 - `--state-dir DIR`: where the engine keeps its measurements of the machine (default `~/.cache/stblarge`).
 
@@ -245,9 +245,9 @@ In the chat, `/?` lists every command.
 - `--max-body-mib MIB`: a request body above this is a 413 (default 256).
 - `--socket-timeout-s S`: close a connection when one send or receive on it stalls this long; time spent on prefill or generation does not count (default 300; 0: never).
 - `--ctx N`: context length in tokens (default 65536).
-- `--parallel N`: requests served at once, each in its own slot of `--ctx` tokens (default 1, from 1 to 64). Each request's output is the same as when it runs alone (greedy, or sampled with a `seed`). Prefills are not batched; they take turns with the other requests' generation. N above 1 works only on Qwen3.8-Flash-Next with NVFP4 weights, and only when every expert is held in memory and the N − 1 extra slots fit in the memory left free after the model loads, with 1 GiB to spare. When the model does not support it or a condition is not met, the server exits and says why. An engine library built before this release must be built again (`make -C stbl`).
+- `--parallel N`: requests served at once, each in its own slot of `--ctx` tokens (default 1, from 1 to 64). Each request's output is the same as when it runs alone (greedy, or sampled with a `seed`). Prefills are not batched; they take turns with the other requests' generation. When several prompts wait together, the one with the least remaining goes first, and a long one is split into smaller pieces, which slows it down. N above 1 works only on Qwen3.8-Flash-Next with NVFP4 weights, and only when every expert is held in memory and the N − 1 extra slots fit in the memory left free after the model loads, with 1 GiB to spare. When the model does not support it or a condition is not met, the server exits and says why. An engine library built before this release must be built again (`make -C stbl`).
 - `--max-queue N`: with `--parallel`, a request that finds every slot busy waits its turn; one that finds N requests already waiting gets a 503 (default 0, no limit). A waiting stream still gets its heartbeat lines.
-- `--reserve GIB`: memory left to other programs (by default the server leaves 15 GiB free in all).
+- `--reserve GIB`: memory left to other programs (default `STBL_GLOBAL_RESERVE_GIB`, else enough to leave 15 GiB free in all).
 - `--headroom GIB`: memory left free when the expert cache is sized, in place of the engine's own headroom (`--reserve` adds to it).
 - `--served-model-name NAME`: model name in `/v1/models` and in responses.
 - `--cache-max-gib GIB`: upper bound of the expert cache.
@@ -261,7 +261,7 @@ In the chat, `/?` lists every command.
 - `--repetition-stop PERIOD,SPAN`: end a generation once its last SPAN tokens repeat a stretch of at most PERIOD tokens; `finish_reason` is then `length` (default 64,1024; 0 turns it off).
 - `--heartbeat-s S`: while a stream waits, send a comment line every S seconds (default 15).
 - `--mid-system inline|merge|reject`: a system message in the middle of a conversation stays where it is (as a user message inside `<system-reminder>` tags when the chat template cannot place it there), goes into the first system message, or is a 400 (default inline).
-- `--prefill-chunk-s S`: feed a streamed request's long prompt in pieces of about S seconds, so a client that disconnects stops it at the next piece. With the default prefill, the output is the same, but the prefill is slower. A request without `stream` goes in at once (default 0, off).
+- `--prefill-chunk-s S`: feed a streamed request's long prompt in pieces, so a client that disconnects stops it at the next piece. A smaller S gives shorter pieces. With the default prefill, the output is the same, but the prefill is slower. A request without `stream` goes in at once, except with `--parallel` above 1 while another request needs the engine, when it is split into smaller pieces (default 0, off).
 - `--no-prompt-checkpoint`: do not save a conversation's state where each prompt's history ends (saved by default).
 - `--message-checkpoints`: also save a conversation's state at earlier message boundaries, so a history changed in the middle is prefilled again only from the last boundary before the change. They share `--session-budget-gib`. The first one also measures the state's size; when the budget cannot hold three states of a full context, no more are saved, and the log says so (default off).
 - `--responses-store N`: keep the last N responses of `/v1/responses` in memory, for `previous_response_id` and `GET /v1/responses/{id}`. The least recently used go first, and all are lost at a restart (default 256; 0 keeps none).
