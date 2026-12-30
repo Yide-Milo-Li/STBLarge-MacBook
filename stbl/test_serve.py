@@ -9668,6 +9668,41 @@ def check_dev_mode(ckpt):
         f"default {seen[False]}; given {seen[True]}; no STBL_ variable of its own {seen['env', False] == seen['env', True]}")
 
 
+def check_many_connections(ckpt):
+    """Handler.alive on a connection whose descriptor is past 1,023 (a server with that many open): true while the client is there,
+    with nothing sent and with a request's bytes waiting (which stay), false once it has closed."""
+    import resource
+    import select
+    import serve
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1200), hard))
+
+    def states(alive):
+        a, b = socket.socketpair()
+        with a, b, socket.socket(fileno=os.dup2(b.fileno(), 1100)) as c:
+            b.close()
+            h = types.SimpleNamespace(connection=c, dead=False)
+            got = [alive(h)]
+            a.sendall(b"x")
+            got += [alive(h), c.recv(1) == b"x"]
+            a.close()
+            return got + [alive(h), h.dead]
+
+    def with_select(h):  # counter-example
+        try:
+            if select.select([h.connection], [], [], 0)[0] and h.connection.recv(1, socket.MSG_PEEK) == b"":
+                h.dead = True
+        except (OSError, ValueError):
+            h.dead = True
+        return not h.dead
+    try:
+        got, old = states(serve.Handler.alive), states(with_select)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    say("many_connections.alive", got == [True, True, True, False, True], f"descriptor 1100: {got}")
+    caught("many_connections.select", old != got, f"{old}")
+
+
 def check_turn_gone(ckpt):
     """/v1/stbl/turn on a conversation whose engine state is gone (dropped, its file on disk removed or cut, taken back to its checkpoint by another
     request that could not load it): 404, nothing fed, no empty conversation left; the others and one that is there go on."""
@@ -10989,7 +11024,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "suffix": check_suffix, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "suffix": check_suffix, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "many_connections": check_many_connections, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

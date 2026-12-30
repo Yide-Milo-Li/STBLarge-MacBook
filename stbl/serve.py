@@ -3390,8 +3390,9 @@ class Handler(BaseHTTPRequestHandler):
         """False once the client has closed its connection (checked between verify forwards: generation stops there)."""
         if not self.dead:
             try:
-                r, _, _ = select.select([self.connection], [], [], 0)
-                if r and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                p = select.poll()  # (select.select takes no descriptor past 1,023)
+                p.register(self.connection, select.POLLIN)
+                if p.poll(0) and self.connection.recv(1, socket.MSG_PEEK) == b"":
                     self.dead = True
             except (OSError, ValueError):
                 self.dead = True
