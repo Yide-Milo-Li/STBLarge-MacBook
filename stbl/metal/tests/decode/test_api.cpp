@@ -152,13 +152,22 @@ static uint64_t test_slot_boundary(const std::string &ckpt, int context) {
 static void test_auto_headroom(const std::string &ckpt, const int *prompt, int n) {
     setenv("STBL_METAL_KV_POLICY", "auto", 1);
     setenv("STBL_METAL_KV_HOT", "4", 1);  // A stale fixed window must not force early spill.
+    setenv("STBL_CACHE_RESERVE_GIB", "2", 1);
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "5905580032", 1);  // 5.5 GiB covers the pool but not the session reserve.
+    setenv("STBL_METAL_KV_DIR", (ckpt + "/config.json").c_str(), 1);
+    char error[512] = {};
+    auto *fallback = stbl_open(ckpt.c_str(), 65536, 96, error, sizeof error);
+    if (fallback) stbl_close(fallback);
+    check(!fallback && has(error, "STBL_METAL_KV_DIR"), "fallback spent the session reserve");
+    unsetenv("STBL_METAL_KV_DIR");
     Opened limited(ckpt, 65536, 96);
     auto *m = limited.m;
     uint64_t p[9] = {}, b[8] = {}, kv[6] = {}, spans[5] = {};
     p[8] = 99;
     check(stbl_metal_kv_policy(m, p, 9) == 8 && p[8] == 99 && p[0] == 2 && p[1] == 32768 && p[2],
           "auto layout or policy ABI");
-    check(stbl_metal_cache_budget(m, b, 8) == 8 && b[5] == p[6] && p[5] == 96 && p[6] == 96 && !p[7],
+    check(stbl_metal_cache_budget(m, b, 8) == 8 && b[3] == (2ull << 30) &&
+          b[5] == p[6] && p[5] == 96 && p[6] == 96 && !p[7],
           "auto changed the fixed capacity");
     std::vector<float> logits(stbl_vocab(m)), control(logits.size());
     // Other programs took the remaining headroom after startup. A prefill must still work.
@@ -174,7 +183,7 @@ static void test_auto_headroom(const std::string &ckpt, const int *prompt, int n
     check(!stbl_metal_kv_stats(m, kv, 6) && !kv[1] && !kv[2] && !kv[3] && !kv[5], "short auto prompt touched cold KV");
     stbl_reset(m);
     setenv("STBL_METAL_LAYER_PREFILL", "0", 1);
-    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "0", 1);
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "5905580032", 1);
     FILE *log = tmpfile();
     const int saved = dup(STDERR_FILENO);
     check(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0, "capture headroom warning");

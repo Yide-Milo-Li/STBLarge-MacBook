@@ -283,6 +283,9 @@ class MetalInstall(unittest.TestCase):
             self.assertEqual(client("serve", *auto, "--reserve", "4"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "8.25"})
             self.assertEqual(client("serve", *auto, "--headroom", "6"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "6.0"})
             self.assertEqual(client("serve", *auto, "--cache-max-gib", "20"), {**agent, "STBL_CACHE_MAX_GIB": "20.0"})
+            self.assertEqual(client("serve", *auto, "--cache-max-gib", "0"), {**sessions, "STBL_CACHE_MAX_GIB": "0.0"})
+            with patch.dict(os.environ, STBL_CACHE_RESERVE_GIB="0"):
+                self.assertEqual(client("serve", *auto), {"STBL_CACHE_RESERVE_GIB": "0"})
             with patch.dict(os.environ, STBL_METAL_KV_POLICY="auto"):
                 self.assertEqual(client("serve", "--ctx", "32768"), agent)
                 self.assertEqual(client("serve", "--ctx", "32769"), sessions)

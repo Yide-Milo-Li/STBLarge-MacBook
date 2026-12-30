@@ -234,6 +234,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const auto explicit_kv = automatic ? KvSettings{} : kv_settings(plan.hot);
     const bool limited = expert_slots <= 0 && (with_limits || adaptive) &&
                          stbl::metal::engine::read_cache_limits(ctx, m->budget, adaptive);
+    if (automatic && !limited) m->budget.host_reserve = stbl::metal::engine::session_reserve();
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
@@ -342,7 +343,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         };
         resident = estimate(0);
         selected = config.tiered_kv() ? estimate(plan.hot) : resident;
-        plan.prefer_resident_if_cheaper(resident, selected);
+        // The budgeted path must still try 16K if neither resident nor 32K can keep the minimum pool.
+        if (!limited) plan.prefer_resident_if_cheaper(resident, selected);
         if (!plan.hot) selected = resident;
         if (limited && adaptive && plan.hot) smaller = estimate(stbl::metal::engine::kSmallWindow);
     }
@@ -385,6 +387,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                     stbl::metal::cache::CacheBudget room;
                     room.available = available_memory(fixture);
                     room.headroom = stbl::metal::engine::default_headroom(ctx);
+                    room.host_reserve = b.host_reserve;
                     room.pending = pending(resident);
                     if (room.slots_that_fit(cc, buffer_limit) < cc.capacity) throw;
                 }

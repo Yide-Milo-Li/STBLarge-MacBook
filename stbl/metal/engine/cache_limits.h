@@ -37,11 +37,15 @@ inline uint64_t default_headroom(uint32_t context) {
     return (4ull << 30) + uint64_t{context} * 4096;
 }
 
+inline uint64_t session_reserve() {
+    const char *host = std::getenv("STBL_CACHE_RESERVE_GIB");
+    return host && *host ? limit_bytes("STBL_CACHE_RESERVE_GIB", host) : 0;
+}
+
 inline bool read_cache_limits(uint32_t context, cache::CacheBudget &budget, bool use_defaults = false) {
     const char *head = std::getenv("STBL_CACHE_HEADROOM_GIB");
-    const char *host = std::getenv("STBL_CACHE_RESERVE_GIB");
     const char *cap = std::getenv("STBL_CACHE_MAX_GIB");
-    budget.host_reserve = host && *host ? limit_bytes("STBL_CACHE_RESERVE_GIB", host) : 0;
+    budget.host_reserve = session_reserve();
     budget.cache_max = cap && *cap ? limit_bytes("STBL_CACHE_MAX_GIB", cap, true) : 0;
     if (!use_defaults && (!head || !*head) && !budget.host_reserve && !budget.cache_max) return false;
     budget.headroom = head && *head ? limit_bytes("STBL_CACHE_HEADROOM_GIB", head) : default_headroom(context);

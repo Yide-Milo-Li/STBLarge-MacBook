@@ -3983,7 +3983,8 @@ def main(prepare=None):
     backends.refuse_features(a.lib, a.backend, features)
     # Automatic KV sizing alone should not spend the saved memory on an implicit 15 GiB headroom.
     auto_only = (a.open_entry == "stbl_metal_open_with_limits" and backends.auto_tiered(a.ctx)
-                 and not any(os.environ.get(k) for k in backends.CACHE_LIMIT_VARS))
+                 and not any(backends.active_limit(k, float(os.environ[k]))
+                             for k in backends.CACHE_LIMIT_VARS if os.environ.get(k)))
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if auto_only else "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     run.raise_memlock()  # before any thread (stblarge serve: done already)

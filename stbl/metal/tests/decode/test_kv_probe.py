@@ -165,10 +165,15 @@ def fixture(args):
         short = run("short", "auto", *fixed, context=32768)
         edge = run("edge", "auto", *reserve, context=32769, available=available)
         probe.require(not edge["tiered"] and not edge["hot"], "ring padding displaced an expert near the threshold")
+        b = edge["cache_policy"]["budget"]
+        tight = b["pending_bytes"] + b["headroom_bytes"] + b["host_reserve_bytes"] + b["minimum_slots"] * b["slot_bytes"] - 1
+        rescue = run("rescue", "auto", *reserve, context=32769, available=tight)
+        probe.require(rescue["hot"] == 16384 and rescue["kv_policy"]["resident_slots"] == b["minimum_slots"] - 1,
+                      "smaller window not tried when the resident and 32K layouts both fail")
         cold = run("cold", "tiered", *fixed, "--hot", "4")
         probe.require(not short["tiered"] and not short["kv_end"]["staging_bytes"], "short context was tiered")
         probe.require(cold["kv_end"]["read_groups"] and cold["kv_end"]["write_groups"], "missing cold traffic")
-        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, cold)
+        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, rescue, cold)
         probe.require(len({r["output_sha256"] for r in runs}) == 1, "output mismatch")
         print(f"PASS equal token IDs with {plan['resident_slots']} resident and {plan['selected_slots']} automatic slots")
 

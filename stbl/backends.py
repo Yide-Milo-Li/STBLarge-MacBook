@@ -615,6 +615,11 @@ def cache_gib(value):
 CACHE_LIMIT_VARS = ("STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB")
 
 
+def active_limit(name, amount):
+    # Zero headroom replaces the default. Other zeros disable their limits.
+    return name == "STBL_CACHE_HEADROOM_GIB" or amount > 0
+
+
 def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0, session_budget=None):
     """Choose before run and serve set their own headroom and session defaults. Metal's original stbl_open ignores
     those variables. Explicit limits and auto KV above the resident threshold request automatic sizing."""
@@ -644,8 +649,8 @@ def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0,
     requested = gib("--reserve", reserve or 0) > 0 or mode == "agent"
     for name in CACHE_LIMIT_VARS:
         value = os.environ.get(name)
-        if value and (gib(name, value) or name == "STBL_CACHE_HEADROOM_GIB"):
-            requested = True  # A zero headroom replaces the engine's own, unlike a zero bound or reserve.
+        if value and active_limit(name, gib(name, value)):
+            requested = True
     if not requested and (experts > 0 or not auto_tiered(ctx)):
         return "stbl_open"
     if experts > 0:

@@ -93,6 +93,9 @@ static void test_kv_policy() {
     assert(!decide(65536, 3328 * cc.slot_bytes).extra_slots());
     b.available = b.headroom + b.host_reserve + tiered + cc.minimum_slots() * cc.slot_bytes - 1;
     assert(decide(65536).hot == 16384);
+    auto rescue = kv_plan("auto", "", 32769);
+    engine::choose_kv_window(rescue, 32769, cc, UINT64_MAX, b, tiered, tiered + 1024, small, 8);
+    assert(rescue.hot == 16384 && rescue.resident_slots == cc.minimum_slots() - 1);
     constexpr uint64_t gib = 1ull << 30;
     engine::KvHeadroom monitor{3 * gib, 18 * gib, 4 * gib, 32 << 20};
     // Untouched slots are future allocations. A session that has been materialized already
