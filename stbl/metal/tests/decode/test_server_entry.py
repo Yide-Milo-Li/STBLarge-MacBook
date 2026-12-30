@@ -21,6 +21,7 @@ import serve_conc
 class ServerLibrary(Library):
     def __init__(self, names):
         super().__init__(names)
+        self.capacity = 8
         self.keys = [5, (2 << 32) | 7]
 
     def forward(self, tokens, n, logits, rows, nxt):
@@ -55,9 +56,10 @@ class ServerLibrary(Library):
         return len(self.keys)
 
     def do_cache_free_slots(self, m):
-        return 8 - len(self.keys)
+        return self.capacity - len(self.keys)
 
     def do_cache_warm(self, m, keys, n):
+        n = min(n, self.do_cache_free_slots(m))
         self.keys.extend(keys[:n])
         return n
 
@@ -119,6 +121,15 @@ def exercise(a):
         lib.keys.clear()
         eng.warm(threading.Event())
         assert lib.keys == keys and eng.stats()["warmed"] == 2
+        # A smaller restart budget can leave room for just one key in the second batch.
+        lib.capacity = 40
+        lib.keys = list(range(lib.capacity))
+        assert eng.save_manifest() == 40
+        lib.keys.clear()
+        lib.capacity = 33
+        eng.warm(threading.Event())
+        stats = eng.stats()
+        assert lib.keys == list(range(33)) and stats["warmed"] == 33 and stats["free_cache_slots"] == 0
         try:
             eng.images_of([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}])
         except ValueError as exc:
