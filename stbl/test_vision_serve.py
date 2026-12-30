@@ -427,7 +427,7 @@ def main():
     r1 = run(lambda: E0.enc([{"role": "user", "content": [{"type": "video", "video": "x"}]}], "chat"))
     say("render: a video is refused (400)", isinstance(r1, NotImplementedError), repr(r1))
     r1 = run(lambda: serve.from_anthropic({"system": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}}],
-                                           "messages": [{"role": "user", "content": "x"}]}))
+                                           "messages": [{"role": "user", "content": "x"}]}, *serve.anthropic_images()))
     say("Anthropic: an image block in system refused as the template does", isinstance(r1, ValueError) and "System message" in str(r1), repr(r1))
     real_rc0 = E0.E.chat.enc.__globals__["render_content"]
     E0.E.chat.enc.__globals__["render_content"] = lambda c, system=False: real_rc0([x for x in c if not VMOD.is_image(x)] if isinstance(c, list) else c, system)

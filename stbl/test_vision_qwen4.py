@@ -9,7 +9,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT):
                (normalize_messages); Qwen3.8's order (the messages as sent) differs
   one image    the prompt held = the encoder's ids with the pad expanded to t h w / 4; the features at that run's slots; without
                the expansion the request fails
-  system       an image in a system message taken (the encoder renders it) at its run's slot
+  system       an image in a system message taken (the encoder renders it) at its run's slot; one in /v1/messages' system the same
+               prompt as the chat's, and the same count
   turns        the next turn resumes by tokens; the checkpoint at the encoder's history ids, expanded
   tools        a tool result's images in the encoder's order end to end (the session's images)
   marks        --message-checkpoints: each mark at a history's ids, expanded
@@ -155,6 +156,26 @@ def main():
     w = want(e, sm)
     say("system: an image in a system message taken at its run's slot", not isinstance(r, Exception) and same(e.held[-1], w)
         and [(x[0], x[1]) for x in e.fake.mm] == runs(e, w), repr(r)[:120] if isinstance(r, Exception) else runs(e, w))
+
+    # ---- the same system prompt on /v1/messages (binds a TCP port on 127.0.0.1)
+    block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": TV.url(B).partition(",")[2]}}
+    am = {"model": "m", "system": [block, {"type": "text", "text": "the house style"}], "messages": [{"role": "user", "content": "describe"}]}
+    if "--no-http" not in sys.argv[1:]:
+        def ask(system_images=True):
+            real, serve.anthropic_images = serve.anthropic_images, (lambda: (True, system_images)) if not system_images else serve.anthropic_images
+            e = engine(ck)
+            h = TS.Http(e)
+            try:
+                c1, t1 = h.post("/v1/messages", {**am, "max_tokens": 4})
+                c2, t2 = h.post("/v1/messages/count_tokens", am)
+            finally:
+                h.close()
+                serve.anthropic_images = real
+            return c1, c2, (t2 or {}).get("input_tokens"), bool(e.held) and same(e.held[-1], w) and [(x[0], x[1]) for x in e.fake.mm] == runs(e, w), t1
+        r = ask()
+        say("system: on /v1/messages, the chat's prompt and count", r[:4] == (200, 200, len(w), True), f"{r[:4]}, {len(w)} tokens")
+        r = ask(False)
+        caught("system counter-example: /v1/messages refuses it on every model", r[:2] == (400, 400), f"{r[:2]} {r[4]}")
 
     # ---- tools end to end
     e = engine(ck)

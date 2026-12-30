@@ -2509,26 +2509,39 @@ def has_pdf(c):
         or b.get("type") == "tool_result" and has_pdf(b.get("content"))) for b in c)
 
 
-def from_anthropic(req, images=False):
-    """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
+def anthropic_images():
+    """from_anthropic's images and system_images for the model served: whether it takes images, and in a system message too (its
+    vision_serve.py's SYSTEM_IMAGES)."""
+    mod = model_registry.vision_module(CKPT)
+    return mod is not None, getattr(mod, "SYSTEM_IMAGES", False)
+
+
+def from_anthropic(req, images=False, system_images=False):
+    """anthropic_messages(req, images, system_images); a value of a type it does not take: a ValueError (400)."""
     try:
-        return anthropic_messages(req, images)
+        return anthropic_messages(req, images, system_images)
     except SHAPE_ERRORS as e:
         raise ValueError(f"not an Anthropic Messages request ({type(e).__name__}: {e})") from None
 
 
-def anthropic_messages(req, images=False):
+def anthropic_messages(req, images=False, system_images=False):
     """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
     go to the encoding as they are (text, image), but for tool_result blocks, which become chat's tool messages (tool_results;
-    images: the model takes image blocks in them); assistant text / thinking / tool_use blocks become content, reasoning_content
-    and tool_calls."""
+    images: the model takes image blocks in them); a system prompt with an image keeps its text and image blocks (system_images: the
+    model takes one there), any other is its text; assistant text / thinking / tool_use blocks become content, reasoning_content and
+    tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
     if any(has_pdf(m.get("content")) for m in req["messages"]):  # (a client that knows the API's own words sends the PDF no more)
         raise ValueError("document parts: the server takes text and images, not files. The PDF specified was not valid for this server.")
-    if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
-        raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
-    msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
+    system = req.get("system")
+    if isinstance(system, list) and any(isinstance(b, dict) and b.get("type") == "image" for b in system):
+        if not system_images:
+            raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
+        system = [b for b in system if b.get("type") in ("text", "image")]
+    else:
+        system = text(system)
+    msgs = [{"role": "system", "content": system}] if req.get("system") else []
     for i, m in enumerate(req["messages"]):
         c = m.get("content")
         if m.get("role") == "system":  # a mid-conversation system message (placed by place_system)
@@ -3291,7 +3304,7 @@ class Handler(BaseHTTPRequestHandler):
         """/v1/messages/count_tokens: the prompt /v1/messages renders for the same request (anthropic_request's thinking and
         refusals, anthropic_format's), counted (an image: its placeholders)."""
         e = self.eng
-        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
+        msgs, tools = from_anthropic(req, *anthropic_images())
         opts, think = anthropic_request(e, req)
         anthropic_format(req)
         r = continued({"messages": msgs, "continue_final_message": req.get("continue_final_message")})
@@ -3581,7 +3594,7 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.eng
         opts, think = anthropic_request(eng, req)  # the MAPPED keys are read there and here, CHAT_KEYS passed on below
         rf = anthropic_format(req)
-        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
+        msgs, tools = from_anthropic(req, *anthropic_images())
         limit = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")  # (chat's name too)
         creq = {"messages": msgs, "tools": tools, "max_tokens": limit, "thinking_mode": think,
                 "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts,
