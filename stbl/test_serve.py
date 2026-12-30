@@ -5237,7 +5237,8 @@ def check_pfchunk(ckpt):
 
     def engine(chunk_s):
         e = make_engine(ckpt, ctx=16384)
-        e.chunk_s = chunk_s
+        if chunk_s is not None:
+            e.chunk_s = chunk_s
         rec, real = [], e.lib.stbl_prefill
         e.lib.stbl_prefill = lambda m, arr, n, lg: (rec.append((n, bool(lg))), real(m, arr, n, lg))[1]
         e.rec = rec
@@ -5251,6 +5252,9 @@ def check_pfchunk(ckpt):
         and sum(a.fake.prefills, []) == sum(b.fake.prefills, []) and [lg for _, lg in a.rec][-1:] == [lg for _, lg in b.rec][-1:]
         and not any(lg for _, lg in b.rec[:-1]),
         f"calls {na}; pieces {ns}; logits asked on {[i for i, (_, lg) in enumerate(b.rec) if lg]}; outputs equal {oa == ob}")
+    d = engine(None)  # an Engine made without the parameter: --prefill-chunk-s's default
+    od, _ = d.chat(req(msgs1), "s", None, True, lambda: True)
+    say("pfchunk.one_call_by_default", [n for n, _ in d.rec] == na and od == oa, f"calls {[n for n, _ in d.rec]}")
     g, g2 = engine(1e-9), engine(1e-9)  # the server's rule: only a stream's prefill in pieces
     g.chunk_streams_only = g2.chunk_streams_only = True
     og, _ = g.chat(req(msgs1), "s", None, True, lambda: True)

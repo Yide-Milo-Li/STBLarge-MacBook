@@ -1090,7 +1090,7 @@ class Engine:
         self.shift_on = getattr(a, "context_shift", False)                           # shift_turns() when a prompt does not fit
         self.think_budget = getattr(a, "thinking_budget", None)                      # close_thinking() when the request does not say
         self.shift_ratio = getattr(a, "context_shift_ratio", 0.25)
-        self.chunk_s = getattr(a, "prefill_chunk_s", 3.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
+        self.chunk_s = getattr(a, "prefill_chunk_s", 0.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
         self.chunk_streams_only = getattr(a, "prefill_chunk_streams_only", False)  # serve: only a stream's prefill in pieces
         self.pf_rate, self.pf_alive, self.pf_stream = None, None, False  # tokens / s measured on the pieces; the turn's alive() and stream
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
