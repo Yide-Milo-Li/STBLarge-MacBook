@@ -252,6 +252,19 @@ def chat(client, sid, messages, cap, *, streamed=False, **options):
     return text, stats
 
 
+def check_warm(fresh, count, restart_log):
+    expected = count
+    if restart_log is not None:
+        # With --reserve each start sizes the cache from a fresh VM snapshot.
+        # The manifest can outgrow the new cache, but warming must fill it.
+        capacities = re.findall(r"^stbl: Metal expert cache (\d+) slots ", restart_log, re.MULTILINE)
+        assert len(capacities) == 1 and int(capacities[0]) > 0, capacities
+        capacity = int(capacities[0])
+        expected = min(count, capacity)
+        assert fresh["free_cache_slots"] == capacity - expected, (capacity, count, fresh)
+    assert fresh["warmed"] == expected and fresh["sessions"] == fresh["pos"] == 0, (count, expected, fresh)
+
+
 def exercise(args, state, draft):
     first = [user("Which comes first, A or B?")]
     other = [user("Count from 1 to 20, separated by commas.")]
@@ -314,7 +327,7 @@ def exercise(args, state, draft):
         while not fresh["warmed"] and time.monotonic() < deadline:
             time.sleep(0.1)
             fresh = client.json(STATS)
-        assert fresh["warmed"] == len(keys) and fresh["sessions"] == fresh["pos"] == 0, fresh
+        check_warm(fresh, len(keys), (state / "server.log").read_text() if args.reserve else None)
         loaded = client.json("/slots/a?action=restore", {"filename": "first"})
         assert loaded["n_restored"] == saved["n_saved"] and loaded["n_read"] == saved["n_written"]
         replay, repeated = chat(client, "a", history, 8, **sample)
@@ -329,7 +342,8 @@ def exercise(args, state, draft):
             # This seed picks the runner-up at least once on the fixture.
             _, greedy = chat(client, "greedy", history, 8)
             assert greedy["ids"] != full["ids"], "the sampler returned the greedy sequence"
-    print(f"draft={int(draft)} verified={total} accepted={accepted} warmed={len(keys)} seeded_ids={resumed['ids']}", flush=True)
+    print(f"draft={int(draft)} verified={total} accepted={accepted} warmed={fresh['warmed']} "
+          f"manifest={len(keys)} seeded_ids={resumed['ids']}", flush=True)
     return a["ids"], b["ids"], content, resumed["ids"], continuation
 
 
