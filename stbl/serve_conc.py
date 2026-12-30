@@ -24,8 +24,10 @@ The scheduler:
     turns with the rounds of those that decode. Else in one call (a request that arrives during that call waits for its end);
   - of the prefills waiting, the one with the fewest tokens left goes first (SGLang's shortest-prefill-first), so a short prompt
     does not wait for the rest of a long one. A later request's chunks go before an earlier one's at most PASSES times in a row:
-    then the earliest request passed over so often has its chunk. A request reads its prompt in several calls (the session's state,
-    the history, the generation prompt), a moment apart: another's chunk waits up to GAP_S for the next of them. The rounds of
+    then the earliest request passed over so often has its chunk, before a new request's calls too. A request that ends
+    without a prompt read (a state saved or erased, a prompt all in the cache) counts as such a chunk. A request reads its prompt in
+    several calls (the session's state, the history, the generation prompt), a moment apart: another's chunk waits up to GAP_S for
+    the next of them. The rounds of
     those that decode go on meanwhile, but not between every two of the calls, which would hold up every prompt still to be read: a
     round starts when BRIEF_S has gone by without the next one, or GAP_S in all. A prompt read a few tokens a call (echo with
     logprobs): each such forward counts as a chunk before every prefill waiting, and a round follows it at once;
@@ -47,7 +49,7 @@ import numpy as np
 import model_registry
 from run import VerifyCost
 
-PASSES = 4  # the chunks of later requests that go before an earlier request's next one, at most
+PASSES = 4  # the chunks of later requests (and those that end without one) that go before an earlier request's next one, at most
 GAP_S = 0.02  # the time a request has between two calls of its prompt before another's chunk runs, seconds
 BRIEF_S = 0.002  # the part of it in which no round starts either
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
@@ -74,6 +76,7 @@ class Lane:
         self.batchable, self.phase, self.t_between, self.gap, self.last_round = False, "other", 0.0, None, 0.0
         self.passed = 0  # the prefill chunks of later requests since its own last one, its prefill waiting
         self.reading, self.t_called = True, time.monotonic()  # a turn's prompt, until its first round; the end of its last call
+        self.read = False  # whether it has read a prompt, or some of one
         self.forward = False  # its last call was one of a few tokens' forward
         self.waits = False  # for a conversation another request holds
         self.err, self.gone, self.stopped = b"", False, None
@@ -153,6 +156,7 @@ class Sched:
                 lane.reading = False
             if lane is not None and name not in ROUND_START and not (self.round and lane in self.round.lanes and lane not in self.round.rolled):
                 lane.phase = "other"
+                lane.read = lane.read or name in ("stbl_prefill", "stbl_step_n")
             kind = self.direct(lane, name)
             if kind:
                 self.busy = True
@@ -201,6 +205,9 @@ class Sched:
             for j in [j for j in self.jobs if j.lane is lane]:
                 self.jobs.remove(j)
                 self.finish(j, exc=RuntimeError("stbl: the request ended"))
+            for j in [] if lane.read else self.jobs:
+                if j.name == "stbl_prefill" and j.lane.no < lane.no:
+                    j.lane.passed += 1
             rd = self.round
             if rd is not None and lane in rd.lanes:
                 rd.lanes.remove(lane)
@@ -269,8 +276,8 @@ class Sched:
                 continue
             misc = [j for j in self.jobs if j.name not in ROUND_START and j.name != "stbl_prefill"]
             pre = [j for j in self.jobs if j.name == "stbl_prefill"]
-            if any(j.lane.passed >= PASSES for j in pre):  # a prompt read a few tokens a call: its next forward after that chunk
-                misc = [j for j in misc if j.name != "stbl_step_n"]
+            if any(j.lane.passed >= PASSES for j in pre):
+                misc = [j for j in misc if self.before_late(j)]
             if misc:
                 if misc[0].name == "stbl_rollback":  # (the end of such a forward)
                     for j in pre:
@@ -307,6 +314,12 @@ class Sched:
                 continue
             self.last_kind, self.t_held = "round", None
             return self.take(*d)
+
+    @staticmethod
+    def before_late(job):
+        """Whether the call goes before a chunk passed over PASSES times: those of the requests that have read some of their prompts do
+        (few, up to their next chunk or round), but not a next forward of a few tokens."""
+        return job.lane is None or job.lane.read and job.name != "stbl_step_n"
 
     @staticmethod
     def next_prefill(pre):
