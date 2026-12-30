@@ -289,6 +289,7 @@ test-server-entry: | $(BUILD)
 test-server-http:
 	python3 -B $(TEST)/test_server_http.py --mock
 	python3 -B $(TEST)/test_server_http.py --mock --tiered-kv
+	python3 -B $(TEST)/test_server_http.py --mock --tiered-kv --reserve 4
 
 # The editable install keeps both shader trees beside the library. The old build
 # target is also used directly by the device checks.

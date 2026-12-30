@@ -34,12 +34,24 @@ def child():
 
     serve.listen_queue = announce
     library = nullcontext()
-    if sys.argv.pop(1) == "--mock-child":
+    mock = sys.argv.pop(1) == "--mock-child"
+    if mock:
         import server_http_mock
         serve.backends.SYSTEM = "Darwin"
         sys.argv.extend(["--lib", server_http_mock.API])
         library = server_http_mock.install()
     with library:
+        if mock:
+            lib = serve.ctypes.CDLL(server_http_mock.API)
+            limited = lib.stbl_metal_open_with_limits.call
+
+            def open_with_limits(*args):
+                if (Path(os.environ["STBL_STATE_DIR"]) / "cache-manifest.json").exists():
+                    lib.capacity = 1  # the restart has less room than the two-key manifest
+                print(f"mock: Metal expert cache {lib.capacity} slots with limits", file=sys.stderr, flush=True)
+                return limited(*args)
+
+            lib.stbl_metal_open_with_limits.call = open_with_limits
         serve.main()
 
 
@@ -158,9 +170,10 @@ def server(args, state, draft):
             assert process.wait(args.timeout) == 0
             text = log.read_text()
             assert "exit: cache manifest" in text and "Traceback" not in text
-            if args.reserve is not None:
-                assert ("stbl: Metal expert cache " in text) == (args.reserve > 0), text
-                if args.reserve > 0:
+            if args.mock or args.reserve is not None:
+                source = "mock" if args.mock else "stbl"
+                assert (f"{source}: Metal expert cache " in text) == bool(args.reserve), text
+                if args.reserve:
                     assert f"reserve {args.reserve:.17g} GiB" in text, text
             if args.tiered_kv:
                 assert not list((state / "sessions").rglob("*.state")), "session spill survived shutdown"
@@ -261,14 +274,17 @@ def chat(client, sid, messages, cap, *, streamed=False, **options):
     return text, stats
 
 
-def check_warm(fresh, count, restart_log):
+def check_warm(fresh, count, restart_log, mock=False):
     expected = count
     if restart_log is not None:
         # With --reserve each start sizes the cache from a fresh VM snapshot.
         # The manifest can outgrow the new cache, but warming must fill it.
-        capacities = re.findall(r"^stbl: Metal expert cache (\d+) slots ", restart_log, re.MULTILINE)
+        source = "mock" if mock else "stbl"
+        capacities = re.findall(rf"^{source}: Metal expert cache (\d+) slots ", restart_log, re.MULTILINE)
         assert len(capacities) == 1 and int(capacities[0]) > 0, capacities
         capacity = int(capacities[0])
+        if mock:
+            assert capacity < count, "the restart did not exercise a smaller cache"
         expected = min(count, capacity)
         assert fresh["free_cache_slots"] == capacity - expected, (capacity, count, fresh)
     assert fresh["warmed"] == expected and fresh["sessions"] == fresh["pos"] == 0, (count, expected, fresh)
@@ -339,7 +355,7 @@ def exercise(args, state, draft):
         while not fresh["warmed"] and time.monotonic() < deadline:
             time.sleep(0.1)
             fresh = client.json(STATS)
-        check_warm(fresh, len(keys), (state / "server.log").read_text() if args.reserve else None)
+        check_warm(fresh, len(keys), (state / "server.log").read_text() if args.reserve else None, args.mock)
         loaded = client.json("/slots/a?action=restore", {"filename": "first"})
         assert loaded["n_restored"] == saved["n_saved"] and loaded["n_read"] == saved["n_written"]
         replay, repeated = chat(client, "a", history, 8, **sample)
@@ -405,6 +421,8 @@ def stopped(args, root):
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock", "--timeout", str(args.timeout)]
     if args.tiered_kv:
         cmd.append("--tiered-kv")
+    if args.reserve is not None:
+        cmd.extend(["--reserve", str(args.reserve)])
     run = subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=str(root)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline, bound = time.monotonic() + args.timeout, None
     while not bound and run.poll() is None and time.monotonic() < deadline:
@@ -424,7 +442,7 @@ def main():
     mode.add_argument("--mock", action="store_true", help="use a tiny CPU stand-in for the Metal library")
     mode.add_argument("--lib", type=Path, help="the built Metal engine library")
     parser.add_argument("--ckpt", type=Path, help="local Qwen4 checkpoint for --lib")
-    parser.add_argument("--reserve", type=float, metavar="GIB", help="pass a reserve to the supplied Metal library")
+    parser.add_argument("--reserve", type=float, metavar="GIB", help="pass a reserve to the Metal server")
     parser.add_argument("--tiered-kv", action="store_true", help="four hot rows and disk-only idle sessions")
     parser.add_argument("--timeout", type=int, default=300, help="seconds for startup, socket I/O, warming and exit")
     args = parser.parse_args()
@@ -432,8 +450,8 @@ def main():
         parser.error("use a positive timeout and run Python with assertions enabled")
     if (args.mock and args.ckpt) or (args.lib and not args.ckpt):
         parser.error("pass --mock alone or --lib and --ckpt together")
-    if args.reserve is not None and (args.mock or not 0 <= args.reserve < float("inf")):
-        parser.error("--reserve needs --lib and a finite, non-negative number of GiB")
+    if args.reserve is not None and not 0 <= args.reserve < float("inf"):
+        parser.error("--reserve needs a finite, non-negative number of GiB")
     # Unwind through server() when stopped, or the child keeps running with the model loaded.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     with tempfile.TemporaryDirectory() as tmp:

@@ -23,18 +23,23 @@ The decoder reads these settings at open.
 | `STBL_METAL_KV_DIR` | Existing writable local scratch directory. Defaults to `TMPDIR` or `/tmp`. Use a filesystem with enough free space for the whole session. |
 | `STBL_METAL_KV_TRACE` | Optional path for a new diagnostic [selection trace](kv-replay.md). Use a fresh path per model open and leave this unset for timing. |
 
-Changing the hot window does not change the model's position limit, the requested
-context or the expert cache policy. A short conversation that fits in the window
+Changing the hot window leaves the model's position limit and requested context
+unchanged. A short conversation that fits in the window
 spills no K/V. Check the `KV window` line at open for the context, K/V allocation
 and whether the window covers the whole context. An older Metal library cannot
 honor an explicit window or trace request. To disable tiering, unset
 `STBL_METAL_KV_HOT` and reopen the model.
 
-If the machine still compresses memory, the expert cache is a separate
-control. On the 48 GiB M5 Pro, reducing the default for long contexts
+Use [`--reserve GIB`](README.md) to size the expert cache at startup. For example,
+`STBL_METAL_KV_HOT=32768 stblarge run Qwen/Qwen4-35B-A3B --ctx 65536 --reserve 12`
+budgets the hot window, index, shared staging and other decoder buffers before
+choosing the number of expert slots. With limits active, the slot count can
+change when you change the window. A positive `--experts` overrides these limits.
+
+On the 48 GiB M5 Pro, reducing the default for long contexts
 from 3,840 slots to 2,304 frees 6,408 MiB of buffer space. More expert
 misses can slow both prefill and decode. Use the same count for both
-arms of a KV comparison. Omit `--experts` or use zero for the default.
+arms of a KV comparison. Omit `--experts` or use zero for automatic sizing.
 The [64K measurements](results.md#optional-tiered-kv) used 1,792 slots
 with drafts on. These commands use that budget, a local checkpoint and the Python entry
 point in this checkout. Run one at a time. For `serve`, put the checkpoint
@@ -59,8 +64,9 @@ At open the decoder reserves one staging buffer, capped by the number of cold
 groups a query can reach. With this checkpoint it holds up to 4,096 four-row
 groups across eight columns, 32 MiB of BF16 rows plus 514 KiB of address maps. Main and
 draft layers reuse it after each command completes. The layer-wise prefill
-budget is separate. The host reserves a 32-bit lookup entry per possible cold
-group. A fixed K/V window bounds only part of the process footprint. File-backed
+budget is separate. The host reserves a 32-bit lookup entry per readable cold
+group and a 32-bit group ID per staging slot. A fixed K/V window bounds only
+part of the process footprint. File-backed
 pages, snapshots and temporary buffers still count toward memory pressure.
 
 The x86-64 Linux host check used the Qwen4-35B-A3B layouts with seven drafts
