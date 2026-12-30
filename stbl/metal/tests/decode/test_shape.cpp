@@ -2,6 +2,7 @@
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
 #include "metal/engine/cache_limits.h"
+#include "metal/engine/kv_policy.h"
 #include "metal/compute/validate.h"
 #include <cstring>
 #include "core/f11_format.h"
@@ -44,6 +45,54 @@ static void test_capacity() {
     assert(expert_capacity(caps, 32768, 0, 10240) == 5120);
 }
 
+static void test_kv_policy() {
+    using namespace stbl::metal;
+    using engine::kv_plan;
+    assert(!kv_plan("", "", 65536).hot);
+    assert(kv_plan("", "4", 65536).hot == 4);
+    assert(kv_plan("tiered", "0", 65536).hot == 32768);
+    assert(kv_plan("tiered", "16384", 65536).hot == 16384);
+    assert(!kv_plan("resident", "bad", 65536).hot);
+    assert(!kv_plan("auto", "4", 32768).hot);
+    assert(kv_plan("auto", "bad", 32769).hot == 32768);
+    for (const auto *mode : {"bad", "tiered", ""}) {
+        try {
+            kv_plan(mode, mode[0] == 'b' ? "4" : "6", 65536);
+            assert(false);
+        } catch (const std::invalid_argument &) {}
+    }
+
+    cache::CacheConfig cc;
+    cc.capacity = 3840;
+    cc.slot_bytes = 4374528;
+    cc.top_k = 64;
+    cache::CacheBudget b;
+    constexpr uint64_t resident = 3ull << 30, tiered = resident - 703629316, small = tiered - (320ull << 20);
+    b.headroom = 5ull << 30;
+    b.host_reserve = 2ull << 30;
+    b.available = b.headroom + b.host_reserve + resident + 3328 * cc.slot_bytes;
+    const auto decide = [&](uint32_t ctx, uint64_t device_cap = UINT64_MAX) {
+        auto p = kv_plan("auto", "", ctx);
+        engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, small);
+        p.selected_slots = b.slots_that_fit(cc, device_cap);
+        return p;
+    };
+    auto p = decide(65536);
+    assert(p.hot == 32768 && p.resident_slots == 3328 && p.selected_slots == 3488 && p.extra_slots() == 160);
+    assert(b.pending == tiered && decide(131072).hot == 32768 && decide(131073).hot == 16384);
+    b.cache_max = 3300 * cc.slot_bytes;
+    assert(decide(262144).hot == 32768 && !decide(65536).extra_slots());
+    b.cache_max = 0;
+    assert(!decide(65536, 3328 * cc.slot_bytes).extra_slots());
+    b.available = b.headroom + b.host_reserve + tiered + cc.minimum_slots() * cc.slot_bytes - 1;
+    assert(decide(65536).hot == 16384);
+    p.staging_bytes = 1000;
+    p.map_bytes = 80;
+    const uint64_t edge = b.headroom + b.host_reserve;
+    assert(!p.prefill_room(b, edge - 1, true) && !p.prefill_room(b, edge + 1079, false));
+    assert(p.prefill_room(b, edge + 1081, false) == 1 && p.prefill_room(b, edge + 1081, true) == 1081);
+}
+
 static void test_cache_budget() {
     using namespace stbl::metal;
     constexpr uint64_t gib = 1ull << 30, slot = 4374528;
@@ -71,6 +120,7 @@ static void test_cache_budget() {
     unsetenv("STBL_CACHE_RESERVE_GIB");
     unsetenv("STBL_CACHE_MAX_GIB");
     assert(!engine::read_cache_limits(16384, b));
+    assert(engine::read_cache_limits(16384, b, true) && b.headroom == 4 * gib + 16384ull * 4096);
     setenv("STBL_CACHE_RESERVE_GIB", "2", 1);
     assert(engine::read_cache_limits(16384, b));
     assert(b.headroom == 4 * gib + 16384ull * 4096 && b.host_reserve == 2 * gib);
@@ -194,6 +244,7 @@ int main(int argc, char **argv) {
     test_bindings();
     test_bf16_metadata();
     test_capacity();
+    test_kv_policy();
     test_cache_budget();
     test_retry_setting();
     CkptMeta g;

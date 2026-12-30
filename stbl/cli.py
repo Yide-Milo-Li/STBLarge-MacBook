@@ -1,8 +1,8 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
   stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think[=LEVEL]]
-                 [--hidethinking] [--verbose] [--format json]
-  stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [other serve.py options]
+                 [--hidethinking] [--verbose] [--format json] [--kv-policy resident|tiered|auto]
+  stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [--kv-policy resident|tiered|auto] [other serve.py options]
   stblarge list
   stblarge doctor [MODEL] [--json]
   stblarge convert [MODEL] [--revision REV]
@@ -863,6 +863,8 @@ def serve(argv):
         rest.extend(["--backend", a.backend])
     if a.metal_experts:
         rest.extend(["--experts", str(a.metal_experts)])
+    if a.kv_policy is not None:
+        rest.extend(["--kv-policy", a.kv_policy])
     import serve as srv
     if "-h" in rest or "--help" in rest:  # before resolve: no download, no load
         print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n\n"
@@ -1003,6 +1005,7 @@ def chat(argv):
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
     slots = backends.metal_expert_slots(a)
+    backends.apply_kv_policy(a.lib, a.kv_policy, a.backend)
     engine = run.check_lib(a.lib, a.backend)  # before a download or a conversion
     entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, experts=slots)
     backends.refuse_features(a.lib, a.backend, backends.given_features(images=a.image))

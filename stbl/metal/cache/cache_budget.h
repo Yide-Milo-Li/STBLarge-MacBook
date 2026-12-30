@@ -25,12 +25,16 @@ struct CacheBudget {
         return room;
     }
 
+    uint32_t slots_that_fit(const CacheConfig &cache, uint64_t buffer_limit) const {
+        uint64_t room = std::min(remaining(), buffer_limit);
+        if (cache_max) room = std::min(room, cache_max);
+        return cache.slot_bytes ? static_cast<uint32_t>(std::min<uint64_t>(cache.capacity, room / cache.slot_bytes)) : 0;
+    }
+
     // Limit the usual automatic capacity. A shortfall must never produce the
     // zero slot argument that asks the engine to choose its default again.
     bool limit(CacheConfig &cache, uint64_t buffer_limit, std::string &error) const {
-        uint64_t room = std::min(remaining(), buffer_limit);
-        if (cache_max) room = std::min(room, cache_max);
-        const uint64_t slots = cache.slot_bytes ? std::min<uint64_t>(cache.capacity, room / cache.slot_bytes) : 0;
+        const uint32_t slots = slots_that_fit(cache, buffer_limit);
         if (!slots || slots < cache.minimum_slots()) {
             error = "not enough memory for the expert cache: " + std::to_string(slots) +
                     " slots fit, need " + std::to_string(cache.minimum_slots()) +
@@ -40,7 +44,7 @@ struct CacheBudget {
                     std::to_string(cache_max) + ", slot " + std::to_string(cache.slot_bytes) + ")";
             return false;
         }
-        cache.capacity = static_cast<uint32_t>(slots);
+        cache.capacity = slots;
         return true;
     }
 };

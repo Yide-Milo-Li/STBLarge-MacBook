@@ -2,7 +2,7 @@
 OUT.npz holds prompt_ids, ids, logits [token][vocab], text and passes (JSON).
 
 usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec] [--reserve GIB]
-                  [--model DIR]
+                  [--model DIR] [--kv-policy resident|tiered|auto]
 The engine, the official tokenizer and the model's chat format (model_registry.py: stbl/models/<model_type>/) read the
 checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/models/DeepSeek-V4.1-Flash-1214). The
 prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
@@ -512,6 +512,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0,
                     help="a positive count fixes the expert cache size and overrides --reserve (default 0: automatic)")
+    backends.add_kv_policy(ap)
     ap.add_argument("--spec", action="store_true")
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
@@ -564,6 +565,7 @@ def main():
         ids = fmt.encode_ids(messages, "chat", tok)
 
     path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
+    backends.apply_kv_policy(path, a.kv_policy)
     lib = ctypes.CDLL(path)
     backends.metal_kv(path, lib)
     entry = backends.open_entry(path, None, lib, a.reserve, a.mode, ctx=a.ctx, experts=a.experts)

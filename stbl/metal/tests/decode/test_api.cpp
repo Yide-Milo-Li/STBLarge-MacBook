@@ -41,6 +41,8 @@
 extern "C" stbl_model *stbl_metal_open_with_limits(const char *, int, int, char *, int);
 extern "C" int stbl_metal_cache_budget(const stbl_model *, uint64_t *, size_t);
 extern "C" int stbl_metal_kv_stats(stbl_model *, uint64_t *, size_t);
+extern "C" int stbl_metal_kv_policy(const stbl_model *, uint64_t *, size_t);
+extern "C" int stbl_metal_prefill_stats(const stbl_model *, uint64_t *, int);
 extern "C" int stbl_metal_expert_io(const stbl_model *, uint64_t *, int);
 extern "C" uint32_t stbl_metal_decode_protection_limit(const stbl_model *);
 
@@ -146,6 +148,33 @@ static uint64_t test_slot_boundary(const std::string &ckpt, int context) {
     std::cout << "PASS minimum cache boundary with retention off and on\n";
     return b[1];
 }
+
+static void test_auto_headroom(const std::string &ckpt, const int *prompt, int n) {
+    setenv("STBL_METAL_KV_POLICY", "auto", 1);
+    setenv("STBL_METAL_KV_HOT", "4", 1);  // A stale fixed window must not force early spill.
+    Opened limited(ckpt, 65536, 0, true);
+    auto *m = limited.m;
+    uint64_t p[9] = {}, b[8] = {}, kv[6] = {}, spans[5] = {};
+    p[8] = 99;
+    check(stbl_metal_kv_policy(m, p, 9) == 8 && p[8] == 99 && p[0] == 2 && p[1] == 32768 && p[2],
+          "auto layout or policy ABI");
+    check(stbl_metal_cache_budget(m, b, 8) == 8 && b[5] == p[6] && p[5] == p[6] && !p[7],
+          "auto exceeded the fixed buffer cap");
+    std::vector<float> logits(stbl_vocab(m)), control(logits.size());
+    // Other programs took the remaining headroom after startup. A prefill must still work.
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "0", 1);
+    const int expected = stbl_prefill(m, prompt, n, control.data());
+    check(expected >= 0 && stbl_metal_prefill_stats(m, spans, 5) == 5 && !spans[0], "no fallback under pressure");
+    const auto state = save(m);
+    stbl_reset(m);
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+    check(stbl_prefill(m, prompt, n, logits.data()) == expected && save(m) == state &&
+          !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "pressure fallback changed output");
+    check(stbl_metal_prefill_stats(m, spans, 5) == 5 && spans[0] && spans[3] == p[6], "did not recover scratch");
+    check(!stbl_metal_kv_stats(m, kv, 6) && !kv[1] && !kv[2] && !kv[3] && !kv[5], "short auto prompt touched cold KV");
+    unsetenv("STBL_METAL_KV_POLICY");
+    std::cout << "PASS auto KV budget, pressure fallback and recovery with exact state and logits\n";
+}
 #endif
 
 static void check_retention(const std::string &ckpt, const int *prompt, int n, bool expect_cold) {
@@ -205,6 +234,7 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
         setenv("STBL_METAL_KV_HOT", "4", 1);
         check(test_slot_boundary(ckpt, n) != resident, "cache limits ignored the tiered KV layout");
         check_retention(ckpt, prompt, n, true);
+        test_auto_headroom(ckpt, prompt, n);
         return;
     }
 #endif
@@ -361,6 +391,8 @@ static void test_mtp_store(const std::string &path) {
 }
 
 int main(int argc, char **argv) try {
+    unsetenv("STBL_METAL_KV_POLICY");
+    unsetenv("STBL_METAL_KV_HOT");
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
     bool with_host = false, any_shape = false, boundary = false;
@@ -461,6 +493,7 @@ int main(int argc, char **argv) try {
           "null model guards");
     check(stbl_timing(nullptr, nullptr, 9) == 0, "stbl_timing null model");
     check(!stbl_metal_cache_budget(nullptr, nullptr, 0), "cache budget null model");
+    check(!stbl_metal_kv_policy(nullptr, nullptr, 0), "KV policy null model");
     check(!stbl_metal_expert_io(nullptr, nullptr, 0), "expert I/O null model");
     stbl_stats(nullptr, nullptr, nullptr);
     stbl_draft_stats(nullptr, nullptr, nullptr);

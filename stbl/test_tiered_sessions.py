@@ -48,21 +48,24 @@ class TieredSessions(unittest.TestCase):
         self.lib = str(self.root / serve.backends.METAL["lib"])
         Path(self.lib).write_bytes(b"stand-in")
         self.enterContext(mock.patch.object(serve, "CKPT", CKPT))
+        self.enterContext(mock.patch.dict(os.environ, STBL_METAL_KV_POLICY=""))
         self.enterContext(mock.patch.object(serve, "Tok", lambda _: fake.FakeTok()))
         self.lines = []
         self.enterContext(mock.patch.object(serve, "log", self.lines.append))
         self.first = [fake.SYS, user("A long question. " * 12)]
         self.other = [fake.SYS, user("A different conversation.")]
 
-    def engine(self, budget=0, disk=1 << 20, hot="4", metal=True, prefix=1000000, marks=False, name="state", slots=0):
-        a = SimpleNamespace(lib=self.lib, ctx=4096, state_dir=str(self.root / name), session_budget_gib=budget / serve.GiB,
+    def engine(self, budget=0, disk=1 << 20, hot="4", metal=True, prefix=1000000, marks=False, name="state", slots=0,
+               policy="", ctx=4096):
+        a = SimpleNamespace(lib=self.lib, ctx=ctx, state_dir=str(self.root / name), session_budget_gib=budget / serve.GiB,
                             session_disk_gib=disk / serve.GiB, max_prefixes=8, prefix_min=prefix, message_checkpoints=marks,
                             metal_experts=slots)
         lib = fake.FakeLib(fake.Model())
         lib.stbl_metal_kv_stats = lambda *args: 0
+        lib.stbl_metal_kv_policy = lambda *args: 0
         with mock.patch.object(ctypes, "CDLL", return_value=fake.LibProxy(lib)), \
                 mock.patch.object(serve.backends, "SYSTEM", "Darwin" if metal else "Linux"), \
-                mock.patch.dict(os.environ, {"STBL_METAL_KV_HOT": hot, "STBL_DSPARK": "1"}):
+                mock.patch.dict(os.environ, STBL_METAL_KV_HOT=hot, STBL_METAL_KV_POLICY=policy, STBL_DSPARK="1"):
             eng = serve.Engine(a)
         eng.fake, eng.model = lib, lib.M
         self.addCleanup(self.close_engine, eng)
@@ -110,8 +113,22 @@ class TieredSessions(unittest.TestCase):
             self.assertEqual(eng.save_state().nbytes, 16)
         self.assertTrue(self.engine(hot="32768").tiered_kv)
         switches = {"STBL_METAL_KV_" + k: "4" for k in ("HOT", "DIR", "TRACE", "TRACE_BEGIN", "TRACE_END")}
+        switches["STBL_METAL_KV_POLICY"] = "auto"
         self.assertEqual(session_files.fingerprint(CKPT, {}), session_files.fingerprint(CKPT, switches))
         self.assertNotEqual(session_files.fingerprint(CKPT, {}), session_files.fingerprint(CKPT, {**switches, "STBL_DSPARK": "1"}))
+
+    def test_session_policy(self):
+        for policy, hot, ctx, tiered in (("resident", "bad", 65536, False), ("auto", "4", 32768, False),
+                                        ("auto", "bad", 32769, True), ("tiered", "0", 32768, False),
+                                        ("tiered", "", 65536, True), ("tiered", "4", 4096, True)):
+            with self.subTest(policy=policy, hot=hot, ctx=ctx):
+                eng = self.engine(policy=policy, hot=hot, ctx=ctx)
+                self.assertEqual(eng.tiered_kv, tiered)
+                self.assertEqual(eng.store.tiered_kv, tiered)
+        with self.assertRaisesRegex(SystemExit, "STBL_METAL_KV_POLICY"):
+            self.engine(policy="unknown")
+        with self.assertRaisesRegex(SystemExit, "STBL_METAL_KV_HOT"):
+            self.engine(policy="tiered", hot="3")
 
     def test_old_metal_library(self):
         with mock.patch.object(serve.backends, "SYSTEM", "Darwin"):
@@ -530,10 +547,17 @@ class TieredSessions(unittest.TestCase):
             self.assertEqual((ids, stats["cached_tokens"]), (expected, control["cached_tokens"]))
 
     def test_slot_round_trip_between_windows(self):
-        for source, target in (("0", "4"), ("4", "0"), ("4", "32768")):
+        def options(mode):
+            if mode.isdecimal():
+                return dict(hot=mode, budget=0 if mode != "0" else 1 << 20)
+            return dict(policy=mode, ctx=65536, budget=1 << 20)
+
+        for source, target in (("0", "4"), ("4", "0"), ("4", "32768"), ("auto", "resident"),
+                               ("resident", "auto"), ("tiered", "auto")):
             with self.subTest(source=source, target=target):
-                a = self.engine(hot=source, budget=0 if source != "0" else 1 << 20, name="source")
-                b = self.engine(hot=target, budget=0 if target != "0" else 1 << 20, name="target")
+                a = self.engine(name="source", **options(source))
+                b = self.engine(name="target", **options(target))
+                self.assertEqual(a.fp, b.fp)
                 out, _ = ask(a, self.first)
                 expected = list(a.fake.seq)
                 base = str(self.root / f"save-{source}-{target}")

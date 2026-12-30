@@ -91,6 +91,8 @@ struct Qwen4DecoderConfig {
     bool prefetch_on_fill = false;
     KvSettings kv;
     std::shared_ptr<KvTrace> kv_trace;
+    // Charge staging to the startup budget even if no query needs it yet.
+    bool lazy_staging = false;
 
     bool tiered_kv() const { return kv.hot && kv.hot < context; }
     // The last query sees at most context - 1 committed positions. Draft extensions cannot evict more.

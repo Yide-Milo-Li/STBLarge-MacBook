@@ -22,6 +22,8 @@ from check_forward import bind
 from kv_replay import replay
 from test_layer_prefill import prefill_stats, validate_prefill
 
+KV_POLICIES = ("resident", "tiered", "auto")
+
 # Only report numerical controls that can affect this decoder. Other STBL_*
 # values can include paths or credentials for unrelated server processes.
 SWITCHES = (
@@ -86,16 +88,55 @@ def experts(lib, model):
     return dict(hits=hits.value, misses=misses.value, mtp_hits=dh.value, mtp_misses=dm.value)
 
 
-def cache_policy(lib, model, slots, reserve):
+def kv_policy(lib, model, a, opened):
+    """Check the startup decision before timing any of the prompt."""
+    get = getattr(lib, "stbl_metal_kv_policy", None)
+    if get is None:
+        require(a.kv_policy is None, "this library cannot report a KV policy")
+        return None
+    fields = ("policy", "effective_hot", "planned_staging_bytes", "resident_pending_bytes",
+              "selected_pending_bytes", "resident_slots", "selected_slots", "extra_slots")
+    get.argtypes, get.restype = [ct.c_void_p, ct.c_void_p, ct.c_size_t], ct.c_int
+    values = (ct.c_uint64 * len(fields))()
+    require(get(model, values, len(fields)) >= len(fields), "incomplete KV policy")
+    policy = dict(zip(fields, values, strict=True))
+    mode = a.kv_policy or ("tiered" if a.hot else "resident")
+    hot = policy["effective_hot"]
+    require(policy["policy"] == KV_POLICIES.index(mode), "wrong KV policy")
+    require(opened and opened["hot"] == hot, "KV statistics disagree with the selected window")
+    if mode == "auto":
+        require(hot in ((16384, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
+        require(not opened["staging_bytes"], "automatic KV staging allocated before use")
+    else:
+        expected = (a.hot or 32768) if mode == "tiered" else 0
+        require(hot == expected, "wrong fixed KV window")
+    # A final commit can spill four rows that no subsequent query can read.
+    require(bool(policy["planned_staging_bytes"]) == bool(hot and a.context > hot + 4),
+            "unexpected KV staging plan")
+    selected, resident = policy["selected_slots"], policy["resident_slots"]
+    require(selected and policy["extra_slots"] == max(0, selected - resident), "inconsistent extra slot count")
+    return policy
+
+
+def cache_policy(lib, model, slots, limited, kv):
     """Capture the policy after prefill, before a restore or reset can clear it."""
     policy = {}
     budget = getattr(lib, "stbl_metal_cache_budget", None)
-    require(not reserve or budget is not None, "this library cannot verify automatic sizing")
+    if limited or kv is not None:
+        require(budget is not None, "this library cannot verify automatic sizing")
     if budget is not None:
         budget.argtypes, budget.restype = [ct.c_void_p, ct.c_void_p, ct.c_size_t], ct.c_int
         words = (ct.c_uint64 * 8)()
         require(budget(model, words, len(words)) == len(words), "incomplete cache budget")
-        require(words[5] == slots and bool(words[0]) == bool(reserve), "unexpected cache sizing policy")
+        require(words[5] == slots and bool(words[0]) == limited, "unexpected cache sizing policy")
+        if kv is not None:
+            require(kv["selected_slots"] == slots, "KV policy disagrees with the active expert cache")
+            if limited:
+                require(kv["resident_pending_bytes"] and 0 < kv["selected_pending_bytes"] <= words[1],
+                        "inconsistent pending memory budget")
+            else:
+                require(kv["resident_slots"] == slots and not kv["resident_pending_bytes"]
+                        and not kv["selected_pending_bytes"], "unexpected unbudgeted slot comparison")
         policy["budget"] = dict(zip(("available_bytes", "pending_bytes", "headroom_bytes", "host_reserve_bytes",
                                      "slot_bytes", "slots", "minimum_slots", "cache_max_bytes"), words, strict=True))
     io = getattr(lib, "stbl_metal_expert_io", None)
@@ -168,14 +209,15 @@ def decode(lib, model, cost, first, remaining, drafts):
 
 
 def check_replay(a, report):
-    windows = [a.hot] if a.hot else [8192, 16384, 32768]
+    hot = report["hot"]
+    windows = [hot] if hot else [8192, 16384, 32768]
     with a.trace.open(encoding="ascii") as stream:
         captured = replay(stream, windows)
     report["trace_queries"] = captured["queries"]
     report["trace_range"] = captured["range"]
-    if not a.hot:
+    if not hot:
         return
-    window, actual = captured["windows"][str(a.hot)], report["kv_end"]
+    window, actual = captured["windows"][str(hot)], report["kv_end"]
     reads, live = window["total"]["misses"], actual["read_groups"]
     if a.trace_decode:
         # The last prompt tile can start at the first draft's anchor, inside the captured range.
@@ -193,6 +235,7 @@ def probe(a, prompt):
     from run import VerifyCost, apply_reserve
 
     lib = bind(a.lib)
+    require(not a.kv_policy or hasattr(lib, "stbl_metal_kv_policy"), "this library cannot report a KV policy")
     open_model = lib.stbl_open
     if a.reserve:
         open_model = getattr(lib, "stbl_metal_open_with_limits", None)
@@ -204,7 +247,7 @@ def probe(a, prompt):
         lib.stbl_metal_kv_stats.argtypes, lib.stbl_metal_kv_stats.restype = [ptr, ptr, size], num
     else:
         # An older library ignores both options and would pass for the arm that was asked for.
-        require(not a.hot and not a.trace, "this library has no tiered KV cache")
+        require(not a.kv_policy and not a.hot and not a.trace, "this library has no tiered KV cache")
     lib.stbl_draft_auto.argtypes = [ptr, num, ptr, ptr, ct.c_double, ct.c_double, ct.c_double]
     lib.stbl_draft_auto.restype = num
     for f in (lib.stbl_stats, lib.stbl_draft_stats):
@@ -212,7 +255,7 @@ def probe(a, prompt):
     error = ct.create_string_buffer(2048)
     tokens = (num * len(prompt))(*prompt)
     report = dict(input_sha256=fingerprint(prompt), prompt=len(prompt), context=a.context, decode=a.tokens,
-                  hot=a.hot, tiered=0 < a.hot < a.context, drafts=a.drafts, capacity=a.capacity,
+                  requested_kv_policy=a.kv_policy, requested_hot=a.hot, drafts=a.drafts, capacity=a.capacity,
                   layer_prefill_bytes=a.layer_prefill, reserve_gib=a.reserve, traced=bool(a.trace),
                   switches={k: os.environ[k] for k in SWITCHES if k in os.environ},
                   library_sha256=hashlib.sha256(a.lib.read_bytes()).hexdigest(),
@@ -226,6 +269,11 @@ def probe(a, prompt):
     try:
         report["open_s"] = perf_counter() - start
         report["process_open"] = process_usage()
+        report["kv_open"] = kv_words(lib, m)
+        selected = report["kv_policy"] = kv_policy(lib, m, a, report["kv_open"])
+        hot = report["hot"] = selected["effective_hot"] if selected else a.hot
+        report["tiered"] = 0 < hot < a.context
+        limited = bool(a.reserve or (a.kv_policy == "auto" and report["tiered"] and not a.capacity))
         cost = VerifyCost() if a.drafts else None
         begin = perf_counter()
         head = lib.stbl_prefill(m, tokens, len(prompt), None)
@@ -238,7 +286,7 @@ def probe(a, prompt):
         require(report["prefill"] and (not a.capacity or report["prefill"]["slots"] == a.capacity),
                 "unexpected effective slot count")
         validate_prefill(report["prefill"], len(prompt), report["prefill"]["slots"], a.layer_prefill)
-        report["cache_policy"] = cache_policy(lib, m, report["prefill"]["slots"], a.reserve)
+        report["cache_policy"] = cache_policy(lib, m, report["prefill"]["slots"], limited, selected)
         report["kv_prefill"] = kv_words(lib, m)
         report["experts_prefill"] = experts(lib, m)
         out, report["generation"] = decode(lib, m, cost, head, a.tokens, a.drafts)
@@ -248,7 +296,12 @@ def probe(a, prompt):
         report["kv_end"] = kv_words(lib, m)
         report["experts_end"] = experts(lib, m)
         kv = report["kv_end"]
-        require(not kv or kv["hot"] == a.hot, "wrong effective hot window")
+        for stats in (report["kv_open"], report["kv_prefill"], kv):
+            require(not stats or stats["hot"] == hot, "wrong effective hot window")
+            if selected is not None:
+                planned = selected["planned_staging_bytes"]
+                require(stats["staging_bytes"] in (0, planned) and
+                        (not stats["read_groups"] or stats["staging_bytes"]), "unexpected KV staging allocation")
         # A library that fills only the first six words succeeds too, and its zeros would read as free I/O.
         require(not kv or all(bool(kv[f"{op}_ns"]) == bool(a.trace and kv[f"{op}_groups"]) for op in ("read", "write")),
                 "KV store times do not match a run " + ("with" if a.trace else "without") + " a trace: rebuild the library")
@@ -279,7 +332,8 @@ def main():
     p.add_argument("--trace", type=Path, help="exclusive output for an untimed selection capture")
     p.add_argument("--trace-decode", action="store_true", help="with --trace, leave the selections of the prompt out")
     p.add_argument("--fixture", action="store_true", help="use a test build and converted synthetic checkpoint")
-    p.add_argument("--hot", type=int, default=0)
+    p.add_argument("--kv-policy", choices=KV_POLICIES, help="select a KV policy, ignoring the shell's setting")
+    p.add_argument("--hot", type=int, default=0, help="fixed window, defaults to 32768 with --kv-policy tiered")
     p.add_argument("--capacity", type=int, default=0)
     p.add_argument("--reserve", type=reserve_arg, default=0, metavar="GIB", help="size slots with extra headroom")
     p.add_argument("--drafts", type=int, choices=(0, 1), default=0)
@@ -290,6 +344,8 @@ def main():
     a = p.parse_args()
     if a.reserve and a.capacity:
         p.error("use either a fixed --capacity or a positive --reserve")
+    if a.hot and a.kv_policy in ("resident", "auto"):
+        p.error("--hot requires a fixed tiered policy")
     require(0 < a.tokens and 0 < a.prompt and a.prompt + a.tokens <= a.context <= 1 << 30, "invalid lengths")
     require(0 <= a.hot <= 1 << 30 and a.hot % 4 == 0 and 0 <= a.capacity < 1 << 31 and
             0 <= a.layer_prefill < 1 << 63, "invalid cache options")
@@ -299,10 +355,12 @@ def main():
     require(len(words) == a.prompt and all(0 <= t < 1 << 31 for t in words), "expected enough nonnegative token IDs")
     # Keep instrumentation and sizing under the probe's control. A shell's server headroom
     # would otherwise change the meaning of the same --reserve across runs.
-    for name in ("STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END",
+    for name in ("STBL_METAL_KV_POLICY", "STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END",
                  "STBL_METAL_PREFILL_TRACE_FILE", "STBL_DUMP", "STBL_DUMP_ROUTES",
                  "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_MAX_GIB"):
         os.environ.pop(name, None)
+    if a.kv_policy:
+        os.environ["STBL_METAL_KV_POLICY"] = a.kv_policy
     if a.trace:
         os.environ["STBL_METAL_KV_TRACE"] = str(a.trace)
     if a.trace_decode:

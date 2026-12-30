@@ -163,7 +163,9 @@ def exercise(a):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, STBL_DSPARK="0", STBL_NOSWAP="0"):
+    # The minimum-library case must run without any optional KV requests from the shell.
+    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, STBL_DSPARK="0", STBL_NOSWAP="0",
+                                                          STBL_METAL_KV_POLICY="", STBL_METAL_KV_HOT="", STBL_METAL_KV_TRACE=""):
         Path(root, "config.json").write_text('{"model_type":"qwen4_moe","vision_config":{},"image_token_id":1}')
         Path(root, "preprocessor_config.json").write_text("{}")
         Path(root, "tokenizer-compat").mkdir()

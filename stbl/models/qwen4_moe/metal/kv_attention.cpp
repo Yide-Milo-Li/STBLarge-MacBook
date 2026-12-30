@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <utility>
 
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
@@ -37,23 +38,41 @@ bool kv_staging_layout(const ModelShape &s, uint64_t max_cold, KvStagingLayout &
     return true;
 }
 
-bool KvAttention::prepare(const Dispatcher &d, const ModelShape &s, uint64_t max_cold, ComputeError &err) {
-    if (storage_.valid()) {
-        err = {"tiered KV", "staging already allocated"};
+bool KvAttention::prepare(const Dispatcher &d, const ModelShape &s, uint64_t max_cold, ComputeError &err, bool lazy) {
+    if (max_cold_) {
+        err = {"tiered KV", "staging already prepared"};
         return false;
     }
     KvStagingLayout layout;
     if (!kv_staging_layout(s, max_cold, layout, err)) return false;
     if (!max_cold) return true;
+    if (layout.device_bytes > d.device_caps().max_buffer_length_bytes) {
+        err = {"tiered KV", "staging exceeds maxBufferLength"};
+        return false;
+    }
+    if (!lazy && !allocate(d, max_cold, layout, err)) return false;
+    max_cold_ = max_cold;
+    layout_ = layout;
+    return true;
+}
+
+bool KvAttention::allocate(const Dispatcher &d, uint64_t max_cold, const KvStagingLayout &layout, ComputeError &err) {
     try {
-        gather_.reserve(max_cold, layout.groups);
-        if (!d.alloc_shared(layout.device_bytes, storage_, err)) return false;
+        // A failed first gather must leave no partial maps or buffer behind on retry.
+        KvGather gather;
+        DeviceBuffer storage;
+        gather.reserve(max_cold, layout.groups);
+        if (!d.alloc_shared(layout.device_bytes, storage, err)) return false;
+        if (storage.bytes() != layout.device_bytes) {
+            err = {"tiered KV", "unexpected staging allocation size"};
+            return false;
+        }
+        gather_ = std::move(gather);
+        storage_ = std::move(storage);
     } catch (const std::exception &e) {
         err = {"tiered KV", e.what()};
         return false;
     }
-    max_cold_ = max_cold;
-    groups_ = layout.groups;
     return true;
 }
 
@@ -75,10 +94,10 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
     // the closing block and MTP's extensions are always in the hot allocation.
     const uint64_t top = s.index_budget / 4;
     const uint64_t map_stride = (top + 2) * 32 * sizeof(uint32_t);
-    const uint64_t plane = groups_ * 4 * row_bytes;
+    const uint64_t plane = layout_.groups * 4 * row_bytes;
     const uint64_t bytes = 2 * plane + kForwardWidth * map_stride;
     if (!counts || width > kForwardWidth || v.position >= v.context ||
-        width > v.context - v.position || !storage_.valid() || cache.cold() > max_cold_ || bytes != storage_.bytes()) {
+        width > v.context - v.position || !max_cold_ || cache.cold() > max_cold_ || bytes != layout_.device_bytes) {
         err = {"tiered KV", "query exceeds its reserved staging area"};
         return false;
     }
@@ -120,10 +139,11 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
         err = {"tiered KV", "the state does not address this layer's hot ring"};
         return false;
     }
+    if (!storage_.valid() && !allocate(d, max_cold_, layout_, err)) return false;
     auto *storage = static_cast<uint8_t *>(storage_.contents());
     const auto *scratch = static_cast<const uint8_t *>(v.scratch.buffer->contents()) + v.scratch.offset_bytes;
     try {
-        gather_.begin(cache, v.position, groups_, storage, storage + plane);
+        gather_.begin(cache, v.position, layout_.groups, storage, storage + plane);
         for (uint32_t i = 0; i < width; ++i) {
             const auto n = counts[i];
             if (!n || n > (v.position + i) / kQsaKeyBlock + 1 || n > top + 2) {

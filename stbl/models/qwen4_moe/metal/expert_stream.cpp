@@ -202,7 +202,8 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
                         const ExpertStreamConfig &config,
                         std::unique_ptr<ExpertStream> &out,
                         std::string &error,
-                        cache::CacheBudget *budget) {
+                        cache::CacheBudget *budget,
+                        const PlanBuffers &plan) {
     out.reset();
     error.clear();
     if (!known_check(config.block_check)) {
@@ -250,6 +251,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     if (budget) {
         if (!checked_add_u64(budget->pending, exception_total, budget->pending))
             return refuse(error, "the pending memory budget overflows uint64");
+        if (plan) plan(cc, *budget);
         if (!budget->limit(cc, dispatcher.device_caps().max_buffer_length_bytes, error)) return false;
         s->config_.capacity = cc.capacity;
     }

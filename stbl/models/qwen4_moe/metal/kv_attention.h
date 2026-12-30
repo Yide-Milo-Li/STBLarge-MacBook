@@ -25,9 +25,9 @@ bool kv_staging_layout(const ModelShape &shape, uint64_t max_cold, KvStagingLayo
 // The caller waits for completion before reusing it for the next layer.
 class KvAttention {
 public:
-    // Allocate once at open, before the first token has changed the sequence.
+    // Fix the main decoder's geometry at open, even if MTP makes the first cold query.
     bool prepare(const stbl::metal::compute::Dispatcher &dispatcher, const ModelShape &shape, uint64_t max_cold,
-                 stbl::metal::compute::ComputeError &err);
+                 stbl::metal::compute::ComputeError &err, bool lazy = false);
     // Checks the view against the cache and reads the cold groups before the
     // first dispatch. False also reports a failed read or an invalid block list.
     bool encode(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
@@ -37,9 +37,11 @@ public:
     uint64_t bytes() const { return storage_.valid() ? storage_.bytes() : 0; }
 
 private:
+    bool allocate(const stbl::metal::compute::Dispatcher &dispatcher, uint64_t max_cold,
+                  const KvStagingLayout &layout, stbl::metal::compute::ComputeError &err);
     stbl::metal::compute::DeviceBuffer storage_;
     KvGather gather_;
-    uint32_t groups_ = 0;
+    KvStagingLayout layout_;
     uint64_t max_cold_ = 0;
 };
 

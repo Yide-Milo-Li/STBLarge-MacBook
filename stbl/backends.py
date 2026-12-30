@@ -329,23 +329,59 @@ def row_of(lib, name=None, system=None):
             or here[0])
 
 
-def metal_kv(path, lib, backend=None):
-    """Check explicit KV requests before an older Metal engine can silently ignore them."""
+KV_POLICIES = ("resident", "tiered", "auto")
+KV_DEFAULT_HOT = 32768  # Match kHotWindow in metal/engine/kv_policy.h when choosing the open entry and session store.
+
+
+def add_kv_policy(ap):
+    ap.add_argument("--kv-policy", choices=KV_POLICIES,
+                    help="Metal KV storage. Use resident for all rows in memory, tiered for a fixed window "
+                         f"(STBL_METAL_KV_HOT, default {KV_DEFAULT_HOT}), or auto to budget a window for contexts "
+                         f"above {KV_DEFAULT_HOT}. Overrides STBL_METAL_KV_POLICY. Without either policy, "
+                         "STBL_METAL_KV_HOT still works.")
+
+
+def apply_kv_policy(path, policy, backend=None):
+    if policy is not None:
+        if row_of(path, backend) is not METAL:
+            sys.exit("stblarge: --kv-policy is available on Metal only")
+        os.environ["STBL_METAL_KV_POLICY"] = policy
+
+
+def auto_tiered(ctx):
+    return os.environ.get("STBL_METAL_KV_POLICY") == "auto" and ctx > KV_DEFAULT_HOT
+
+
+def metal_kv(path, lib, backend=None, *, ctx=None):
+    """Check explicit KV requests before a fetch. With a context, select the matching session storage."""
+    policy = os.environ.get("STBL_METAL_KV_POLICY")
     hot = os.environ.get("STBL_METAL_KV_HOT")
-    enabled = hot not in (None, "", "0")
-    if not enabled and not os.environ.get("STBL_METAL_KV_TRACE"):
+    trace = os.environ.get("STBL_METAL_KV_TRACE")
+    if not policy and hot in (None, "", "0") and not trace:
         return False
     if row_of(path, backend) is not METAL:
         return False
-    if enabled:
+    if policy and policy not in KV_POLICIES:
+        sys.exit("STBL_METAL_KV_POLICY must be resident, tiered or auto")
+    if policy in ("resident", "auto"):
+        # Older libraries only understand HOT. An explicit resident request must disable it there too.
+        os.environ["STBL_METAL_KV_HOT"] = hot = "0"
+    elif policy == "tiered" and hot in (None, "", "0"):
+        os.environ["STBL_METAL_KV_HOT"] = hot = str(KV_DEFAULT_HOT)
+    n = 0
+    if hot not in (None, "", "0"):
         # Match kv_settings() even when Python is given more digits than int() accepts.
         digits = hot.lstrip("0")
         n = int(digits) if digits.isascii() and digits.isdecimal() and len(digits) <= 10 else 0
         if not n or n % 4 or n > 1 << 30:
             raise SystemExit("STBL_METAL_KV_HOT must be 0 or a positive multiple of 4 up to 2^30")
-    if not hasattr(lib, "stbl_metal_kv_stats"):
+    if policy in ("tiered", "auto") and not hasattr(lib, "stbl_metal_kv_policy"):
+        sys.exit(f"stbl: {path} lacks stbl_metal_kv_policy for {policy}. Rebuild with make -C stbl/metal/engine install")
+    if (n or trace or policy == "auto") and not hasattr(lib, "stbl_metal_kv_stats"):
         raise SystemExit(f"stbl: {path} lacks tiered KV and selection tracing. Rebuild with make -C stbl/metal/engine install")
-    return enabled
+    if ctx is not None and policy:
+        return auto_tiered(ctx) or 0 < n < ctx
+    return bool(n)
 
 
 class Pick:
@@ -480,6 +516,7 @@ def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, 
 
 def add_args(ap):
     """Engine options shared by run and serve."""
+    add_kv_policy(ap)
     ap.add_argument("--lib", metavar="SO", help="the engine library to load (default: the one this machine uses, stbl/backends.py)")
     ap.add_argument("--backend", metavar="NAME", help=f"the engine library of this backend ({', '.join(b['name'] for b in BACKENDS)}): "
                     "it, or a stop that says why (default: STBL_BACKEND, else the one built for this machine's device)")
@@ -577,7 +614,7 @@ def cache_gib(value):
 
 def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0, session_budget=None):
     """Choose before run and serve set their own headroom and session defaults. Metal's original stbl_open ignores
-    those variables. Only an explicit limit requests automatic sizing and needs the new entry point."""
+    those variables. Explicit limits and auto KV above the resident threshold request automatic sizing."""
     if row_of(lib, backend) is not METAL:
         return "stbl_open"
     if ctx < 1 or ctypes.c_int(ctx).value != ctx:
@@ -606,7 +643,7 @@ def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0,
         value = os.environ.get(name)
         if value and (gib(name, value) or name == "STBL_CACHE_HEADROOM_GIB"):
             requested = True  # A zero headroom replaces the engine's own, unlike a zero bound or reserve.
-    if not requested:
+    if not requested and (experts > 0 or not auto_tiered(ctx)):
         return "stbl_open"
     if experts > 0:
         print("stbl: --experts fixes the slot count, so automatic cache limits do not apply", file=sys.stderr)

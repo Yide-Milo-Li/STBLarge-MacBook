@@ -46,6 +46,23 @@ struct DecoderFaultTest {
             throw std::runtime_error("MTP did not share the main decoder's KV workspace");
         return allocated(head.layer_) + head.carry_.size() * sizeof(uint16_t);
     }
+
+    // Isolate the first gather from the allocations in the rest of a forward.
+    static bool fail_first_gather(Qwen4Decoder &d, int64_t allocation) {
+        const auto &layers = d.shape().qsa;
+        const uint32_t layer = std::find(layers.begin(), layers.end(), true) - layers.begin();
+        if (layer == layers.size() || !d.gather_kv(layer) || d.columns_) return false;
+        ComputeError err;
+        CommandBatch batch;
+        const auto view = d.qsa_view(layer);
+        if (!qsa_write_blocks(d.shape(), view, d.qsa_entries_[layer][0], err) || !d.disp_.begin_batch(batch, err))
+            throw std::runtime_error(err.format());
+        allocations_left = allocation;
+        const bool ok = d.encode_selected(layer, view, batch, err);
+        const bool hit = allocations_left < 0;
+        allocations_left = -1;
+        return hit && !ok && err.field == "tiered KV";
+    }
 };
 }  // namespace stbl::models::qwen4_moe::metal
 
@@ -261,6 +278,11 @@ void check_budget(Fixture &f) {
         for (uint32_t drafts : {0u, 1u, 7u}) {
             uint64_t budget = 0;
             require(decoder_budget_bytes(*f.device, f.shape, config, kForwardWidth, drafts, budget, why), why);
+            auto lazy = config;
+            lazy.lazy_staging = true;
+            uint64_t planned = 0;
+            require(decoder_budget_bytes(*f.device, f.shape, lazy, kForwardWidth, drafts, planned, why), why);
+            require(planned == budget, "deferred staging changed the expert budget");
             uint64_t actual = DecoderFaultTest::allocated(*d) - staged + staging + maps;
             if (drafts) {
                 reference::MtpConfig cfg;
@@ -277,6 +299,42 @@ void check_budget(Fixture &f) {
     check(kHot + 4, kHot);
     check(kHot + 5, kHot);
     check(65536, kHot);  // The selection caps both the block list and the inverse host map.
+}
+
+void check_lazy_staging(Fixture &f, const Expected &expected) {
+    auto config = f.options();
+    config.lazy_staging = true;
+    ComputeError err;
+    KvStagingLayout layout;
+    require(kv_staging_layout(f.shape, config.max_cold_groups(), layout, err), err.format());
+    MtpDecoder *head;
+    auto d = f.decoder(config, head);
+    require(!d->kv_stats()[5], "allocated deferred staging at open");
+    // Committing the first cold group writes to disk but no query has read it yet.
+    constexpr size_t first = kHot + 4;
+    feed(*d, 0, first);
+    const auto cold = save(*d);
+    load(*d, cold);
+    const auto before = d->kv_stats();
+    require(before[1] && !before[2] && !before[5], "earlier than the first gather");
+    for (int64_t i : {0, 1}) {
+        require(DecoderFaultTest::fail_first_gather(*d, i), "missed a deferred host map allocation");
+        require(d->kv_stats() == before && save(*d) == cold, "failed gather changed the cold prefix");
+    }
+    feed(*d, first, kPrefix - first);
+    require(d->kv_stats()[2] && d->kv_stats()[5] == layout.device_bytes, "first cold query did not stage its rows");
+    check_continues(*d, *head, expected, "retry after a deferred allocation failure");
+    d->restart();
+    require(!d->kv_stats()[1] && d->kv_stats()[5] == layout.device_bytes, "reset lost the shared staging allocation");
+
+    // On a fresh restore MTP can be the first reader. Its speculative rows must not enlarge the workspace.
+    d.reset();
+    d = f.decoder(config, head);
+    load(*d, expected.prefix);
+    require(!d->kv_stats()[5], "restoring cold history allocated staging");
+    check_drafts(head->draft(d->history(), kPrompt[kPrefix], nullptr), expected);
+    require(d->kv_stats()[2] && d->kv_stats()[5] == layout.device_bytes, "wrong staging size after a draft");
+    require(feed(*d, kPrefix, 1) == expected.next && save(*d) == expected.after, "main did not reuse draft staging");
 }
 
 // Fill the last context that never reads a cold group, the first that does, and one whose final commit
@@ -629,6 +687,7 @@ void check_api(const Fixture &f) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    unsetenv("STBL_METAL_KV_POLICY");
     fs::path scratch;
     int status = 1;
     try {
@@ -651,6 +710,7 @@ int main(int argc, char **argv) {
             check_trace(f, expected);
             check_uncertain(*d, *head, expected);
             d.reset();
+            check_lazy_staging(f, expected);
             check_step_memory(f, expected);
             check_api(f);
         }

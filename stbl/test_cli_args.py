@@ -89,6 +89,8 @@ def run_checks():
     check("run: the prompt after options", all(isinstance(g, argparse.Namespace) and (g.model, g.words) == forms[f] for f, g in got.items()),
           f"{ {' '.join(f): (g.model, g.words) if isinstance(g, argparse.Namespace) else g for f, g in got.items()} }")
     models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "M", "--revision", "r"): "M",
+              ("serve", "--kv-policy", "auto", "--reserve", "4", "M"): "M", ("serve", "--kv-policy=tiered"): None,
+              ("run", "--kv-policy", "resident", "M", "-p", "q"): "M",
               ("serve", "--experts", "512", "--reserve", "4", "M"): "M", ("serve", "--reserve", "4", "--ctx", "32768"): None,
               ("serve", "--mode", "agent", "--headroom", "6", "--cache-max-gib", "20", "M"): "M",
               ("serve", "--session-budget-gib", "2", "--session-disk-gib", "3", "M"): "M",

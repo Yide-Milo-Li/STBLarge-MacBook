@@ -25,7 +25,8 @@ SHA_RX = re.compile(r"[0-9a-f]{64}")
 # Storage, expert cache headroom and diagnostics do not affect state. Metal serializes the same logical keys
 # and values for every hot window and trace range.
 NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL",
-             "STBL_METAL_KV_HOT", "STBL_METAL_KV_DIR", "STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END")
+             "STBL_METAL_KV_POLICY", "STBL_METAL_KV_HOT", "STBL_METAL_KV_DIR", "STBL_METAL_KV_TRACE",
+             "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END")
 
 
 def content_id(ckpt, name):

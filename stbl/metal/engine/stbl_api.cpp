@@ -21,6 +21,8 @@
 // STBL_METAL_ROOT. STBL_METAL_PREFETCH_FILL=1 allows the next layer's
 // predicted experts to occupy free cache slots. It can increase I/O.
 //
+// STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
+// resident ignores the window. tiered uses a 32K window unless overridden.
 // STBL_METAL_KV_HOT=N keeps the attention keys and values of the last N positions in memory, a multiple
 // of four, and spills older ones to private unlinked files in STBL_METAL_KV_DIR (TMPDIR or /tmp by
 // default). The output does not change. 0, the default, and N at or above ctx keep them all resident.
@@ -44,7 +46,6 @@
 #endif
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -55,6 +56,7 @@
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/validate.h"
 #include "metal/engine/cache_limits.h"
+#include "metal/engine/kv_policy.h"
 #include "stbl.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
@@ -71,6 +73,7 @@ using namespace stbl::metal::compute;
 using namespace stbl::models::qwen4_moe::metal;
 namespace weights = stbl::metal::weights;
 using stbl::metal::engine::DraftRule;
+using stbl::metal::engine::KvPolicy;
 using stbl::metal::engine::VerifyPrice;
 
 // The seconds stbl_timing reports, in the order stbl/run.py names them. A command buffer holds
@@ -88,6 +91,9 @@ struct stbl_model {
     std::unique_ptr<ExpertStream> stream;
     std::unique_ptr<Qwen4Decoder> decoder;
     stbl::metal::cache::CacheBudget budget;
+    stbl::metal::engine::KvPlan kv_plan;
+    bool fixture = false;
+    bool warned_prefill = false;
     uint64_t prefill_limit = UINT64_MAX;
     int ctx = 0;
     int vocab = 0;
@@ -180,14 +186,10 @@ uint64_t available_memory(bool fixture) {
 #endif
 }
 
-KvSettings kv_settings() {
+KvSettings kv_settings(uint32_t hot) {
     KvSettings kv;
-    const char *value = getenv("STBL_METAL_KV_HOT");
-    if (!value || !*value || !strcmp(value, "0")) return kv;
-    const auto *end = value + strlen(value);
-    const auto result = std::from_chars(value, end, kv.hot);
-    if (result.ec != std::errc{} || result.ptr != end || !kv.hot || kv.hot % 4 || kv.hot > (1u << 30))
-        throw std::invalid_argument("STBL_METAL_KV_HOT must be 0 or a multiple of four up to 2^30");
+    if (!hot) return kv;
+    kv.hot = hot;
     const char *dir = getenv("STBL_METAL_KV_DIR");
     if (!dir || !*dir) dir = getenv("TMPDIR");
     // The first eviction opens it, perhaps after the caller has changed directories.
@@ -199,11 +201,27 @@ KvSettings kv_settings() {
     return kv;
 }
 
+void check_kv_disk(const ModelShape &s, const Qwen4DecoderConfig &config, bool drafts) {
+    if (!config.tiered_kv()) return;
+    const uint64_t groups = (config.context - config.kv.hot) / 4;
+    const auto layers = std::count(s.qsa.begin(), s.qsa.end(), true) + drafts;
+    const uint64_t bytes = groups * (16ull * s.kv_heads * s.head_dim + sizeof(uint32_t)) * layers;
+    struct statvfs fs;
+    if (statvfs(config.kv.directory.c_str(), &fs) || !fs.f_frsize ||
+        (bytes && fs.f_bavail < (bytes - 1) / fs.f_frsize + 1))
+        throw std::runtime_error("STBL_METAL_KV_DIR lacks space for the requested context");
+}
+
 void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool with_limits) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
     if (ctx < 1) throw std::runtime_error("bad context");
-    const bool limited = with_limits && expert_slots <= 0 && stbl::metal::engine::read_cache_limits(ctx, m->budget);
-    const auto kv = kv_settings();
+    const char *policy = getenv("STBL_METAL_KV_POLICY"), *hot = getenv("STBL_METAL_KV_HOT");
+    auto &plan = m->kv_plan;
+    plan = stbl::metal::engine::kv_plan(policy ? policy : "", hot ? hot : "", ctx);
+    const bool adaptive = plan.policy == KvPolicy::Auto && plan.hot;
+    const bool limited = expert_slots <= 0 && (with_limits || adaptive) &&
+                         stbl::metal::engine::read_cache_limits(ctx, m->budget, adaptive);
+    const auto kv = kv_settings(plan.hot);
     const char *fill = getenv("STBL_METAL_PREFETCH_FILL");
     if (fill && *fill && strcmp(fill, "0") && strcmp(fill, "1"))
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
@@ -244,12 +262,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
 
     weights::Error werr;
     DecodeWeights staged;
-    bool fixture = false;
 #ifdef STBL_DECODE_FIXTURE
     // A host test's small model: the shape of its config.json instead of the pinned one.
     const char *any = getenv("STBL_METAL_ANY_SHAPE");
-    fixture = any && any[0] && any[0] != '0';
+    m->fixture = any && any[0] && any[0] != '0';
 #endif
+    const bool fixture = m->fixture;
     const weights::ExpectedSpec spec = fixture ? weights::qwen4_moe_registry_spec() : weights::qwen4_moe_production_spec();
     if (!weights::WeightStore::open(ckpt, weights::StorePaths{ckpt + ".f11", ckpt + ".f11res"}, spec, m->store, werr)) {
         throw std::runtime_error("the weight store of " + ckpt + ": " + werr.format());
@@ -275,15 +293,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("staging the weights: " + err.format());
     }
     const ModelShape &s = staged.shape;
-    if (kv.hot && static_cast<uint32_t>(ctx) > kv.hot) {
-        const uint64_t groups = (static_cast<uint32_t>(ctx) - kv.hot) / 4;
-        const auto layers = std::count(s.qsa.begin(), s.qsa.end(), true) + drafts;
-        const uint64_t bytes = groups * (16ull * s.kv_heads * s.head_dim + sizeof(uint32_t)) * layers;
-        struct statvfs fs;
-        if (statvfs(kv.directory.c_str(), &fs) || !fs.f_frsize ||
-            (bytes && fs.f_bavail < (bytes - 1) / fs.f_frsize + 1))
-            throw std::runtime_error("STBL_METAL_KV_DIR lacks space for the requested context");
-    }
     m->ctx = ctx;
     m->vocab = static_cast<int>(s.vocab);
 
@@ -299,6 +308,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     Qwen4DecoderConfig config;
     config.context = static_cast<uint64_t>(ctx);
     config.kv = kv;
+    config.lazy_staging = adaptive;
     config.prefetch_on_fill = prefetch_on_fill;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
@@ -312,21 +322,45 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
     if (limited) {
-        // CUDA measures after allocating KV. Here KV, workspace and draft buffers
-        // come after the cache, and an untouched KV page need not count as resident.
-        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
-        auto &b = m->budget;
-        if (!decoder_budget_bytes(*m->disp, s, config, stream_config.forward_width, depth, b.pending, why))
-            throw std::runtime_error("the decoder memory budget: " + why);
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
         m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 : layer_prefill_max_bytes(s, stream_config.shape, ctx);
-        if (!checked_add_u64(b.pending, m->prefill_limit, b.pending))
-            throw std::runtime_error("the layer prefill memory budget overflows uint64");
-        b.available = available_memory(fixture);
+        m->budget.pending = m->prefill_limit;
+        m->budget.available = available_memory(fixture);
+    } else {
+        check_kv_disk(s, config, drafts);
     }
-    if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why, limited ? &m->budget : nullptr))
+    const auto plan_buffers = [&](const stbl::metal::cache::CacheConfig &cc, stbl::metal::cache::CacheBudget &b) {
+        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
+        const auto pending = [&](uint32_t window) {
+            auto candidate = config;
+            candidate.kv.hot = window;
+            uint64_t bytes;
+            if (!decoder_budget_bytes(*m->disp, s, candidate, stream_config.forward_width, depth, bytes, why))
+                throw std::runtime_error("the decoder memory budget: " + why);
+            if (!checked_add_u64(bytes, b.pending, bytes))
+                throw std::runtime_error("the decoder memory budget overflows uint64");
+            return bytes;
+        };
+        const uint64_t resident = pending(0);
+        const uint64_t selected = config.tiered_kv() ? pending(plan.hot) : resident;
+        const uint64_t smaller = adaptive ? pending(stbl::metal::engine::kSmallWindow) : 0;
+        stbl::metal::engine::choose_kv_window(plan, ctx, cc, m->disp->device_caps().max_buffer_length_bytes,
+                                             b, resident, selected, smaller);
+        config.kv.hot = plan.hot;
+        check_kv_disk(s, config, drafts);
+    };
+    if (!ExpertStream::open(*m->disp, *m->store, stream_config, m->stream, why, limited ? &m->budget : nullptr,
+                            plan_buffers))
         throw std::runtime_error("the expert cache: " + why);
     const uint32_t capacity = m->stream->config().capacity;
+    plan.selected_slots = capacity;
+    if (!limited) plan.resident_slots = capacity;
+    if (config.tiered_kv()) {
+        KvStagingLayout layout;
+        if (!kv_staging_layout(s, config.max_cold_groups(), layout, err)) throw std::runtime_error(err.format());
+        plan.staging_bytes = layout.device_bytes;
+        plan.map_bytes = layout.host_bytes;
+    }
     if (limited) {
         auto &b = m->budget;
         // Charge optional history only after sizing the cache. At an exact
@@ -384,11 +418,15 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
     const char *routes = getenv("STBL_DUMP_ROUTES");
     if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
-    if (kv.hot) {
+    if (plan.hot) {
         const auto stats = m->decoder->kv_stats();
         fprintf(stderr, "stbl: KV window %u tokens, ctx %d, %.2f MiB keys and values, %.2f MiB staging, %s\n",
-                kv.hot, ctx, stats[4] / 1048576.0, stats[5] / 1048576.0,
-                kv.hot < static_cast<uint32_t>(ctx) ? "tiered" : "fully resident");
+                plan.hot, ctx, stats[4] / 1048576.0, stats[5] / 1048576.0,
+                config.tiered_kv() ? "tiered" : "fully resident");
+    }
+    if (adaptive) {
+        fprintf(stderr, "stbl: automatic KV, %.2f MiB planned staging, %u expert slots (%u with resident KV, +%u)\n",
+                plan.staging_bytes / 1048576.0, capacity, plan.resident_slots, plan.extra_slots());
     }
 }
 
@@ -424,6 +462,25 @@ void write_dumps(stbl_model *m, uint32_t column) {
 
 // The output arrays cover the last `rows` positions. A prompt needs only its last prediction.
 enum class Feed { Step, Verify, Prefill };
+
+uint64_t prefill_budget(stbl_model *m) {
+    const auto limit = std::min(m->prefill_limit, layer_prefill_budget());
+    const auto &plan = m->kv_plan;
+    if (!limit || plan.policy != KvPolicy::Auto || !plan.hot || !m->budget.available) return limit;
+    uint64_t room = 0;
+    try {
+        room = plan.prefill_room(m->budget, available_memory(m->fixture), m->decoder->kv_stats()[5] != 0);
+    } catch (const std::runtime_error &) {
+        // The bounded chunked path still works if a later VM sample cannot be obtained.
+    }
+    if (room < limit && !m->warned_prefill) {
+        fprintf(stderr, "stbl: automatic KV, limited VM headroom, reducing the prefill scratch limit from %llu to %llu bytes\n",
+                static_cast<unsigned long long>(limit), static_cast<unsigned long long>(room));
+        m->warned_prefill = true;
+    }
+    return std::min(limit, room);
+}
+
 void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
     const int rows = feed == Feed::Prefill ? 1 : n;
     if (!m->decoder) throw std::runtime_error("the model is not open");
@@ -434,7 +491,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
     const auto budget = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
-                            ? std::min(m->prefill_limit, layer_prefill_budget()) : 0;
+                            ? prefill_budget(m) : 0;
     if (m->decoder->config().kv_trace)
         m->decoder->trace_feed(feed == Feed::Prefill ? "prefill" : feed == Feed::Verify ? "verify" : "main");
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
@@ -603,7 +660,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
 }
 
 // Older clients set CUDA's implicit 15 GiB server budget even on Metal.
-// Only a caller that explicitly asks for limits selects this entry point.
+// Long-context auto also opts into sizing when called through stbl_open.
 stbl_model *stbl_metal_open_with_limits(const char *path, int ctx, int expert_slots, char *err, int errlen) {
     return open_library(path, ctx, expert_slots, err, errlen, true);
 }
@@ -614,6 +671,18 @@ int stbl_metal_cache_budget(const stbl_model *m, uint64_t *out, size_t n) {
     const auto &cc = m->stream->cache().config();
     const uint64_t values[] = {b.available, b.pending, b.headroom, b.host_reserve, cc.slot_bytes,
                                cc.capacity, cc.minimum_slots(), b.cache_max};
+    constexpr size_t count = sizeof values / sizeof values[0];
+    if (out) std::copy_n(values, std::min(n, count), out);
+    return count;
+}
+
+// The resident comparison uses the same startup snapshot, before optional retention history.
+// Unbudgeted opens report zero pending bytes and no increase over the requested capacity.
+int stbl_metal_kv_policy(const stbl_model *m, uint64_t *out, size_t n) {
+    if (!m || !m->stream) return 0;
+    const auto &p = m->kv_plan;
+    const uint64_t values[] = {static_cast<uint64_t>(p.policy), p.hot, p.staging_bytes, p.resident_pending,
+                               p.selected_pending, p.resident_slots, p.selected_slots, p.extra_slots()};
     constexpr size_t count = sizeof values / sizeof values[0];
     if (out) std::copy_n(values, std::min(n, count), out);
     return count;

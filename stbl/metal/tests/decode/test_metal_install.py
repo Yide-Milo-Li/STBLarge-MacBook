@@ -179,7 +179,7 @@ class MetalInstall(unittest.TestCase):
         class Reached(Exception):
             pass
 
-        def client(name, *args):
+        def client(name, *args, capture_kv=False):
             """The STBL_CACHE_* variables where the client goes on past its preflight, else its stop."""
             argv = ["run.py", str(self.root / "out.npz"), "--prompt", "hi", "--model", str(self.ckpt), *args]
             call = {"run": lambda: cli.chat([str(self.ckpt), "-p", "hi", *args]),
@@ -191,6 +191,8 @@ class MetalInstall(unittest.TestCase):
                 try:
                     call()
                 except Reached:
+                    if capture_kv:
+                        return os.environ.get("STBL_METAL_KV_POLICY"), os.environ.get("STBL_METAL_KV_HOT")
                     return {k: v for k, v in os.environ.items() if k.startswith("STBL_CACHE_")}
                 except SystemExit as e:
                     return str(e.code)
@@ -253,6 +255,22 @@ class MetalInstall(unittest.TestCase):
             self.assertEqual(client("serve", "--session-budget-gib", "3"),
                              {"STBL_CACHE_HEADROOM_GIB": "15.0", "STBL_CACHE_RESERVE_GIB": "3.0"})
 
+            for name in ("run", "serve", "run.py"):
+                with self.subTest(client=name), patch.dict(os.environ, STBL_METAL_KV_POLICY="bad", STBL_METAL_KV_HOT="4"):
+                    self.assertIn("STBL_METAL_KV_POLICY", client(name))
+                    self.assertEqual(client(name, "--kv-policy", "resident", capture_kv=True), ("resident", "0"))
+                    self.assertEqual(client(name, "--kv-policy", "tiered", capture_kv=True), ("tiered", "4"))
+                    self.assertEqual(client(name, "--kv-policy", "auto", "--ctx", "32768", capture_kv=True), ("auto", "0"))
+                    self.assertIn("lacks stbl_metal_open_with_limits", client(name, "--kv-policy", "auto", "--ctx", "32769"))
+                    self.assertIsInstance(client(name, "--kv-policy", "auto", "--ctx", "65536", "--experts", "512"), dict)
+                self.assertEqual(client(name, "--kv-policy", "tiered", capture_kv=True), ("tiered", "32768"))
+            del lib.stbl_metal_kv_policy
+            for name in ("run", "serve", "run.py", "bench_suite.py"):
+                with self.subTest(client=name), patch.dict(os.environ, STBL_METAL_KV_POLICY="auto"):
+                    self.assertIn("lacks stbl_metal_kv_policy", client(name))
+                if name != "bench_suite.py":
+                    self.assertIn("lacks stbl_metal_kv_policy", client(name, "--kv-policy", "tiered", "--experts", "512"))
+
             lib.stbl_metal_open_with_limits = MagicMock(side_effect=Reached)
             del lib.stbl_metal_kv_stats
             with patch.dict(os.environ, STBL_METAL_KV_HOT="4"):
@@ -281,6 +299,8 @@ class MetalInstall(unittest.TestCase):
 
             self.cuda.touch()
             with patch.object(backends, "SYSTEM", "Linux"):
+                for name in ("run", "serve", "run.py"):
+                    self.assertIn("--kv-policy is available on Metal only", client(name, "--kv-policy", "auto"))
                 for name in ("run", "serve"):
                     self.assertIn("--experts", client(name, "--experts", "2304"))
                 for name, args, _ in features:
@@ -369,6 +389,9 @@ class MetalInstall(unittest.TestCase):
                 patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None):
             server.return_value.serve_forever = serve_forever
             for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "32768"], "not applied on Metal"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536"], "10.75 GiB"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--mode", "agent"], "10.75 GiB"),
                                           ("Linux", [], "10.75 GiB"), ("Linux", ["--reserve", "2"], "2 GiB")):

@@ -8,12 +8,59 @@ can increase both prefill time and the pause between tokens. The default stays r
 ## Run
 
 Build the library from this checkout as in [the Metal instructions](README.md).
-For example, keep the last 32,768 positions when opening a context of 65,536.
+The default keeps all KV rows resident. To opt into automatic sizing, run one
+of these commands on a Mac.
+
+```sh
+stblarge run Qwen/Qwen4-35B-A3B --ctx 65536 --kv-policy auto --reserve 12
+stblarge serve Qwen/Qwen4-35B-A3B --ctx 65536 --kv-policy auto --reserve 12
+```
+
+| `--kv-policy` | Behavior |
+| --- | --- |
+| `resident` | Keep all rows in memory. Ignore an inherited hot window. |
+| `tiered` | Keep 32,768 recent positions or use a positive `STBL_METAL_KV_HOT` value. |
+| `auto` | Use the resident path through a context of 32,768. For larger contexts, plan the window and expert slots together. Ignore an inherited hot window. |
+
+The CLI overrides `STBL_METAL_KV_POLICY`. Leaving both unset preserves the
+original controls. For example, these commands select a fixed window.
 
 ```sh
 STBL_METAL_KV_HOT=32768 stblarge run Qwen/Qwen4-35B-A3B --ctx 65536
 STBL_METAL_KV_HOT=32768 stblarge serve Qwen/Qwen4-35B-A3B --ctx 65536
 ```
+
+## How automatic sizing works
+
+At open, the context limit determines the allocation. For a larger context
+the initial target is 32,768 hot positions. The engine prices resident and
+windowed layouts using one VM snapshot after staging the weights. It includes
+the full cost of future gather buffers, the draft layer if enabled and the
+prefill workspace. A slot consumes a whole block in the expert buffer.
+The startup line reports the actual slot count and how many would fit with
+resident KV under the same limits. This comparison is an estimate, not a
+second model load.
+
+Above 131,072 positions the planner can choose a 16,384-position window if
+it frees additional slots. At shorter lengths it uses this fallback only
+if the larger window would miss the minimum slot count. Automatic sizing
+respects the device ceiling and cache limits. A positive `--experts` fixes
+the slot count, so no savings are converted into extra slots. Neither the
+slot pool nor the ring changes size during a live sequence.
+
+Actual committed tokens determine when data moves. The engine appends
+complete groups of four older positions as they leave the window. Short
+prompts in a large context use the resident attention path. In auto mode
+the first attention query with a cold prefix allocates the shared staging
+buffer, which later turns can reuse. Before each budgeted layer-prefill
+call the engine rechecks available memory. If headroom has shrunk, it
+reduces optional scratch or falls back to chunked prefill and logs a
+warning. This cannot guarantee that macOS will avoid compression or swap.
+
+The 16K fallback and contexts beyond 64K are experimental. The allocation
+policy does not extend the model's trained context limit.
+
+## Environment controls
 
 The decoder reads these settings at open.
 
@@ -60,7 +107,7 @@ keeps the full pooled index, one 256-byte entry per four positions per layer.
 Index scores and token history also grow with context. GDN and the n-gram ring
 stay resident.
 
-At open the decoder reserves one staging buffer, capped by the number of cold
+At open the decoder budgets one staging buffer, capped by the number of cold
 groups a query can reach. With this checkpoint it holds up to 4,096 four-row
 groups across eight columns, 32 MiB of BF16 rows plus 514 KiB of address maps. Main and
 draft layers reuse it after each command completes. The layer-wise prefill
@@ -178,6 +225,12 @@ For a fixed-length engine probe use the same training IDs, context, slot count
 and draft mode in separate processes with `--hot 0` and the candidate window.
 The probe's `--capacity` sets the expert count that the clients call `--experts`.
 To test automatic sizing, replace `--capacity 2304` with `--reserve 12`.
+For the adaptive policy, replace `--hot "$hot"` with `--kv-policy auto`.
+Use a context larger than 32,768 and a prompt that crosses the chosen
+window to exercise cold reads. `kv_policy` reports the chosen window,
+planned device staging, the two required memory estimates before optional
+retention, the resident and selected slot counts, and extra whole slots.
+`kv_open`, `kv_prefill` and `kv_end` report actual allocations and traffic.
 The probe clears inherited `STBL_CACHE_*` limits so the reserve adds to the
 engine's default headroom. On builds with cache counters, `cache_policy`
 reports the budget, the retention target, gaps at handoff and protected

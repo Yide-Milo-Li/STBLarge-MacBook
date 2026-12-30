@@ -1,6 +1,7 @@
 """STBLarge persistent server: the model and its expert cache stay loaded across requests.
 
 usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
+                [--kv-policy resident|tiered|auto]
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--backend NAME] [--model DIR]
                 [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY] [--parallel N] [--max-queue N]
 
@@ -1075,7 +1076,7 @@ class Engine:
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
         vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
-        self.tiered_kv = backends.metal_kv(a.lib, lib, getattr(a, "backend", None))
+        self.tiered_kv = backends.metal_kv(a.lib, lib, getattr(a, "backend", None), ctx=a.ctx)
         V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
         entry = getattr(a, "open_entry", "stbl_open")
         sig = {entry: ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
@@ -3964,6 +3965,7 @@ def main(prepare=None):
     Handler.slot_dir, Handler.dev_mode = a.slot_save_path, a.server_dev_mode
     a.lib = backends.choose(a.lib, a.backend, a.model)
     slots = backends.metal_expert_slots(a)
+    backends.apply_kv_policy(a.lib, a.kv_policy, a.backend)
     engine = run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
     a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, experts=slots,
                                        session_budget=a.session_budget_gib)

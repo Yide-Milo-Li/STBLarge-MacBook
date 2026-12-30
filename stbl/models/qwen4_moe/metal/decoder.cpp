@@ -210,7 +210,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     r->routes_.resize(r->layers_ * stream.config().forward_width);
     r->qsa_entries_.resize(r->layers_);
     r->bind_kv();
-    if (r->kv_attention_ && !r->kv_attention_->prepare(dispatcher, s, config.max_cold_groups(), cerr))
+    if (r->kv_attention_ && !r->kv_attention_->prepare(dispatcher, s, config.max_cold_groups(), cerr, config.lazy_staging))
         return refuse(error, "the tiered KV workspace: " + cerr.format());
     if (config.kv_trace) {
         config.kv_trace->event("shape", 4ull * s.kv_heads * s.head_dim, s.index_budget / 4);

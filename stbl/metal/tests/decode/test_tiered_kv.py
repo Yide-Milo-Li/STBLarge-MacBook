@@ -171,6 +171,7 @@ def opened(a, hot, depth, context):
                         STBL_MTP_DRAFTS=str(depth or 1), STBL_DUMP="", STBL_DUMP_ROUTES="",
                         STBL_METAL_LAYER_PREFILL="0", STBL_METAL_LAYER_PREFILL_BYTES="",
                         STBL_METAL_PREFILL_PIPELINE="0", STBL_METAL_PREFILL_BATCH_SWIGLU="0"):
+            os.environ.pop("STBL_METAL_KV_POLICY", None)
             if hot is None:
                 os.environ.pop("STBL_METAL_KV_HOT", None)
             else:

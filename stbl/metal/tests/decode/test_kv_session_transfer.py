@@ -131,6 +131,7 @@ def main():
         tok = SimpleNamespace(eos_token_id=1, eos_ids={1})
         with patch.dict(os.environ, env), patch.object(serve, "CKPT", str(a.ckpt.resolve())), \
                 patch.object(serve, "Tok", return_value=tok), patch.object(serve.backends, "SYSTEM", "Darwin"):
+            os.environ.pop("STBL_METAL_KV_POLICY", None)
             engine = serve.Engine(options)
             try:
                 check(engine, ids, str(Path(root) / "named"))

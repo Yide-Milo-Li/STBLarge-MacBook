@@ -108,6 +108,10 @@ will keep that much memory free. Other applications and temporary allocations ca
 
 ## Options
 
+Use `--kv-policy auto` with `run` or `serve` to budget KV and expert slots together above a 32K context.
+The default keeps all rows resident. Use `--kv-policy tiered` for a fixed window or `--kv-policy resident`
+to ignore an inherited window.
+
 The experimental [tiered KV cache](tiered-kv.md) keeps recent BF16 rows in memory and reads selected older rows from
 a private file. `STBL_METAL_KV_HOT` sets the window in tokens. Leave it unset for the resident cache.
 

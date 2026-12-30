@@ -8,6 +8,7 @@ test-kv-host: $(BUILD)/test_kv_store $(BUILD)/test_kv_cache $(BUILD)/test_kv_tra
 	$(BUILD)/test_kv_cache
 	$(BUILD)/test_kv_selection
 	python3 -B $(TEST)/test_kv_replay.py "$(BUILD)/test_kv_trace"
+	python3 -B $(TEST)/test_kv_probe.py
 
 test-kv-sanitize: $(BUILD)/san_kv_store $(BUILD)/san_kv_cache $(BUILD)/san_kv_selection
 	$(BUILD)/san_kv_store
