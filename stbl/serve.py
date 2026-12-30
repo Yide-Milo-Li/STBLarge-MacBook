@@ -3316,8 +3316,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self.worked:
                     sess = eng.session(sid, bool(req.get("new")))
                     eng.switch_to(sess)
-                if goes_on and not (self.worked and len(sess.pending) < len(sess.hist)):
-                    if self.worked:  # no engine state survived the load, and raw IDs cannot replace a lost prefix
+                # A stopped prefill or a lost tiered spill can leave all of hist pending for replay.
+                if goes_on and not (self.worked and sess.hist):
+                    if self.worked:
                         eng.drop(sid)
                     return self.fail(404, f"no conversation {sid!r} with an engine state to go on from: send its ids from the start, with \"new\": true")
                 out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))

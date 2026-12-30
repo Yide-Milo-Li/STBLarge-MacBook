@@ -327,6 +327,33 @@ class TieredSessions(unittest.TestCase):
                 self.assertEqual(eng.fake.prefills[-1], before + [1011, 1012])
                 self.assertEqual(eng.fake.seq + sess.pending, list(sess.hist))
 
+    def test_raw_http_turn_replays_complete_pending_history(self):
+        for hot in ("0", "4"):
+            eng = self.engine(hot=hot, name="http-" + hot)
+            with self.subTest(hot=hot), mock.patch.object(serve.Handler, "dev_mode", True), \
+                    mock.patch.object(serve.Handler, "eng", eng, create=True):
+                if hot == "0":
+                    # A disconnect before the first prefill piece leaves the whole prompt pending.
+                    ask(eng, self.first, alive=lambda: False)
+                    self.assertEqual(list(eng.cur.hist), eng.cur.pending)
+                else:
+                    ask(eng, self.first)
+                    eng.park()
+                    os.truncate(eng.store.get("a").disk[0], 1)
+                prefix = list(eng.store.get("a").hist)
+                self.assertTrue(prefix)
+                http = fake.Http(eng)
+                try:
+                    extra = [1011, 1012]
+                    status, reply = http.post("/v1/stbl/turn", {"conversation_id": "a", "ids": extra, "max_tokens": 5})
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(reply["stats"]["cached_tokens"], 0)
+                    self.assertEqual(eng.fake.prefills[-1], prefix + extra)
+                    self.assertEqual(eng.fake.seq + eng.cur.pending, list(eng.cur.hist))
+                finally:
+                    http.close()
+                    http.httpd.server_close()
+
     def test_load_starts_without_the_parked_sequence(self):
         # Its cold rows would need the scratch space of a second context.
         eng = self.engine()
@@ -481,6 +508,26 @@ class TieredSessions(unittest.TestCase):
                     self.assertFalse(restored.hist)
                 ids, stats = ask(other, edited, "copy")
                 self.assertEqual((ids, stats["how"]), (expected, "resumed at checkpoint"))
+
+    def test_no_spill_prefers_full_state_when_it_fits_alone(self):
+        eng = self.engine()
+        base = str(self.root / "state-first")
+        out, _ = ask(eng, self.first)
+        session_files.save(eng, eng.cur, base, {})
+        n, m = eng.lib.stbl_state_size(eng.m), eng.cur.ckpt_disk[1]
+        self.assertGreater(n, m)
+        messages = self.first + [fake.answer(eng, out), user("Continue?")]
+        expected, control = ask(eng, messages)
+        other = self.engine(budget=n, disk=0, name="state-only")
+        with mock.patch.object(other, "mem_left", return_value=None):
+            _, restored, note = session_files.load(other, base, serve.Session, "copy")
+            self.assertIn("checkpoint left out", note)
+            self.assertEqual(other.stored_bytes(), n)
+            self.assertIsNotNone(restored.state)
+            self.assertIsNone(restored.ckpt)
+            session_files.save(other, restored, str(self.root / "resaved"), {})
+            ids, stats = ask(other, messages, "copy")
+            self.assertEqual((ids, stats["cached_tokens"]), (expected, control["cached_tokens"]))
 
     def test_slot_round_trip_between_windows(self):
         for source, target in (("0", "4"), ("4", "0"), ("4", "32768")):

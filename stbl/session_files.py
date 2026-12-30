@@ -448,8 +448,8 @@ def restore_tiered(eng, sess, path, ses, ck, size, note):
     with open(path, "rb") as f:
         if os.fstat(f.fileno()).st_size != size:
             raise ValueError(wrong_size)
-        # With no spill, retain the shorter checkpoint when both images cannot fit, as in a resident restore.
-        only_ckpt = ck and not spill and ck["state_bytes"] <= room < size
+        # Prefer the full state. A checkpoint alone requires replaying the last answer.
+        only_ckpt = ck and not spill and ck["state_bytes"] <= room < ses["state_bytes"]
         if only_ckpt:
             if "state_sha256" in ses and sha256_in(path, ses["state_bytes"]) != ses["state_sha256"]:
                 raise ValueError(bad_sum)
@@ -473,7 +473,8 @@ def restore_tiered(eng, sess, path, ses, ck, size, note):
 def load(eng, base, Session, sid):
     """(record, session or None, why not): the saved record; with its state readable by this engine, a Session `sid` holding it and
     its checkpoint (put in eng's store: the conversation goes on from there). A checkpoint that cannot be read is left out (why:
-    what is missing). When the two do not fit in the memory free now, the checkpoint alone is read: the smaller one, and one that
+    what is missing). Tiered restores prefer the full state when only one image fits. When a resident restore has too little
+    free memory for both, the checkpoint alone is read: the smaller one, and one that
     every next prompt that keeps the history starts with, where the whole state can turn out to be of no use; the last answer is
     then prefilled again. OSError / ValueError when there is no such save or it is not one, TypeError, KeyError and the like
     (serve.SHAPE_ERRORS) when a part of its record is missing or of another type."""

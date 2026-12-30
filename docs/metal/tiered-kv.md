@@ -123,7 +123,10 @@ large for the remaining memory budget can go directly to a preallocated file.
 For example, add `--session-budget-gib 0 --session-disk-gib 8` to `serve`
 to allow 8 GiB of file-backed idle states and no RAM budget for them. A
 [long session](results.md#restoring-a-saved-session) needed 1.34 GiB
-for the state alone. Import can temporarily require a second copy.
+for the state alone. A chat save can also contain a prompt checkpoint with
+its own checksum. Import can temporarily require a second copy. Without
+disk spill, a tiered restore keeps the full state if it fits by itself.
+If only the checkpoint fits, the next turn prefills the last answer again.
 With disk spill disabled or out of space, the server can drop an idle session.
 Keep the conversation history so it can be sent again. Explicit slot saves need
 space in the chosen save directory, including space for the old and new files
