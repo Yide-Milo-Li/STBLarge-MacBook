@@ -25,9 +25,10 @@ The scheduler:
   - of the prefills waiting, the one with the fewest tokens left goes first (SGLang's shortest-prefill-first), so a short prompt
     does not wait for the rest of a long one. A later request's chunks go before an earlier one's at most PASSES times in a row:
     then the earliest request passed over so often has its chunk. A request reads its prompt in several calls (the session's state,
-    the history, the generation prompt), a moment apart: another's chunk waits up to GAP_S for the next of them, and the rounds of those that
-    decode go on meanwhile. A prompt read a few tokens a call (echo with logprobs): each such forward counts as a chunk before
-    every prefill waiting;
+    the history, the generation prompt), a moment apart: another's chunk waits up to GAP_S for the next of them. The rounds of
+    those that decode go on meanwhile, but not between every two of the calls, which would hold up every prompt still to be read: a
+    round starts when BRIEF_S has gone by without the next one, or GAP_S in all. A prompt read a few tokens a call (echo with
+    logprobs): each such forward counts as a chunk before every prefill waiting, and a round follows it at once;
   - a request whose call finds the engine free and no other request decoding (or that is in its own single round) makes the call
     from its own thread, under the scheduler's lock: no hand-over to the scheduler thread. A prefill: only when no other needs the engine.
 Statistics: the response's stbl.conc and the log line (slot, seconds queued, first token, rounds single / batched and their tokens).
@@ -48,6 +49,7 @@ from run import VerifyCost
 
 PASSES = 4  # the chunks of later requests that go before an earlier request's next one, at most
 GAP_S = 0.02  # the time a request has between two calls of its prompt before another's chunk runs, seconds
+BRIEF_S = 0.002  # the part of it in which no round starts either
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
 # the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive),
 # Qwen4-35B-A3B, GLM-5.3-Flash and Hy4-flash (their experts read from the drive)
@@ -72,6 +74,7 @@ class Lane:
         self.batchable, self.phase, self.t_between, self.gap, self.last_round = False, "other", 0.0, None, 0.0
         self.passed = 0  # the prefill chunks of later requests since its own last one, its prefill waiting
         self.reading, self.t_called = True, time.monotonic()  # a turn's prompt, until its first round; the end of its last call
+        self.forward = False  # its last call was one of a few tokens' forward
         self.waits = False  # for a conversation another request holds
         self.err, self.gone, self.stopped = b"", False, None
         self.st = {"single_rounds": 0, "single_tokens": 0, "batch_rounds": 0, "batch_tokens": 0, "batch_sizes": {}}
@@ -113,6 +116,7 @@ class Sched:
         self.raw, self.m, self.c, self.nslots, self.chunk, self.max_r, self.cols = raw, m, c, slots, chunk, max_r, cols
         self.cv = threading.Condition()
         self.jobs, self.lanes, self.round, self.last_kind = [], set(), None, "prefill"
+        self.t_held = None  # since when a round has waited for the next call of another request's prompt
         self.cost = {}                  # R -> VerifyCost of the batched forwards of R requests
         self.rates = {1: Rate()}        # 1: single rounds; R: batched rounds of R requests
         self.probe = {}                 # R -> [rounds since the losing choice was measured, the rounds before measuring it again]
@@ -210,7 +214,7 @@ class Sched:
     def finish(self, job, res=None, exc=None):
         job.res, job.exc = res, exc
         if job.lane is not None:
-            job.lane.t_called = time.monotonic()
+            job.lane.t_called, job.lane.forward = time.monotonic(), job.name in ("stbl_step_n", "stbl_rollback")
         job.done.set()
 
     def loop(self):
@@ -277,7 +281,7 @@ class Sched:
                 job = self.next_prefill(pre)
                 left = self.next_call_in(job)
                 if left <= 0:
-                    self.last_kind = "prefill"
+                    self.last_kind, self.t_held = "prefill", None
                     for j in pre:
                         if j is job:
                             j.lane.passed = 0
@@ -285,7 +289,14 @@ class Sched:
                             j.lane.passed += 1
                     return "prefill", job  # stays queued until its last chunk
                 if not starts:
+                    self.t_held = None
                     self.cv.wait(left)
+                    continue
+                now = time.monotonic()
+                brief = self.last_call(job, small=True) + BRIEF_S - now
+                self.t_held = self.t_held or now
+                if brief > 0 and now - self.t_held < GAP_S:
+                    self.cv.wait(brief)
                     continue
             if not starts:
                 self.cv.wait()
@@ -294,7 +305,7 @@ class Sched:
             if d[0] == "wait":
                 self.cv.wait(d[1])
                 continue
-            self.last_kind = "round"
+            self.last_kind, self.t_held = "round", None
             return self.take(*d)
 
     @staticmethod
@@ -309,8 +320,13 @@ class Sched:
         PASSES times does not wait."""
         if job.lane.passed >= PASSES:
             return 0
-        last = [x.t_called for x in self.lanes if x is not job.lane and x.reading and all(j.lane is not x for j in self.jobs)]
-        return max(last, default=0) + GAP_S - time.monotonic()
+        return self.last_call(job) + GAP_S - time.monotonic()
+
+    def last_call(self, job, small=False):
+        """(under cv) When the last call ended of the other requests that read their prompts and have none waiting; small: of those whose
+        last one was not a forward of a few tokens."""
+        return max((x.t_called for x in self.lanes if x is not job.lane and x.reading and not (small and x.forward)
+                    and all(j.lane is not x for j in self.jobs)), default=0)
 
     @staticmethod
     def rollback_ready(rd, mine, want):

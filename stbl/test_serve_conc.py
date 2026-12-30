@@ -1940,6 +1940,54 @@ def between_calls(ckpt, patch=None):
     return ok, f"{at[-1] - at[0] - 3 if at else None} chunks between the four calls"
 
 
+def calls_together(ckpt, patch=None):
+    """One request decodes, a prompt is being read, and three others, one after the other, make ten calls each, a moment apart, as
+    one that reads its prompt does: no round runs between the calls of one. (ok, detail)."""
+    import serve_conc
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    eng = make_conc(ckpt, 3, model=model, ctx=16384)
+    eng.fake.step_delay, eng.fake.prefill_delay = 0.004, 0.06
+    stack, at, n, arr = contextlib.ExitStack(), [], [], (ctypes.c_int * 12000)(*[5 + i % 50 for i in range(12000)])
+    setattr_ctx(stack, serve_conc, "GAP_S", 0.2)  # (long enough for any machine, and past it between two of the three)
+    setattr_ctx(stack, serve_conc, "BRIEF_S", 0.1)
+    if patch:
+        patch(stack, eng)
+
+    def write():
+        with eng.exclusive():
+            eng.chat({"messages": [{"role": "user", "content": "write"}], "max_tokens": 4000, "temperature": 0}, "writer", at.append, True, lambda: not n or n[-1] != "end")
+
+    def read():
+        with eng.exclusive():
+            eng.switch_to(eng.session("long", True))
+            eng.lib.stbl_prefill(eng.m, arr, 12000, None)
+    th = [threading.Thread(target=write, daemon=True), threading.Thread(target=read, daemon=True)]
+    try:
+        th[0].start()
+        ok = until(lambda: len(at) > 5)
+        th[1].start()
+        for k in range(3):
+            i = len(eng.events)
+            ok = ok and until(lambda: any(e[0] == "prefill" for e in list(eng.events)[i:]))
+            with eng.exclusive():
+                eng.switch_to(eng.session(f"s{k}", True))
+                for _ in range(10):
+                    eng.lib.stbl_state_size(eng.m)
+            ev = [e[1] if e[0] == "call" else e[0] for e in list(eng.events)[i:]]
+            a = [j for j, e in enumerate(ev) if e == "stbl_state_size"][-10:]
+            n.append(sum(e in ("stbl_draft_auto", "batch") for e in ev[a[0]:a[-1]]))
+            time.sleep(0.25)
+        ok = ok and th[1].is_alive()
+        got = n[:]
+        n.append("end")
+        for t in th:
+            t.join(TIMEOUT)
+    finally:
+        stack.close()
+    return ok and max(got) <= 1, f"rounds between the ten calls of each: {got}; the prompt still being read {ok}"
+
+
 def writes_on(ckpt, patch=None):
     """One request decodes, a long prompt is being read, and a third reads its prompt 8 tokens a call (echo with logprobs): the
     first goes on round after round, and no more than PASSES of the third's forwards go before a chunk of the long one. (ok, detail)."""
@@ -2064,7 +2112,7 @@ def picked(ckpt, patch=None):
     import serve_conc
     eng = make_conc(ckpt, 3, ctx=16384)
     stack, s, passes = contextlib.ExitStack(), serve_conc.Sched.__new__(serve_conc.Sched), serve_conc.PASSES
-    s.cv, s.busy, s.round, s.last_kind, s.jobs = threading.Condition(), False, None, "prefill", []
+    s.cv, s.busy, s.round, s.last_kind, s.jobs, s.t_held = threading.Condition(), False, None, "prefill", [], None
     if patch:
         patch(stack, types.SimpleNamespace(sched=s))
     try:
@@ -2105,6 +2153,22 @@ def m_last_late(stack, eng):
     P = serve_conc.PASSES
     setattr_ctx(stack, eng.sched, "next_prefill", lambda pre: max([j for j in pre if j.lane.passed >= P], key=lambda j: j.lane.no, default=None)
                 or min(pre, key=lambda j: (j.args[2] - j.off, j.lane.no)))
+
+
+def m_round_each(stack, eng):
+    import serve_conc
+    setattr_ctx(stack, serve_conc, "BRIEF_S", 0.0)
+
+
+def m_held_stays(stack, eng):
+    """The time since when a round has waited is never taken anew."""
+    s = eng.sched
+
+    class Stays(type(s)):
+        t_held = property(lambda self: self.__dict__.get("held"), lambda self, v: self.__dict__.setdefault("held", v) if v else None)
+    old = type(s)
+    s.__class__ = Stays
+    stack.callback(lambda: setattr(s, "__class__", old))
 
 
 def m_frozen(stack, eng):
@@ -2178,13 +2242,15 @@ def m_whole_between(stack, eng):
 
 def check_prefill_order(ckpt):
     for name, f in (("short_first", short_first), ("long_goes_on", long_goes_on), ("chunk_rule", chunk_rule),
-                    ("between_calls", between_calls), ("writes_on", writes_on), ("whole_beside", whole_beside), ("slow_start", slow_start),
+                    ("between_calls", between_calls), ("calls_together", calls_together), ("writes_on", writes_on), ("whole_beside", whole_beside), ("slow_start", slow_start),
                     ("picked", picked)):
         say(f"conc.prefill_order.{name}", *f(ckpt))
     for name, f, patch in (("the prefill that came first goes first", short_first, m_first_come),
                            ("no limit on the chunks that go before an earlier request's", long_goes_on, m_no_limit),
                            ("a long prompt goes on in one call while another request is between two calls", chunk_rule, m_whole_between),
                            ("a long prompt's chunk runs between two calls of another request's prompt", between_calls, m_no_gap),
+                           ("a round between every two calls of another request's prompt", calls_together, m_round_each),
+                           ("a round's wait counted from an earlier one", calls_together, m_held_stays),
                            ("the requests that decode wait for the next call of another's prompt", writes_on, m_frozen),
                            ("the forwards of a prompt read a few tokens a call go before a long one without limit", writes_on, m_free_forwards),
                            ("a long prompt in chunks beside a request that needs no engine", whole_beside, m_any_other),
