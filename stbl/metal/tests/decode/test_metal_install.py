@@ -49,11 +49,14 @@ def small_converters():
 
 def load_child():
     import serve
+    slots = int(sys.argv[sys.argv.index("--experts") + 1]) if "--experts" in sys.argv else 0
 
     def opened(args):
         path = os.environ["STBL_OFFICIAL"]
         if serve.CKPT != path or not all(Path(path + name).is_file() for name in (".f11/f11.manifest", ".f11res/res.manifest")):
             os._exit(10)
+        if args.metal_experts != slots:
+            os._exit(11)
         os._exit(0)  # Also ends the server's main thread after a successful prepare.
 
     sys.argv.pop(1)
@@ -205,6 +208,13 @@ class MetalInstall(unittest.TestCase):
         del lib.stbl_metal_open_with_limits
         with patch.object(backends, "shader_error", return_value=None), patch.object(run.ctypes, "CDLL", return_value=lib):
             limits = [["--reserve", "4"], ["--mode", "agent"]]
+            with patch.object(run, "CKPT", str(self.ckpt)):
+                for model in ([], [str(self.ckpt)]):
+                    with self.subTest(model=model), patch.object(sys, "argv", []), self.assertRaisesRegex(SystemExit, "lacks stbl_metal_open_with_limits"):
+                        cli.serve(["--experts", "0", "--reserve", "4", *model])
+            # Forward every occurrence for validation, even when the last value is valid.
+            self.assertEqual(client("serve", "--reserve", "1e-325", "--reserve", "0"), "2")
+            self.assertEqual(client("serve", "--reserve", "4", "--mode", "turbo"), "2")
             for name, options in (("run", limits), ("run.py", limits), ("bench_suite.py", []),
                                   ("serve", [*limits, ["--headroom", "0"], ["--cache-max-gib", "20"]])):
                 for args in options:
@@ -225,6 +235,12 @@ class MetalInstall(unittest.TestCase):
                 with self.subTest(client=name, args=args):
                     self.assertIn(f"not supported on Metal: {named}. Leave it out (nothing was downloaded", client(name, *args))
             for name in ("run", "serve"):
+                self.assertIsInstance(client(name, "--experts", "2304"), dict)
+                with patch.dict(os.environ, STBL_METAL_KV_HOT="4"):
+                    self.assertIsInstance(client(name, "--experts", "2304", "--reserve", "4"), dict)
+                    self.assertIn("lacks stbl_metal_open_with_limits", client(name, "--experts", "0", "--reserve", "4"))
+                for count in ("-1", "2147483648", "4294967296"):
+                    self.assertIn("--experts", client(name, "--experts", count))
                 for variable, value in (("STBL_PF_FAST", "2"), ("STBL_QW_LEAF", "1")):
                     with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: value}):
                         self.assertIn(f"not supported on Metal: {variable}={value}.", client(name))
@@ -238,6 +254,12 @@ class MetalInstall(unittest.TestCase):
                              {"STBL_CACHE_HEADROOM_GIB": "15.0", "STBL_CACHE_RESERVE_GIB": "3.0"})
 
             lib.stbl_metal_open_with_limits = MagicMock(side_effect=Reached)
+            del lib.stbl_metal_kv_stats
+            with patch.dict(os.environ, STBL_METAL_KV_HOT="4"):
+                for name in ("run", "serve", "run.py"):
+                    with self.subTest(client=name):
+                        self.assertIn("lacks tiered KV", client(name, "--reserve", "4"))
+                        self.assertIn("lacks tiered KV", client(name, "--experts", "512"))
             self.assertEqual(client("run.py", "--reserve", "4.5", "--ctx", "16384"), {"STBL_CACHE_HEADROOM_GIB": "8.5625"})
             self.assertEqual(client("run.py", "--mode", "agent"), {"STBL_CACHE_HEADROOM_GIB": "15.0"})
             with patch.dict(os.environ, STBL_CACHE_RESERVE_GIB="1.5"):
@@ -259,6 +281,8 @@ class MetalInstall(unittest.TestCase):
 
             self.cuda.touch()
             with patch.object(backends, "SYSTEM", "Linux"):
+                for name in ("run", "serve"):
+                    self.assertIn("--experts", client(name, "--experts", "2304"))
                 for name, args, _ in features:
                     self.assertIsInstance(client(name, *args), dict)
                 self.assertEqual(client("serve", "--headroom", "6", "--reserve", "2", "--cache-max-gib", "20"),
@@ -284,18 +308,20 @@ class MetalInstall(unittest.TestCase):
                 patch.object(backends, "shader_error", return_value=None), patch.object(serve.model_registry, "Format"), \
                 patch.object(serve, "Tok"), patch.object(run, "verify_floor", return_value=True), \
                 patch.object(run, "slope_floor", return_value=0), patch.object(serve, "CKPT", str(self.ckpt)):
-            for args, head, host in (([], None, "2"), (["--reserve", "0"], None, "2"),
-                                     (["--reserve", "4"], "8.125", "2"), (["--reserve", "4", "-p", "hi"], "8.125", None)):
+            for args, head, host, slots, hot in (([], None, "2", 0, "0"), (["--reserve", "0"], None, "2", 0, "0"),
+                                                (["--reserve", "4"], "8.125", "2", 0, "0"),
+                                                (["--reserve", "4", "-p", "hi"], "8.125", None, 0, "4"),
+                                                (["--reserve", "4", "--experts", "512"], "8.125", "2", 512, "4")):
                 lib = MagicMock()
-                opened = lib.stbl_metal_open_with_limits if head else lib.stbl_open
-                other = lib.stbl_open if head else lib.stbl_metal_open_with_limits
+                limited = head and not slots
+                opened = lib.stbl_metal_open_with_limits if limited else lib.stbl_open
+                other = lib.stbl_open if limited else lib.stbl_metal_open_with_limits
                 opened.side_effect = [1, Reopened]
                 other.side_effect = AssertionError("wrong cache entry point")
-                with self.subTest(args=args), patch.dict(os.environ), patch.object(run.ctypes, "CDLL", return_value=lib):
+                with self.subTest(args=args), patch.dict(os.environ, STBL_METAL_KV_HOT=hot), patch.object(run.ctypes, "CDLL", return_value=lib):
                     with self.assertRaises(Reopened):
                         cli.chat([str(self.ckpt), "--ctx", "32768", "--log", *args])
-                    self.assertEqual(opened.call_count, 2)
-                    self.assertEqual(opened.call_args.args[1:3], (32768, 0))
+                    self.assertEqual([call.args[1:3] for call in opened.call_args_list], [(32768, slots)] * 2)
                     self.assertEqual(os.environ.get("STBL_CACHE_HEADROOM_GIB"), head)
                     self.assertEqual(os.environ.get("STBL_CACHE_RESERVE_GIB"), host)
 
@@ -343,6 +369,7 @@ class MetalInstall(unittest.TestCase):
                 patch.object(backends, "load_library"), patch.object(backends, "shader_error", return_value=None):
             server.return_value.serve_forever = serve_forever
             for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
+                                          ("Darwin", ["--reserve", "4", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--mode", "agent"], "10.75 GiB"),
                                           ("Linux", [], "10.75 GiB"), ("Linux", ["--reserve", "2"], "2 GiB")):
                 lines.clear()
@@ -387,9 +414,11 @@ class MetalInstall(unittest.TestCase):
         for sub, extra in (("run", ["-p", "hello"]), ("serve", ["--port", "0"])):
             path = self.root / (sub + " model")
             shutil.copytree(self.ckpt, path)
-            args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib),
-                    str(path) + "/", *extra]
             for reload in (False, True):
+                # The serve wrapper must consume the count before parsing the positional model.
+                slots = ["--experts", "2304"] if reload else []
+                args = [sys.executable, "-B", str(Path(__file__).resolve()), "--load", sub, "--lib", str(self.lib),
+                        *slots, str(path) + "/", *extra]
                 result = subprocess.run(args, env=dict(os.environ, STBL_OFFICIAL=str(path)), timeout=60,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr[-1500:])

@@ -88,13 +88,15 @@ struct QsaLayout {
     uint64_t sig = 0;      // [heads][head_dim] FP32: the gate before its rounding
     uint64_t closed = 0;   // [heads][1 + head_dim] FP32: the softmax sum, then the output before its rounding
     uint64_t total_bytes = 0;
-    uint32_t max_entries = 0;  // blocks of `context` positions
+    uint32_t max_entries = 0;  // capacity of the block list and the trace
 };
 
 // Both false for a shape check_qsa_shape refuses and for a context that is zero or too large
 // for 32-bit positions ("context").
-bool qsa_state_layout(const ModelShape &shape, uint64_t context, QsaStateLayout &out, stbl::metal::compute::ComputeError &err);
-bool qsa_layout(const ModelShape &shape, uint64_t context, QsaLayout &out, stbl::metal::compute::ComputeError &err);
+bool qsa_state_layout(const ModelShape &shape, uint64_t context, QsaStateLayout &out,
+                      stbl::metal::compute::ComputeError &err, uint64_t kv_rows = 0);
+bool qsa_layout(const ModelShape &shape, uint64_t context, QsaLayout &out,
+                stbl::metal::compute::ComputeError &err, bool tiered = false);
 
 struct QsaView {
     QsaWeights weights;
@@ -104,6 +106,11 @@ struct QsaView {
     stbl::metal::compute::DeviceSpan out;      // out: [hidden]
     uint64_t position = 0;                     // of this token in its sequence
     uint64_t context = 0;                      // the positions the state and the scratch were laid out for
+    // Only K/V row addresses wrap. RoPE, masks and pooled indices always use position.
+    // The resident attention needs kv_position == position. A wrapped ring takes KvAttention.
+    uint64_t kv_rows = 0;
+    uint64_t kv_position = 0;
+    uint64_t write_row() const { return kv_rows ? kv_position : position; }
 };
 
 // A flush needs only K, V and the indexer's key history. Steps extending

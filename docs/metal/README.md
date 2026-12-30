@@ -79,9 +79,10 @@ stblarge serve Qwen/Qwen4-35B-A3B --reserve 12
 ```
 
 After loading the main weights, Metal estimates available memory from free and file-backed pages. It subtracts the
-remaining decoder buffers (including the full context and any draft layer), the engine's headroom (4 GiB plus 4 KiB
-per context position), the requested reserve and any session budget. It fits whole slots into what remains, up to
-the default above. A smaller cache can mean more SSD reads.
+remaining decoder buffers, the engine's headroom (4 GiB plus 4 KiB per context position), the requested reserve
+and any session budget. The decoder estimate includes the draft layer when enabled. With tiered KV it counts
+the hot rows and shared staging buffers instead of keeping the entire KV history in memory.
+Metal fits whole slots into what remains, up to the default above. A smaller cache can mean more SSD reads.
 If even the [minimum set of slots](expert-cache.md#capacity) will not fit, startup fails with the required count.
 
 A small reserve can leave the slot count unchanged, because the default slots may already leave that much. By the memory
@@ -101,10 +102,14 @@ will keep that much memory free. Other applications and temporary allocations ca
   interactive chat and the server also budget 2 GiB for sessions by default (`serve --session-budget-gib`).
   `STBL_CACHE_RESERVE_GIB` overrides that session allowance. Use finite, nonnegative values for all budgets,
   including `--session-budget-gib` when no other limit is set.
-- A positive `stbl/run.py --experts N` fixes the slot count and takes precedence over automatic limits.
-  Rebuild an older Metal library before using limits. Without them, older builds still work.
+- In `stblarge run`, `stblarge serve` and `stbl/run.py`, a positive `--experts N` fixes the slot count and takes
+  precedence over automatic limits. Zero leaves sizing automatic. Each 256 slots cost 1,068 MiB.
+  Rebuild an older Metal library before using limits or tiered KV.
 
 ## Options
+
+The experimental [tiered KV cache](tiered-kv.md) keeps recent BF16 rows in memory and reads selected older rows from
+a private file. `STBL_METAL_KV_HOT` sets the window in tokens. Leave it unset for the resident cache.
 
 `stblarge run` and `stblarge serve` draft with the checkpoint's MTP layer, as on CUDA. The output is the same with and without
 drafts. The library also reads these variables. The two marked with a star are on for the M5 Pro, the others are off by default.

@@ -1,0 +1,284 @@
+"""Measure one fixed-length greedy continuation or record its QSA selections.
+
+Use a separate process for each arm. Trace runs check file traffic against
+the selection replay. Their timings include instrumentation and disk writes.
+timing_excluded_by lists why a report cannot support a speed claim. An empty
+list still needs paired runs of both arms on an otherwise idle machine.
+"""
+import argparse
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import resource
+import struct
+import subprocess
+import sys
+from time import perf_counter
+
+from check_forward import bind
+from kv_replay import replay
+from test_layer_prefill import prefill_stats, validate_prefill
+
+# Only report numerical controls that can affect this decoder. Other STBL_*
+# values can include paths or credentials for unrelated server processes.
+SWITCHES = (
+    "STBL_CONF_DYN_VER", "STBL_CONF_MARGIN", "STBL_DRAFT_ALT", "STBL_DRAFT_CAL", "STBL_DRAFT_LAZY",
+    "STBL_DRAFT_RETRY", "STBL_DSPARK", "STBL_METAL_ANY_SHAPE", "STBL_METAL_BF16_TILES", "STBL_METAL_F11_COLUMNS",
+    "STBL_METAL_KV_HOT", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END", "STBL_METAL_LAYER_PREFILL",
+    "STBL_METAL_LAYER_PREFILL_BYTES", "STBL_METAL_PREFETCH_FILL", "STBL_METAL_PREFILL_BATCH_SWIGLU",
+    "STBL_METAL_PREFILL_PIPELINE", "STBL_MTP_DRAFTS", "STBL_QW_CAL_PRIOR", "STBL_QW_DRAFT_ROWS",
+    "STBL_QW_MTP_HNORM", "STBL_VCOST_CARRY", "STBL_VPRIOR_AS", "STBL_VPRIOR_HOLD", "STBL_VPRIOR_SCALE",
+)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def vm():
+    if sys.platform != "darwin":
+        return {}
+    output = subprocess.check_output(["vm_stat"], text=True)
+    fields = dict(line.split(":", 1) for line in output.splitlines() if ":" in line)
+    return {k: int(fields[k].strip().removesuffix(".")) for k in
+            ("Compressions", "Pageouts", "Swapins", "Swapouts", "Pages free")}
+
+
+def process_usage():
+    if sys.platform != "darwin":
+        return None
+    # Darwin's fixed RUSAGE_INFO_V4 layout (sys/resource.h). Keep the unused
+    # fields too: proc_pid_rusage writes the entire structure. The disk counters
+    # cover this process, including the expert store and any diagnostic files.
+    class Usage(ct.Structure):
+        _fields_ = [("uuid", ct.c_ubyte * 16), ("cpu", ct.c_uint64 * 4), ("pageins", ct.c_uint64),
+                    ("wired", ct.c_uint64), ("resident", ct.c_uint64), ("footprint", ct.c_uint64),
+                    ("lifetime_and_children", ct.c_uint64 * 8), ("disk_read", ct.c_uint64), ("disk_write", ct.c_uint64),
+                    ("qos_and_accounting", ct.c_uint64 * 10), ("peak", ct.c_uint64), ("other", ct.c_uint64 * 6)]
+
+    usage = Usage()
+    get = ct.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    get.argtypes, get.restype = [ct.c_int, ct.c_int, ct.POINTER(Usage)], ct.c_int
+    if get(os.getpid(), 4, ct.byref(usage)):
+        raise OSError(ct.get_errno(), "proc_pid_rusage(RUSAGE_INFO_V4)")
+    return dict(footprint_bytes=usage.footprint, peak_footprint_bytes=usage.peak, resident_bytes=usage.resident,
+                disk_read_bytes=usage.disk_read, disk_write_bytes=usage.disk_write, pageins=usage.pageins)
+
+
+def kv_words(lib, model):
+    if not hasattr(lib, "stbl_metal_kv_stats"):
+        return None
+    out = (ct.c_uint64 * 8)()
+    require(lib.stbl_metal_kv_stats(model, out, len(out)) == 0, "KV statistics unavailable")
+    return dict(zip(("hot", "cold_groups", "read_groups", "write_groups", "kv_bytes", "staging_bytes",
+                     "read_ns", "write_ns"), out, strict=True))
+
+
+def experts(lib, model):
+    hits, misses, dh, dm = (ct.c_uint64() for _ in range(4))
+    lib.stbl_stats(model, ct.byref(hits), ct.byref(misses))
+    lib.stbl_draft_stats(model, ct.byref(dh), ct.byref(dm))
+    return dict(hits=hits.value, misses=misses.value, mtp_hits=dh.value, mtp_misses=dm.value)
+
+
+def fingerprint(words):
+    return hashlib.sha256(struct.pack(f"<{len(words)}i", *words)).hexdigest()
+
+
+def decode(lib, model, cost, first, remaining, drafts):
+    ids, conf = (ct.c_int * 7)(), (ct.c_float * 7)()
+    guesses, accepted = (ct.c_int * 8)(), [first]
+    draft_s = 0.022
+    rounds = []
+
+    def check(result):
+        if result < 0:
+            raise ValueError(lib.stbl_error(model).decode(errors="replace"))
+        return result
+
+    start = perf_counter()
+    while remaining:
+        tick = perf_counter()
+        n = 0
+        if drafts and remaining >= 8:
+            n = check(lib.stbl_draft_auto(model, accepted[-1], ids, conf, *cost.fit(), draft_s))
+            require(n <= 7, "invalid draft count")
+            draft_s = 0.9 * draft_s + 0.1 * (perf_counter() - tick)
+        width = 1 + n
+        block = (ct.c_int * width)(accepted[-1], *ids[:n])
+        before = perf_counter()
+        check(lib.stbl_step_n(model, block, width, None, guesses))
+        if drafts:
+            cost.add(width, perf_counter() - before)
+        keep = 1
+        while keep < width and block[keep] == guesses[keep - 1]:
+            keep += 1
+        if drafts:
+            check(lib.stbl_rollback(model, keep))
+        accepted.extend(guesses[:keep])
+        remaining -= keep
+        rounds.append((keep, width, perf_counter() - tick))
+    elapsed = perf_counter() - start
+    waits = sorted(dt for _, _, dt in rounds)
+    # A verification round can return a burst of tokens. Report whole-round
+    # latencies and use the round that produced the boundary token as its time.
+    windows = {}
+    emitted, previous, seconds = 0, 0, 0.0
+    for keep, _, dt in rounds:
+        emitted += keep
+        seconds += dt
+        for boundary in (128, 256):
+            if previous < boundary <= emitted:
+                windows[str(boundary)] = seconds
+        previous = emitted
+    return accepted, dict(seconds=elapsed, tokens_per_s=(len(accepted) - 1) / elapsed, rounds=len(rounds),
+                          verified=sum(width for _, width, _ in rounds), through_token_s=windows,
+                          p95_round_s=waits[(95 * len(waits) - 1) // 100],
+                          p99_round_s=waits[(99 * len(waits) - 1) // 100], max_round_s=waits[-1])
+
+
+def check_replay(a, report):
+    windows = [a.hot] if a.hot else [8192, 16384, 32768]
+    with a.trace.open(encoding="ascii") as stream:
+        captured = replay(stream, windows)
+    report["trace_queries"] = captured["queries"]
+    report["trace_range"] = captured["range"]
+    if not a.hot:
+        return
+    window, actual = captured["windows"][str(a.hot)], report["kv_end"]
+    reads, live = window["total"]["misses"], actual["read_groups"]
+    if a.trace_decode:
+        # The last prompt tile can start at the first draft's anchor, inside the captured range.
+        reads -= sum(window["by_phase"].get(phase, {}).get("misses", 0) for phase in ("prefill", "layer_prefill"))
+        live -= report["kv_prefill"]["read_groups"]
+    for name, predicted, measured in (("reads", reads, live),
+                                      ("cold groups", window["total"]["cold_groups"], actual["cold_groups"]),
+                                      ("writes", window["total"]["write_groups"], actual["write_groups"])):
+        require(predicted == measured, f"replay predicts {predicted} {name}, the decoder counted {measured}")
+
+
+def probe(a, prompt):
+    # Match run.py's adaptive draft rule, with no tokenizer or stop token in
+    # this fixed-length engine probe. Each process opens exactly one model.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from run import VerifyCost
+
+    lib = bind(a.lib)
+    ptr, size, num = ct.c_void_p, ct.c_size_t, ct.c_int
+    if hasattr(lib, "stbl_metal_kv_stats"):
+        lib.stbl_metal_kv_stats.argtypes, lib.stbl_metal_kv_stats.restype = [ptr, ptr, size], num
+    else:
+        # An older library ignores both options and would pass for the arm that was asked for.
+        require(not a.hot and not a.trace, "this library has no tiered KV cache")
+    lib.stbl_draft_auto.argtypes = [ptr, num, ptr, ptr, ct.c_double, ct.c_double, ct.c_double]
+    lib.stbl_draft_auto.restype = num
+    for f in (lib.stbl_stats, lib.stbl_draft_stats):
+        f.argtypes, f.restype = [ptr, ptr, ptr], None
+    error = ct.create_string_buffer(2048)
+    tokens = (num * len(prompt))(*prompt)
+    report = dict(input_sha256=fingerprint(prompt), prompt=len(prompt), context=a.context, decode=a.tokens,
+                  hot=a.hot, tiered=0 < a.hot < a.context, drafts=a.drafts, capacity=a.capacity,
+                  layer_prefill_bytes=a.layer_prefill, traced=bool(a.trace),
+                  switches={k: os.environ[k] for k in SWITCHES if k in os.environ},
+                  library_sha256=hashlib.sha256(a.lib.read_bytes()).hexdigest(),
+                  config_sha256=hashlib.sha256((a.ckpt / "config.json").read_bytes()).hexdigest(),
+                  platform=platform.system(), arch=platform.machine(), os=platform.release(), fixture=a.fixture)
+    report["vm_before"] = vm()
+    report["process_before"] = process_usage()
+    start = perf_counter()
+    m = lib.stbl_open(os.fsencode(a.ckpt), a.context, a.capacity, error, len(error))
+    require(m, error.value.decode(errors="replace"))
+    try:
+        report["open_s"] = perf_counter() - start
+        report["process_open"] = process_usage()
+        cost = VerifyCost() if a.drafts else None
+        begin = perf_counter()
+        head = lib.stbl_prefill(m, tokens, len(prompt), None)
+        report["prefill_s"] = perf_counter() - begin
+        report["process_prefill"] = process_usage()
+        if head < 0:
+            raise ValueError(lib.stbl_error(m).decode(errors="replace"))
+        require(lib.stbl_pos(m) == len(prompt), "incorrect prefill position")
+        report["prefill"] = prefill_stats(lib, m)
+        require(report["prefill"] and (not a.capacity or report["prefill"]["slots"] == a.capacity),
+                "unexpected effective slot count")
+        validate_prefill(report["prefill"], len(prompt), report["prefill"]["slots"], a.layer_prefill)
+        report["kv_prefill"] = kv_words(lib, m)
+        report["experts_prefill"] = experts(lib, m)
+        out, report["generation"] = decode(lib, m, cost, head, a.tokens, a.drafts)
+        report["process_decode"] = process_usage()
+        require(lib.stbl_pos(m) == len(prompt) + a.tokens, "incorrect final position")
+        report["output_sha256"] = fingerprint(out)
+        report["kv_end"] = kv_words(lib, m)
+        report["experts_end"] = experts(lib, m)
+        kv = report["kv_end"]
+        require(not kv or kv["hot"] == a.hot, "wrong effective hot window")
+        # A library that fills only the first six words succeeds too, and its zeros would read as free I/O.
+        require(not kv or all(bool(kv[f"{op}_ns"]) == bool(a.trace and kv[f"{op}_groups"]) for op in ("read", "write")),
+                "KV store times do not match a run " + ("with" if a.trace else "without") + " a trace: rebuild the library")
+        report["peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    finally:
+        lib.stbl_close(m)
+    report["process_closed"] = process_usage()
+    report["vm_after"] = vm()
+    report["vm_delta"] = {k: v - report["vm_before"][k] for k, v in report["vm_after"].items()}
+    # None means unmeasured, which must not read as a run without memory pressure.
+    report["vm_flagged"] = (any(v for k, v in report["vm_delta"].items() if k != "Pages free")
+                            if report["vm_delta"] else None)
+    report["timing_excluded_by"] = [reason for reason, applies in (
+        ("selection trace", a.trace), ("synthetic fixture", a.fixture), ("no native Metal device", sys.platform != "darwin"),
+        ("memory pressure", report["vm_flagged"])) if applies]
+    if a.trace:
+        check_replay(a, report)
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("lib", "ckpt", "ids", "out"):
+        p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--trace", type=Path, help="exclusive output for an untimed selection capture")
+    p.add_argument("--trace-decode", action="store_true", help="with --trace, leave the selections of the prompt out")
+    p.add_argument("--fixture", action="store_true", help="use a test build and converted synthetic checkpoint")
+    p.add_argument("--hot", type=int, default=0)
+    p.add_argument("--capacity", type=int, default=0)
+    p.add_argument("--drafts", type=int, choices=(0, 1), default=0)
+    p.add_argument("--layer-prefill", type=int, default=0, metavar="BYTES", help="span budget, 0 for chunked prefill")
+    p.add_argument("--prompt", type=int, required=True)
+    p.add_argument("--tokens", type=int, default=256, help="retained decode positions after prefill")
+    p.add_argument("--context", type=int, required=True)
+    a = p.parse_args()
+    require(0 < a.tokens and 0 < a.prompt and a.prompt + a.tokens <= a.context <= 1 << 30, "invalid lengths")
+    require(0 <= a.hot <= 1 << 30 and a.hot % 4 == 0 and 0 <= a.capacity < 1 << 31 and
+            0 <= a.layer_prefill < 1 << 63, "invalid cache options")
+    require(a.trace or not a.trace_decode, "--trace-decode needs --trace")
+    require(not a.out.exists() and (not a.trace or a.trace.resolve() != a.out.resolve()), "use fresh output paths")
+    words = [int(t) for t in a.ids.read_text().split()[:a.prompt]]
+    require(len(words) == a.prompt and all(0 <= t < 1 << 31 for t in words), "expected enough nonnegative token IDs")
+    # A leftover trace or dump would instrument a run that is reported as plain. A library built
+    # with the prefill trace refuses to run without its file.
+    for name in ("STBL_METAL_KV_TRACE", "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END",
+                 "STBL_METAL_PREFILL_TRACE_FILE", "STBL_DUMP", "STBL_DUMP_ROUTES"):
+        os.environ.pop(name, None)
+    if a.trace:
+        os.environ["STBL_METAL_KV_TRACE"] = str(a.trace)
+    if a.trace_decode:
+        # The first draft is anchored on the last prompt position.
+        os.environ["STBL_METAL_KV_TRACE_BEGIN"] = str(a.prompt - 1)
+    os.environ.update(STBL_DSPARK=str(a.drafts), STBL_METAL_KV_HOT=str(a.hot), STBL_METAL_ANY_SHAPE=str(int(a.fixture)),
+                      STBL_DRAFT_LAZY="1", STBL_DRAFT_ALT="0", STBL_METAL_PREFETCH_FILL="0",
+                      STBL_METAL_LAYER_PREFILL=str(int(a.layer_prefill > 0)),
+                      STBL_METAL_LAYER_PREFILL_BYTES=str(a.layer_prefill))
+    report = probe(a, words)
+    with a.out.open("x", encoding="ascii") as f:
+        json.dump(report, f, allow_nan=False, indent=2)
+        f.write("\n")
+    print(f"wrote {a.out} ({'trace' if a.trace else 'engine probe'})")
+
+
+if __name__ == "__main__":
+    main()

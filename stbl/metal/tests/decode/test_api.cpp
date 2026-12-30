@@ -40,6 +40,7 @@
 
 extern "C" stbl_model *stbl_metal_open_with_limits(const char *, int, int, char *, int);
 extern "C" int stbl_metal_cache_budget(const stbl_model *, uint64_t *, size_t);
+extern "C" int stbl_metal_kv_stats(stbl_model *, uint64_t *, size_t);
 extern "C" int stbl_metal_expert_io(const stbl_model *, uint64_t *, int);
 extern "C" uint32_t stbl_metal_decode_protection_limit(const stbl_model *);
 
@@ -113,7 +114,7 @@ static std::vector<uint8_t> save(stbl_model *m) {
 
 #if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
 // Only the host fixture accepts a synthetic available-memory snapshot.
-static void test_slot_boundary(const std::string &ckpt, int context) {
+static uint64_t test_slot_boundary(const std::string &ckpt, int context) {
     setenv("STBL_CACHE_HEADROOM_GIB", "0.5", 1);
     setenv("STBL_CACHE_RESERVE_GIB", "0.25", 1);
     setenv("STBL_METAL_PREFILL_RETAIN", "0", 1);
@@ -143,6 +144,7 @@ static void test_slot_boundary(const std::string &ckpt, int context) {
     }
     setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
     std::cout << "PASS minimum cache boundary with retention off and on\n";
+    return b[1];
 }
 #endif
 
@@ -160,7 +162,12 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
     setenv("STBL_METAL_LAYER_PREFILL_BYTES", "67108864", 1);
     setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
 #if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
-    if (fixture) test_slot_boundary(ckpt, n);
+    if (fixture) {
+        setenv("STBL_METAL_KV_HOT", "0", 1);
+        const auto resident = test_slot_boundary(ckpt, n);
+        setenv("STBL_METAL_KV_HOT", "4", 1);
+        check(test_slot_boundary(ckpt, n) != resident, "cache limits ignored the tiered KV layout");
+    }
 #endif
     setenv("STBL_METAL_PREFILL_RETAIN", "1", 1);
     setenv("STBL_METAL_DECODE_SLRU", "1", 1);
@@ -177,6 +184,13 @@ static void test_limited_retention(const std::string &ckpt, const std::vector<in
     setenv("STBL_METAL_LAYER_PREFILL", "1", 1);
     check(stbl_prefill(m, prompt, n, logits.data()) == expected && save(m) == state &&
           !memcmp(control.data(), logits.data(), logits.size() * sizeof(float)), "budgeted retention changed the output");
+#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
+    if (fixture) {
+        uint64_t kv[6] = {};
+        check(!stbl_metal_kv_stats(m, kv, 6) && kv[0] == 4 && kv[1] && kv[2] && kv[3],
+              "budgeted retention did not exercise cold KV");
+    }
+#endif
     uint64_t io[6] = {};
     check(stbl_metal_expert_io(m, io, 6) == 6 && io[4] && !io[3], "budgeted full-context retention did not run");
     uint64_t budget[8] = {};

@@ -111,12 +111,16 @@ def ready(process, log, timeout):
     raise TimeoutError("server did not become healthy")
 
 
-def launch(args, state, draft):
+def launch(args, state, draft, *, parallel=False):
     state.mkdir(exist_ok=True)
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock-child" if args.mock else "--child",
            "--model", args.ckpt, "--served-model-name", MODEL, "--ctx", str(CTX), "--host", HOST, "--port", "0",
-           "--state-dir", state, "--slot-save-path", state / "slots", "--session-disk-gib", "0",
+           "--state-dir", state, "--slot-save-path", state / "slots",
            "--server-dev-mode"]  # answers STATS
+    if args.tiered_kv and not parallel:
+        cmd.extend(["--session-budget-gib", "0", "--session-disk-gib", "1"])
+    else:
+        cmd.extend(["--session-disk-gib", "0"])
     # Naming the backend runs the Metal startup checks on every host, as macOS does.
     # The mock's --lib is stbl_api.cpp, and no shaders lie beside that source file.
     cmd.extend(["--backend", "metal-qwen4"] if args.mock else ["--lib", args.lib])
@@ -125,6 +129,8 @@ def launch(args, state, draft):
     env = {k: v for k, v in os.environ.items() if not k.startswith("STBL_")}
     env["STBL_METAL_ROOT"] = str(STBL) if args.mock else os.environ.get("STBL_METAL_ROOT", str(STBL))
     env["STBL_DSPARK"] = str(int(draft))
+    if args.tiered_kv:
+        env.update(STBL_METAL_KV_HOT="4", STBL_METAL_KV_DIR=str(state))
     if draft:
         # As in test_draft_entry.py, price extra columns cheaply. /metrics
         # must still show that the server actually verified a proposal.
@@ -133,7 +139,7 @@ def launch(args, state, draft):
 
 
 def refuse_parallel(args, state):
-    cmd, env = launch(args, state, False)
+    cmd, env = launch(args, state, False, parallel=True)
     run = subprocess.run(cmd + ["--parallel", "2"], env=env, timeout=args.timeout, capture_output=True, text=True)
     assert run.returncode == 1 and "not supported on Metal: --parallel 2." in run.stderr, run.stderr
     assert "listening on" not in run.stderr and "load failed" not in run.stderr, run.stderr
@@ -156,6 +162,9 @@ def server(args, state, draft):
                 assert ("stbl: Metal expert cache " in text) == (args.reserve > 0), text
                 if args.reserve > 0:
                     assert f"reserve {args.reserve:.17g} GiB" in text, text
+            if args.tiered_kv:
+                assert not list((state / "sessions").rglob("*.state")), "session spill survived shutdown"
+                assert not list(state.glob(".stbl-kv-*")), "active KV file survived shutdown"
             if args.mock:
                 assert text.count("mock stbl_close") == 1
         except BaseException:
@@ -290,6 +299,9 @@ def exercise(args, state, draft):
         assert resumed["how"] == "resumed" and resumed["cached_tokens"] == before["pos"], resumed
         restored = client.json(STATS)
         assert restored["current"] is True and restored["resumed"] == 1 and restored["loads"] > switched["loads"]
+        if args.tiered_kv:
+            assert switched["spilled"] and restored["spill_loads"] > switched["spill_loads"]
+            assert not restored["spill_lost"]
         assert restored["gen_tokens"] == sum(s["gen_tokens"] for s in (a, b, resumed))
         assert restored["prompt_tokens"] == sum(s["prefill_tokens"] for s in (a, b, resumed))
         assert restored["expert_hits"] + restored["expert_misses"] > 0
@@ -391,6 +403,8 @@ def stopped(args, root):
     """Stop another run while its server is up. The server and its files must go too."""
     root.mkdir()
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--mock", "--timeout", str(args.timeout)]
+    if args.tiered_kv:
+        cmd.append("--tiered-kv")
     run = subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=str(root)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline, bound = time.monotonic() + args.timeout, None
     while not bound and run.poll() is None and time.monotonic() < deadline:
@@ -411,6 +425,7 @@ def main():
     mode.add_argument("--lib", type=Path, help="the built Metal engine library")
     parser.add_argument("--ckpt", type=Path, help="local Qwen4 checkpoint for --lib")
     parser.add_argument("--reserve", type=float, metavar="GIB", help="pass a reserve to the supplied Metal library")
+    parser.add_argument("--tiered-kv", action="store_true", help="four hot rows and disk-only idle sessions")
     parser.add_argument("--timeout", type=int, default=300, help="seconds for startup, socket I/O, warming and exit")
     args = parser.parse_args()
     if args.timeout < 1 or not __debug__:

@@ -284,7 +284,7 @@ def metal_doctor(d):
         d.add("warn" if small else "ok", "memory", f"{size / 2**30:.0f} GiB. The Metal engine was tested with 48 GiB. Its expert cache is one "
               "buffer of up to 22.4 GB, and the resident weights and the context need memory beside it",
               "with less, the engine may not open or may swap. Use --reserve GIB for automatic sizing or "
-              "stbl/run.py --experts N for a fixed slot count" if small else None)
+              "--experts N for a fixed slot count with stblarge run or serve" if small else None)
     tools = Path(d.h.where) / "build/metal/weights"
     missing = [name for name in ("f12conv", "f12resconv", "verify") if not os.access(tools / name, os.X_OK)]
     if missing:
@@ -327,6 +327,25 @@ def row_of(lib, name=None, system=None):
     here = [b for b in BACKENDS if b["system"] == (system or SYSTEM)] or BACKENDS
     return (next((b for b in here if b["name"] == name), None) or next((b for b in here if b["lib"] == os.path.basename(lib)), None)
             or here[0])
+
+
+def metal_kv(path, lib, backend=None):
+    """Check explicit KV requests before an older Metal engine can silently ignore them."""
+    hot = os.environ.get("STBL_METAL_KV_HOT")
+    enabled = hot not in (None, "", "0")
+    if not enabled and not os.environ.get("STBL_METAL_KV_TRACE"):
+        return False
+    if row_of(path, backend) is not METAL:
+        return False
+    if enabled:
+        # Match kv_settings() even when Python is given more digits than int() accepts.
+        digits = hot.lstrip("0")
+        n = int(digits) if digits.isascii() and digits.isdecimal() and len(digits) <= 10 else 0
+        if not n or n % 4 or n > 1 << 30:
+            raise SystemExit("STBL_METAL_KV_HOT must be 0 or a positive multiple of 4 up to 2^30")
+    if not hasattr(lib, "stbl_metal_kv_stats"):
+        raise SystemExit(f"stbl: {path} lacks tiered KV and selection tracing. Rebuild with make -C stbl/metal/engine install")
+    return enabled
 
 
 class Pick:
@@ -460,10 +479,23 @@ def pick(lib=None, backend=None, model=None, env=None, where=None, system=None, 
 
 
 def add_args(ap):
-    """run's and serve's --lib and --backend."""
+    """Engine options shared by run and serve."""
     ap.add_argument("--lib", metavar="SO", help="the engine library to load (default: the one this machine uses, stbl/backends.py)")
     ap.add_argument("--backend", metavar="NAME", help=f"the engine library of this backend ({', '.join(b['name'] for b in BACKENDS)}): "
                     "it, or a stop that says why (default: STBL_BACKEND, else the one built for this machine's device)")
+    ap.add_argument("--experts", dest="metal_experts", type=int, default=0, metavar="N",
+                    help="Metal expert cache slots (0: automatic). A positive count overrides --reserve and other cache limits. "
+                    "Fewer slots can increase SSD reads.")
+
+
+def metal_expert_slots(a):
+    """Check the explicit slot count before a fetch and before conversion to stbl_open's signed int."""
+    count = getattr(a, "metal_experts", 0)
+    if not isinstance(count, int) or not 0 <= count < 1 << 31:
+        sys.exit("stblarge: --experts must be between 0 and 2147483647")
+    if count and row_of(a.lib, getattr(a, "backend", None)) is not METAL:
+        sys.exit("stblarge: --experts is available on Metal only")
+    return count
 
 
 def choose(lib=None, backend=None, model=None):
@@ -528,6 +560,7 @@ def check(lib, backend=None):
         sys.exit(f"stblarge: the engine library {lib} does not load ({e}); no {b['device']} found ({detail}), which the {b['label']} "
                  f"engine runs on. If one is there, build it again on this machine, with {build}")
     if row_of(lib, backend) is METAL:
+        metal_kv(lib, engine, backend)
         problem = shader_error(lib, os.environ)
         if problem:
             sys.exit("stblarge: " + problem)

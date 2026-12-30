@@ -12,6 +12,8 @@ inline void configure_mtp_layer(const ModelShape &parent, uint32_t drafts, Model
     shape = parent;
     shape.qsa = {true};
     shape.ple_layer = 1;
+    // Speculative positions alone cannot push a fully resident prefix to disk.
+    if (!config.tiered_kv()) config.kv.hot = 0;
     config.context += drafts - 1;
 }
 
@@ -47,6 +49,7 @@ public:
 
 private:
     friend struct DecoderFaultTest;
+    friend class Qwen4Decoder;
     bool encode_mtp_step(stbl::metal::compute::CommandBatch &batch, QsaFront mode,
                          stbl::metal::compute::ComputeError &err);
     void read_embeddings(const int64_t *tokens, uint32_t count);

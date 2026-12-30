@@ -89,9 +89,12 @@ def run_checks():
     check("run: the prompt after options", all(isinstance(g, argparse.Namespace) and (g.model, g.words) == forms[f] for f, g in got.items()),
           f"{ {' '.join(f): (g.model, g.words) if isinstance(g, argparse.Namespace) else g for f, g in got.items()} }")
     models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "M", "--revision", "r"): "M",
+              ("serve", "--experts", "512", "--reserve", "4", "M"): "M", ("serve", "--reserve", "4", "--ctx", "32768"): None,
+              ("serve", "--mode", "agent", "--headroom", "6", "--cache-max-gib", "20", "M"): "M",
+              ("serve", "--session-budget-gib", "2", "--session-disk-gib", "3", "M"): "M",
               ("convert", "--revision", "r", "M"): "M", ("convert", "M", "--revision", "r"): "M", ("run", "-n", "4", "M", "-p", "q"): "M"}
     gm = {f: parsed(list(f)) for f in models}
-    check("every command: the model before or after options", all(getattr(g, "model", None) == models[f] for f, g in gm.items()),
+    check("every command: the model before or after options", all(isinstance(g, argparse.Namespace) and g.model == models[f] for f, g in gm.items()),
           f"{ {' '.join(f): getattr(g, 'model', g) for f, g in gm.items()} }")
     gl = parsed(["list"])
     check("list parses", isinstance(gl, argparse.Namespace), f"{gl}")

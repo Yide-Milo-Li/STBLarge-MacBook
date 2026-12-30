@@ -97,6 +97,7 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
         throw std::runtime_error("MTP buffers: " + err.format());
     }
 
+    m.bind_kv(parent.kv_attention_);
     // The reader must join before its destination buffer dies on a timeout.
     cache::ByteSource *source = &parent.row_files_;
     if (m.config_.row_fault_source) source = m.config_.row_fault_source;
@@ -203,7 +204,7 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     const auto finish = [&](CommandBatch &b, ComputeError &err) {
         if (extension) extend_selection(view, m.layout_.qsa, entries);
         else if (!qsa_write_blocks(s, view, entries, err)) return false;
-        return encode_qsa_attention(m.disp_, b, s, view, entries, err) && m.encode_exit(0, false, b, err);
+        return m.encode_selected(0, view, b, err) && m.encode_exit(0, false, b, err);
     };
     const auto front = [&](CommandBatch &b, ComputeError &err) {
         return encode_mtp_step(b, mode, err) && (!route || split || finish(b, err));
@@ -212,6 +213,7 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     if (!m.submit(0, split ? 1 : 0, false, front, report, why) ||
         (split && !m.submit(0, 2, false, finish, report, why))) throw std::runtime_error("MTP projection: " + why);
     if (!route) return;
+    if (m.config_.kv_trace) m.trace_selection(extension ? "mtp_extend" : predict ? "mtp" : "mtp_hint", 0);
     ComputeError err;
     auto &routes = m.routes_[0];
     const auto *logits = reinterpret_cast<const uint16_t *>(data(m.at(a.moe + m.layout_.moe.logits_bf16)));
@@ -243,6 +245,7 @@ void MtpDecoder::project_columns(size_t position, const int64_t *tokens, const u
 reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
     auto &m = layer_;
     auto &slots = m.stream_.cache();
+    const auto read_before = m.config_.kv_trace ? slots.stats().read_bytes : 0;
     const auto &routes = m.routes_[0];
     cache::ExpertKey keys[kMaxRoutedExperts];
     for (uint32_t i = 0; i < routes.top_k; ++i) keys[i] = {1, 0, routes.expert_ids[i]};
@@ -271,6 +274,8 @@ reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
     DecodeTokenReport report;
     if (!m.submit(1, 0, true, encode, report, why) || !m.release_routes(why))
         throw std::runtime_error("MTP routed head: " + why);
+    if (m.config_.kv_trace)
+        m.config_.kv_trace->experts("mtp_experts", m.position_, read_before, slots.stats().read_bytes);
     auto result = reference::draft_top_two(static_cast<const uint16_t *>(m.logits_.contents()), rows);
     if (result.token < 0) throw std::runtime_error("invalid MTP logits");
     return result;
@@ -284,6 +289,7 @@ void MtpDecoder::restart() {
     std::string why;
     if (!layer_.recover(why)) throw std::runtime_error("cannot restart MTP: " + why);
     check_idle();
+    layer_.reset_kv();
     committed_ = 0;
     awaiting_verdict_ = false;
     flush_seconds_ = 0;
@@ -310,6 +316,10 @@ void MtpDecoder::flush(const std::vector<int64_t> &history, const uint16_t *stre
         const uint32_t n = static_cast<uint32_t>(std::min<size_t>(width, block));
         if (n > 1) project_columns(p - 1, history.data() + p, streams, n);
         else if (p) project(p - 1, static_cast<int>(history[p]), false, false);
+        if (p) {
+            layer_.commit_kv(0, p - 1, n);
+            if (layer_.config_.kv_trace) layer_.config_.kv_trace->event("mtp_commit", p - 1 + n, n);
+        }
         std::copy_n(streams + (n - 1) * carry_.size(), carry_.size(), carry_.begin());
         STBL_PREFILL_OBSERVE(trace->copies += (1 + (p ? n : 0)) * carry_.size() * 2);
         streams += n * carry_.size();
@@ -372,15 +382,8 @@ uint64_t MtpDecoder::misses() const { return layer_.stream_.cache().stats().draf
 void MtpDecoder::session(engine::SessionState &file, size_t positions) {
     check_idle();
     if (positions > parent_.config_.context) throw std::invalid_argument("MTP state exceeds the context");
-    const auto &s = layer_.shape();
-    const auto &q = layer_.layout_.qsa_state;
-    auto *base = static_cast<uint8_t *>(layer_.state_.contents()) + layer_.layout_.state[0];
     const size_t live = positions ? positions - 1 : 0;
-    const size_t kv = live * s.kv_heads * s.head_dim * 2;
-    file.add(base + q.keys, kv);
-    file.add(base + q.values, kv);
-    file.add(base + q.ring, (live % s.index_ratio) * (s.index_heads + 1) * s.index_dim * 2);
-    file.add(base + q.pooled, (live / s.index_ratio) * s.index_dim * 2);
+    layer_.session_kv(file, 0, live);
     file.add(carry_.data(), positions ? carry_.size() * 2 : 0);
     saved_ = rule_.save();
     file.add(saved_.data(), sizeof saved_);

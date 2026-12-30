@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+from unittest.mock import patch
 
 import numpy as np
 
@@ -67,6 +68,7 @@ class Library:
     def __init__(self, names, eos_at=()):
         self.names, self.eos_at, self.entries = set(names), set(eos_at), {}
         self.fed, self.ctx, self.last, self.err, self.closed = [], None, 0, "", False
+        self.limited = False
 
     def __getattr__(self, name):
         if not name.startswith("stbl_") or name not in self.names:
@@ -100,6 +102,13 @@ class Library:
     def do_open(self, path, ctx, slots, err, errlen):
         self.ctx = ctx
         return 1
+
+    def do_metal_open_with_limits(self, path, ctx, slots, err, errlen):
+        self.limited = True
+        return self.do_open(path, ctx, slots, err, errlen)
+
+    def do_metal_kv_stats(self, m, out, count):
+        raise AssertionError("the suite only needs to check whether the library supports tiered KV")
 
     def do_close(self, m):
         self.closed = True
@@ -301,6 +310,20 @@ def main():
     # A library whose draft call fails, as the engine's does without a draft head: the suite ends with its words.
     lib, stats, ids, top, error = suite(a.tmp, "spec", [prompt], 6, names, {})
     expect(isinstance(error, SystemExit) and "no draft head" in str(error.code), f"a run with drafts ended with {error!r}")
+
+    # Either of the optional Metal entry points can be missing from an older build.
+    with patch.object(bench_suite.backends, "SYSTEM", "Darwin"):
+        for setting, value in (("STBL_METAL_KV_HOT", "4"), ("STBL_METAL_KV_TRACE", "trace.jsonl")):
+            lib, _, _, _, error = suite(a.tmp, setting, [prompt], 6, names - {"stbl_metal_kv_stats"}, {**nospec, setting: value})
+            expect(isinstance(error, SystemExit) and "lacks tiered KV" in str(error) and lib.ctx is None,
+                   f"old library opened with {setting}: {error!r}")
+        env = {**nospec, "STBL_METAL_KV_HOT": "4", "STBL_CACHE_RESERVE_GIB": "2"}
+        limited = "stbl_metal_open_with_limits"
+        lib, _, _, _, error = suite(a.tmp, "kv-only", [prompt], 6, names - {limited}, env)
+        expect(isinstance(error, SystemExit) and limited in str(error) and lib.ctx is None, f"cache limit ignored: {error!r}")
+        lib, _, ids, _, error = suite(a.tmp, "kv-limits", [prompt], 6, names, env)
+        expect(error is None and lib.limited and lib.closed and ids["gen_ids"] == greedy([prompt], 6)[1],
+               f"tiered KV with cache limits: {error!r}")
 
     # The test sees a library that lacks an entry point the suite binds beside another one.
     lib, stats, ids, top, error = suite(a.tmp, "lacks", [prompt], 6, names - {"stbl_leaf_stats"}, nospec)

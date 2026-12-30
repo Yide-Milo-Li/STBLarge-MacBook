@@ -19,13 +19,14 @@ DENSE := $(COMMON) $(addprefix $(MODEL)/,gated_residual.cpp gated_residual_colum
 ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache/fault_source.cpp $(REFERENCE)
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 COLUMN_KERNELS := ../compute/kernels_columns.metal $(MODEL)/kernels_qwen4_columns.metal
-FORWARD_KERNELS := $(COLUMN_KERNELS) $(MODEL)/kernels_qwen4_gdn_columns.metal $(MODEL)/kernels_qwen4_mtp.metal
+FORWARD_KERNELS := $(COLUMN_KERNELS) $(MODEL)/kernels_qwen4_gdn_columns.metal $(MODEL)/kernels_qwen4_mtp.metal \
+                   $(MODEL)/kernels_qwen4_tiered.metal
 COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" \
     --column-library $(firstword $(COLUMN_KERNELS)) --qwen4-columns $(lastword $(COLUMN_KERNELS)))
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     gated_residual_columns.cpp gdn_columns.cpp qsa_columns.cpp ple_columns.cpp mtp_decoder.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
-DECODER += $(MODEL)/layer_prefill.cpp
+DECODER += $(addprefix $(MODEL)/,layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp)
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
@@ -287,6 +288,7 @@ test-server-entry: | $(BUILD)
 .PHONY: test-server-http
 test-server-http:
 	python3 -B $(TEST)/test_server_http.py --mock
+	python3 -B $(TEST)/test_server_http.py --mock --tiered-kv
 
 # The editable install keeps both shader trees beside the library. The old build
 # target is also used directly by the device checks.
@@ -324,8 +326,9 @@ include $(TEST)/prefill.mk
 include $(TEST)/forward_f11_columns.mk
 include $(TEST)/dense_host.mk
 include $(TEST)/prefill_trace.mk
+include $(TEST)/tiered_kv.mk
 
 # Every check of this directory that needs only a host compiler, Python and NumPy.
 .PHONY: test-host-all
 test-host-all: test-host test-reference test-prefill test-prefill-batch test-prefill-trace test-dense-host test-draft-entry test-draft-outcome \
-    test-server-entry test-server-http test-suite-entry
+    test-server-entry test-server-http test-suite-entry test-kv-host

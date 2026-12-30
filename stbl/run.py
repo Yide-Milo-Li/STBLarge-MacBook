@@ -565,6 +565,7 @@ def main():
 
     path = backends.choose(model=CKPT)  # (STBL_BACKEND names one)
     lib = ctypes.CDLL(path)
+    backends.metal_kv(path, lib)
     entry = backends.open_entry(path, None, lib, a.reserve, a.mode, ctx=a.ctx, experts=a.experts)
     apply_reserve(a.reserve, a.mode, a.ctx)
     open_model = getattr(lib, entry)
