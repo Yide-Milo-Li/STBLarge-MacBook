@@ -84,6 +84,42 @@ With retention on both sides, enabling `STBL_METAL_PREFILL_BATCH_SWIGLU=1` and p
 242 MiB span left 3,029 slots. Prefill rose from 90.56 to 94.93 tok/s, but both decode windows slowed
 by more than the repeat variation. The 64 MiB budget keeps the extra 43 slots for decode.
 
+## Segmented LRU in decode
+
+Set `STBL_METAL_DECODE_SLRU=1` before opening the model to favor experts used again during decode.
+Enable `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_RETAIN=1` and pass the whole prompt in one
+`stbl_prefill` call starting at position zero. The library may split that call into several spans.
+After retention succeeds, hits can move into a protected segment covering at most three quarters of the cache.
+The other slots absorb new reads. Both segments remain eligible for eviction.
+
+The default is off. MTP and prefetch during fill disable this option. A reset, successful state load or another
+`stbl_prefill` call clears protection. Appending at a nonzero position does not activate it. In particular, a server
+that loads a saved prefix or splits a prompt across calls can reach decode with ordinary LRU. The query
+`stbl_metal_decode_protection_limit(model)` returns the maximum protected slot count, or zero when inactive.
+The number of protected keys can be smaller.
+
+On the 48 GiB M5 Pro at `cc6668f9`, both settings used the same retained pipeline, 3,072 slots, a 64 MiB span
+budget and serial CRC. Each prompt above ran with MTP off in four fresh processes, in off, on, on, off order.
+The first and second windows each contain 512 generated tokens. Rates use total tokens over total time.
+
+| Input | Decode slot reads, 1,024 tokens | First 512, tok/s | Next 512, tok/s | Overall, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 16,944 → 15,867 | 20.14 → 20.51 | 19.43 → 20.08 | 19.78 → 20.29 |
+| Code | 19,592 → 17,627 | 19.24 → 19.62 | 18.99 → 19.54 | 19.11 → 19.58 |
+
+The runs saved 4.39 GiB and 8.01 GiB of logical expert reads respectively. Prefill read counts, prompt logits,
+generated tokens and final saved state matched within each comparison. Each pair of runs used the same
+repeated training input. This small screen does not establish a gain for other capacities, prompts or HTTP traffic.
+
+To check activation and continuation, use the same checkpoint and token IDs as above. Repeat with `--draft`
+to check that MTP keeps ordinary LRU.
+
+```sh
+STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU=1 \
+  python3 -B stbl/metal/tests/decode/test_layer_prefill.py --retain --lib stbl/libstbl-metal-qwen4.dylib \
+    --ckpt "$CKPT" --ids "$IDS" --positions 65 --capacity 512 --budget 3145728
+```
+
 ## Diagnostics
 
 `stbl_metal_prefill_stats(model, out, count)` writes up to five numbers about the last prompt: spans, positions of a full span, bytes
