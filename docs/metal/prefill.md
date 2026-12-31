@@ -90,18 +90,21 @@ by more than the repeat variation. The 64 MiB budget keeps the extra 43 slots fo
 
 ## Segmented LRU in decode
 
-Set `STBL_METAL_DECODE_SLRU=1` before opening the model to favor experts used again during decode.
-Enable `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_RETAIN=1` and pass the whole prompt in one
-`stbl_prefill` call starting at position zero. The library may split that call into several spans.
-After retention succeeds, hits can move into a protected segment covering at most three quarters of the cache.
-The other slots absorb new reads. Both segments remain eligible for eviction.
+Segmented LRU favors experts used again during decode. Hits can move into a protected segment covering at most three
+quarters of the cache. The other slots absorb new reads. Both segments remain eligible for eviction.
 
-With MTP the option needs neither retention nor a single prompt call. Protection starts at the first decode forward
-that finds the expert cache full, also after a session load or an append. There the limit adapts. Each miss lowers
-it by five slots and each hit raises it by two, up to the same three quarters. A working set that no longer matches
-the text gives its slots back while more than two in seven lookups miss.
+With MTP it is on by default. Protection starts at the first decode forward that finds the expert cache full, also
+after a session load or an append. The limit adapts: each miss lowers it by five slots and each hit raises it by two,
+up to the three quarters. A working set that no longer matches the text gives its slots back while more than two in
+seven lookups miss. Set `STBL_METAL_DECODE_SLRU=0` before opening the model to keep plain LRU.
+[Measurements](results.md#segmented-lru-with-drafts) cover three texts.
 
-The default is off. Prefetch during fill disables this option. A reset, successful state load or another
+Without MTP it is off by default and the limit does not adapt. Set `STBL_METAL_DECODE_SLRU=1` before opening the
+model, enable `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_RETAIN=1`, and pass the whole prompt in one
+`stbl_prefill` call starting at position zero. The library may split that call into several spans. Protection starts
+after retention succeeds.
+
+Prefetch during fill disables segmented LRU. A reset, successful state load or another
 `stbl_prefill` call clears protection. With MTP off, appending at a nonzero position does not activate it. In
 particular, a server that loads a saved prefix or splits a prompt across calls can then reach decode with ordinary
 LRU. The query `stbl_metal_decode_protection_limit(model)` returns the maximum protected slot count, or zero when
@@ -121,7 +124,7 @@ generated tokens and final saved state matched within each comparison. Each pair
 repeated training input. This small screen does not establish a gain for other capacities, prompts or HTTP traffic.
 
 To check activation and continuation, use the same checkpoint and token IDs as above. Repeat with `--draft`
-to check that MTP activates protection in decode instead of at the end of the prompt.
+and without the variable to check that MTP activates protection in decode instead of at the end of the prompt.
 
 ```sh
 STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU=1 \

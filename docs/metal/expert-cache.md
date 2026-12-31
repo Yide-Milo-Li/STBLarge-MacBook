@@ -95,7 +95,7 @@ For diagnostics, `stbl_metal_cache_budget(model, uint64_t *out, size_t n)` retur
 bytes per slot, selected slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
 the three slot fields are set. The values describe the decision at open, even after the cache fills.
 
-The [eviction policy](../../stbl/metal/cache/eviction.h) uses LRU by default. With [segmented LRU](prefill.md#segmented-lru-in-decode),
+The [eviction policy](../../stbl/metal/cache/eviction.h) uses LRU during prefill, and in decode without MTP unless asked otherwise. With [segmented LRU](prefill.md#segmented-lru-in-decode),
 hits move to a protected prefix of the same list and misses enter immediately behind it. At the limit, the oldest protected
 slot becomes the newest unprotected one. With MTP the limit falls on misses and recovers on hits. Eviction still scans from the back and skips ineligible slots in both segments.
 Protection changes eviction order without pinning keys, allocating a second list or displacing any slots.

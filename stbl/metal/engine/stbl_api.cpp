@@ -240,7 +240,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     const bool drafts = draft_option("STBL_DSPARK", 0);
-    m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", 0) && !prefetch_on_fill;
+    // On by default with drafts, where the limit adapts to misses.
+    m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", drafts) && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");

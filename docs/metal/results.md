@@ -169,6 +169,35 @@ cost 0.8 to 0.9 seconds, so resident KV was faster in all six pairs, by 0.3% to 
 proportion to the slots, a window pays for itself at about 8% more slots with segmented LRU and 17% with LRU.
 `--kv-policy auto` asks for one eighth. Other slot counts and machines were not measured.
 
+Two runs of commit `b634f22c` filled the context from position zero, with segmented LRU, adaptive drafts and layer-wise
+prefill with pipeline and retention:
+
+| KV | Slots | Prefill of 65,280 positions, s | Decode, tok/s |
+| --- | ---: | ---: | ---: |
+| Resident | 2,739 | 915.8 | 20.36 |
+| 32,768 | 2,900 | 942.6 | 19.89 |
+
+Both gave the output above without compression, pageouts or swap activity. With one run each, the 2.8% between the prefills
+only shows that resident KV did not slow the prompt down. The measurement guard stopped an earlier windowed run
+because a system process used the CPU.
+
+### Segmented LRU with drafts
+
+[Segmented LRU](prefill.md#segmented-lru-in-decode) at `b634f22c` on the 48 GiB M5 Pro, against plain LRU: the first 4,096 tokens
+of the Markdown files of this directory and of `stbl_api.cpp`, then 1,024 generated tokens with adaptive drafts. Context 8,192,
+2,900 slots, resident KV, layer-wise prefill with pipeline and retention. Each text ran in four fresh processes in the order
+LRU, segmented, segmented, LRU.
+
+| Text | LRU, tok/s | Segmented LRU, tok/s | Change | Main expert misses | Expert wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prose | 20.10, 20.06 | 20.65, 20.69 | +2.9% | 43,359 → 40,105 | 18.26 → 17.09 |
+| Code | 18.72, 18.62 | 19.67, 19.76 | +5.6% | 61,953 → 55,004 | 23.58 → 21.39 |
+
+Misses and waits are means of two runs. All four runs of a text gave the same tokens, and none had compression, pageouts or
+swap activity. An earlier start of the prose group is not counted: another process used the CPU in its second run and the
+measurement guard stopped it. At 64K the gain was 10% to 12% with adaptive drafts (table above). A change of topic during decode
+was only simulated. There the adaptive limit cost at most 292 reads more than LRU.
+
 ### Restoring a saved session
 
 An engine with 768 expert slots, drafts off and 32,768 hot positions saved the same 65,280-position prefix

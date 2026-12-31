@@ -71,8 +71,10 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
     if (batch_swiglu or retain) and opened is None:
         raise ValueError("comparison requires Metal prefill statistics")
     protection = getattr(lib, "stbl_metal_decode_protection_limit", None)
-    slru = os.getenv("STBL_METAL_DECODE_SLRU") == "1"
-    if slru and protection is None:
+    # Unset, the option follows the drafts.
+    requested_slru = os.getenv("STBL_METAL_DECODE_SLRU")
+    slru = requested_slru == "1" if requested_slru else draft and os.getenv("STBL_METAL_PREFETCH_FILL") != "1"
+    if requested_slru == "1" and protection is None:
         raise ValueError("segmented LRU requires the Metal decode protection query")
     if protection is not None:
         protection.argtypes, protection.restype = [ct.c_void_p], ct.c_uint32
@@ -95,6 +97,7 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
 
     def continuation(choice):
         result = {}
+        full = slots and not lib.stbl_cache_free_slots(model)
         if draft:
             proposals = (ct.c_int * 7)()
             depth = ok(lib.stbl_draft(model, choice, proposals, (ct.c_float * 7)()))
@@ -104,12 +107,14 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
         for i in range(2):
             choice = ok(lib.stbl_step(model, choice, logits))
             result[f"continuation {i}"] = (choice, bytes(logits))
-        if draft and slru:
+        if draft and protection is not None:
             # MTP starts protection at the first decode forward with a full cache.
-            if lib.stbl_cache_free_slots(model):
+            if requested_slru == "1" and lib.stbl_cache_free_slots(model):
                 raise ValueError("decode protection needs a full cache, lower --capacity")
-            if protection(model) != slots * 3 // 4:
-                raise ValueError(f"drafts did not start decode protection at {slots * 3 // 4} slots")
+            limit = protection(model)
+            if limit not in (0, slots * 3 // 4) or limit and not slru or full and slru and not limit:
+                raise ValueError(f"decode protection of {limit} slots, "
+                                 f"{'full' if full else 'unfilled'} cache of {slots}, option {requested_slru!r}")
         result["continued state"] = save()
         return result
 
