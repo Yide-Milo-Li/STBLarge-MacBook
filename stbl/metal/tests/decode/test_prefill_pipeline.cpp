@@ -303,7 +303,8 @@ void check_pipeline(Fixture &f) {
         const auto cold = pipeline ? f.run() : f.run(kWidth, "0");
         const auto after = c.stats();
         require(after.evictions && after.lookups - before.lookups == total && f.report.demand_misses == total &&
-                after.read_bytes - before.read_bytes == total * c.config().slot_bytes && after.crc_ns > before.crc_ns,
+                after.read_bytes - before.read_bytes >= total * c.config().slot_bytes &&
+                (c.config().side_bytes || after.read_bytes - before.read_bytes == total * c.config().slot_bytes) && after.crc_ns > before.crc_ns,
                 "cold reads, CRC or evictions");
         for (const auto &p : draft.slots())
             require(c.slot(p.slot).generation == p.generation && c.slot(p.slot).pins == 1, "MTP pin replaced");

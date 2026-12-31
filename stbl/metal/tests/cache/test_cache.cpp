@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -612,6 +613,146 @@ void test_load_and_hit() {
     r.cache->release(b);
     CHECK(r.cache->slot(r.find(1, 3)).pins == 0 && r.cache->stats().peak_pinned_slots == 2);
     CHECK(r.find(1, 4) == kNoSlot && r.find(2, 0) == kNoSlot);
+}
+
+// Side data: one more file, whose ranges start anywhere, cross pages and may be empty.
+struct SideStore final : SlotCatalog, ByteSource {
+    static constexpr uint64_t kArea = 40000;
+    explicit SideStore(FakeStore &s) : slots(s) {
+        uint64_t at = 5;
+        for (uint64_t k = 0; k < uint64_t{s.layers} * s.experts; ++k) {
+            SideSource side;
+            side.file = s.layers;
+            side.offset = at;
+            side.bytes[0] = k % 3 == 1 ? 0 : 100 + 4001 * (k % 5);
+            side.bytes[1] = k % 4 == 3 ? 0 : 7 + 3989 * (k % 4);
+            side.at[1] = (side.bytes[0] + 31) / 16 * 16;
+            at += side.bytes[0] + side.bytes[1];
+            sides.push_back(side);
+        }
+        for (uint64_t i = 0; i < at; ++i) file.push_back(static_cast<uint8_t>(pattern(77, i) | 1));  // never zero
+        for (SideSource &side : sides)
+            side.crc32c = stblcrc::crc32c(0, file.data() + side.offset, side.bytes[0] + side.bytes[1]);
+    }
+
+    FakeStore &slots;
+    std::vector<SideSource> sides;
+    std::vector<uint8_t> file;
+    std::atomic<uint64_t> max_chunk{0}, broken{UINT64_MAX}, side_bytes{0};
+    std::atomic<bool> cut{false}, misplaced{false}, unaligned{false};
+
+    bool locate(const ExpertKey &k, SlotSource &out, std::string &error) const override {
+        if (!slots.locate(k, out, error)) return false;
+        out.side = sides[slots.key(k)];
+        if (misplaced) out.side.at[1] = kArea - out.side.bytes[1] + 1;
+        return true;
+    }
+    int64_t read_at(uint32_t f, uint64_t offset, uint8_t *dst, uint64_t bytes, std::string &error) override {
+        if (f < slots.layers) return slots.read_at(f, offset, dst, bytes, error);
+        if (!max_chunk && (offset % 16384 || bytes % 16384 || reinterpret_cast<uintptr_t>(dst) % 16384)) unaligned = true;
+        if (offset <= broken && broken < offset + bytes) {
+            error = "injected side error";
+            return -1;
+        }
+        const uint64_t size = cut ? file.size() / 2 : file.size();
+        uint64_t n = offset < size ? std::min(bytes, size - offset) : 0;
+        if (max_chunk) n = std::min<uint64_t>(n, max_chunk);
+        if (n) memcpy(dst, file.data() + offset, n);
+        side_bytes += n;
+        return static_cast<int64_t>(n);
+    }
+    std::string name(uint32_t f) const override { return f < slots.layers ? slots.name(f) : "side.bin"; }
+
+    // Whether a slot's area holds the key's parts and zeros around them.
+    bool holds(uint64_t key, const uint8_t *area) const {
+        std::vector<uint8_t> want(kArea);
+        const SideSource &s = sides[key];
+        std::copy_n(file.begin() + s.offset, s.bytes[0], want.begin());
+        std::copy_n(file.begin() + s.offset + s.bytes[0], s.bytes[1], want.begin() + s.at[1]);
+        return !memcmp(want.data(), area, kArea);
+    }
+};
+
+struct SideBinder final : SlotBinder {
+    const SideStore &store;
+    FakeBinder &inner;
+    const uint8_t *side;
+    std::atomic<bool> ok{true};
+    SideBinder(const SideStore &s, FakeBinder &b, const uint8_t *a) : store(s), inner(b), side(a) {}
+    bool bind(const BlockBinding &b, std::string &error) override {
+        // The first bind already sees the whole area.
+        if (!store.holds(store.slots.key(b.key), side + uint64_t{b.slot} * SideStore::kArea)) ok = false;
+        return inner.bind(b, error);
+    }
+};
+
+void test_side_data() {
+    std::string error;
+    FakeStore slots(2, 16);
+    SideStore store(slots);
+    FakeBinder binder(slots);
+    std::vector<uint8_t> buffer(6 * kSlot), side(6 * SideStore::kArea, 0xEE);
+    binder.buffer = buffer.data();
+    SideBinder checked(store, binder, side.data());
+    std::unique_ptr<ExpertCache> cache;
+    CacheConfig c = config(6, 4, 1, 0, 3);
+    c.slot_bytes = kSlot, c.layers = 2, c.experts = 16, c.side_bytes = SideStore::kArea;
+    const auto create = [&](uint8_t *area, uint64_t bytes) {
+        return ExpertCache::create(c, buffer.data(), buffer.size(), store, store, checked, make_lru_policy(), cache, error, area, bytes);
+    };
+    CHECK_REFUSED(create(nullptr, side.size()), error, "side buffer");
+    CHECK_REFUSED(create(side.data(), side.size() - 1), error, "does not hold 6 areas");
+    CHECK(create(side.data(), side.size()));
+    CHECK(c.slot_cost() == kSlot + SideStore::kArea);
+
+    const auto lease = [&](uint32_t layer, std::vector<uint32_t> experts, RouteLease &out) {
+        std::vector<ExpertKey> keys;
+        for (uint32_t e : experts) keys.push_back({0, layer, e});
+        return cache->acquire(keys.data(), static_cast<uint32_t>(keys.size()), out, error) &&
+               cache->wait(out, -1, error) == WaitResult::kReady;
+    };
+    // Every key passes through reused slots, whole and in small reads.
+    for (const uint64_t chunk : {0u, 777u}) {
+        store.max_chunk = chunk;
+        for (uint32_t layer = 0; layer < 2; ++layer)
+            for (uint32_t e = 0; e < 16; e += 4) {
+                RouteLease l;
+                CHECK(lease(layer, {e, e + 1, e + 2, e + 3}, l));
+                for (const LeasedSlot &s : l.slots()) CHECK(store.holds(slots.key(s.key), side.data() + s.slot * SideStore::kArea));
+                cache->release(l);
+            }
+    }
+    store.max_chunk = 0;
+    CHECK(checked.ok && binder.all_bytes_ok() && !store.unaligned);
+    const CacheStats st = cache->stats();
+    CHECK(st.loads == 64 && st.read_bytes == 64 * kSlot + store.side_bytes && !st.failed_loads);
+
+    // A failure names the side file, frees the slot and leaves the key loadable. The caller's next
+    // lookup of a key that was never cached must not see it.
+    const auto refused = [&](uint32_t e, const char *stage, const char *why) {
+        const uint32_t free = cache->free_slots();
+        RouteLease l;
+        CHECK(!lease(0, {e}, l) && error.find(stage) != std::string::npos && error.find("side.bin") != std::string::npos &&
+              error.find(why) != std::string::npos);
+        cache->release(l);
+        CHECK(cache->find({0, 0, e}) == kNoSlot && cache->free_slots() >= free);
+    };
+    store.broken = store.sides[4].offset;
+    refused(4, "read failed", "injected side error");
+    store.broken = UINT64_MAX;
+    store.sides[5].crc32c ^= 1;
+    refused(5, "crc failed", "side data has CRC32C");
+    store.sides[5].crc32c ^= 1;
+    store.cut = true;
+    RouteLease late;
+    CHECK(!lease(1, {4}, late) && error.find("short read") != std::string::npos);
+    cache->release(late);
+    store.cut = false;
+    store.misplaced = true;
+    CHECK_REFUSED(lease(0, {4}, late), error, "side bytes at offset", "area of 40000");
+    store.misplaced = false;
+    CHECK(lease(0, {4, 5}, late) && checked.ok);
+    cache->release(late);
 }
 
 void test_reader_wakeup() {
@@ -1643,6 +1784,7 @@ int main(int argc, char **argv) {
     test_segmented_lru();
     test_setup_refusals();
     test_load_and_hit();
+    test_side_data();
     test_reader_wakeup();
     test_free_only_prefetch();
     test_manifest();

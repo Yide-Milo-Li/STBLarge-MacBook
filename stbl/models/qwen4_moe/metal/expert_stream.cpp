@@ -6,6 +6,7 @@
 #include <map>
 #include <utility>
 
+#include "core/crc32c.h"
 #include "core/f11_format.h"
 #include "metal/cache/eviction.h"
 #include "metal/compute/validate.h"
@@ -51,6 +52,7 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     file_paths_.clear();
     exception_file_ = weights::kInvalidFileId;
     exception_bytes_ = 0;
+    side_bytes_ = 0;
 
     // The planner's check of the shape: both projections are K-layout blocks.
     ComputeError cerr;
@@ -83,7 +85,8 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     std::vector<std::string> paths;
     std::map<weights::FileId, uint32_t> file_index;
     weights::FileId exception_file = weights::kInvalidFileId;
-    uint64_t exception_bytes = 0;
+    uint64_t exception_bytes = 0, side_bytes = 0;
+    const auto align16 = [](uint64_t n) { return (n + 15ull) & ~15ull; };
     for (uint32_t layer = 0; layer < layers + mtp_layers; ++layer) {
         const auto group = layer < layers ? weights::ExpertGroup::kMain : weights::ExpertGroup::kMtp;
         const uint32_t local = layer < layers ? layer : layer - layers;
@@ -137,8 +140,20 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
                 entry.source.file = found->second;
             }
             entry.source.offset = d.slot_range.offset;
+            // The index chains the blocks' exceptions, so one read covers an expert's.
+            const Block *const b = entry.blocks;
+            if (b[1].exception_base != b[0].exception_base + b[0].exception_length)
+                return refuse(error, name + ": the exceptions of its blocks are apart");
+            cache::SideSource &side = entry.source.side;
+            side.offset = b[0].exception_base;
+            side.bytes[0] = b[0].exception_length, side.bytes[1] = b[1].exception_length;
+            side.at[1] = align16(side.bytes[0] + f11_k_records_overrun_bytes(ks[0]));
+            side_bytes = std::max(side_bytes, align16(side.at[1] + side.bytes[1] + f11_k_records_overrun_bytes(ks[1])));
         }
     }
+
+    for (Entry &entry : entries) entry.source.side.file = static_cast<uint32_t>(paths.size());
+    paths.push_back(store.file_path(exception_file));
 
     layers_ = layers;
     mtp_layers_ = mtp_layers;
@@ -148,6 +163,33 @@ bool StoreSlotCatalog::load(const weights::WeightStore &store, const RoutedShape
     file_paths_.swap(paths);
     exception_file_ = exception_file;
     exception_bytes_ = exception_bytes;
+    side_bytes_ = side_bytes;
+    return true;
+}
+
+bool StoreSlotCatalog::checksum_exceptions(const weights::WeightStore &store, std::string &error) {
+    // The entries' ranges follow one another in catalog order.
+    std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(exception_bytes_, 8ull << 20)));
+    uint64_t have = 0, end = 0;  // the chunk is the file's [end - have, end)
+    for (Entry &entry : entries_) {
+        cache::SideSource &side = entry.source.side;
+        uint64_t at = side.offset;
+        const uint64_t stop = at + side.bytes[0] + side.bytes[1];
+        uint32_t crc = 0;
+        while (at < stop) {
+            if (at >= end || at < end - have) {
+                weights::Error werr;
+                have = std::min<uint64_t>(chunk.size(), exception_bytes_ - at);
+                if (!store.read_into(weights::ByteRange{exception_file_, at, have}, chunk.data(), static_cast<size_t>(have), werr))
+                    return refuse(error, "exception list: " + werr.format());
+                end = at + have;
+            }
+            const uint64_t n = std::min(stop, end) - at;
+            crc = stblcrc::crc32c(crc, chunk.data() + (at - (end - have)), static_cast<size_t>(n));
+            at += n;
+        }
+        side.crc32c = crc;
+    }
     return true;
 }
 
@@ -248,6 +290,19 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     uint64_t slot_total = 0, exception_total = 0;
     if (!checked_add_u64(s->catalog_.exception_bytes(), guard, exception_total))
         return refuse(error, "the exception list overflows uint64");
+    cache::CacheConfig apart = cc;
+    apart.side_bytes = s->catalog_.side_bytes();
+    // The plan below may still lower the capacity, which favours the slots further.
+    const uint64_t most = budget ? budget->slots_that_fit(apart, dispatcher.device_caps().max_buffer_length_bytes) : cc.capacity;
+    uint64_t sides = 0;
+    const bool fits = checked_mul_u64(most, apart.side_bytes, sides);
+    s->slot_exceptions_ = config.exceptions == ExceptionPlace::kSlots ||
+                          (config.exceptions == ExceptionPlace::kAuto && fits && sides < exception_total);
+    if (s->slot_exceptions_) {
+        cc = apart;
+        exception_total = 0;
+        if (!s->catalog_.checksum_exceptions(store, error)) return false;
+    }
     if (plan) plan(cc, exception_total);
     if (budget) {
         if (!checked_add_u64(budget->pending, exception_total, budget->pending))
@@ -255,35 +310,36 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         if (!budget->limit(cc, dispatcher.device_caps().max_buffer_length_bytes, error)) return false;
         s->config_.capacity = cc.capacity;
     }
-    if (!checked_mul_u64(cc.capacity, cc.slot_bytes, slot_total))
+    if (!checked_mul_u64(cc.capacity, cc.slot_bytes, slot_total) ||
+        (s->slot_exceptions_ && !checked_mul_u64(cc.capacity, cc.side_bytes, exception_total)))
         return refuse(error, "the cache buffer overflows uint64");
     ComputeError cerr;
     if (!dispatcher.alloc_shared(slot_total, s->slots_, cerr)) {
         return refuse(error, "cache buffer of " + std::to_string(slot_total) + " bytes: " + cerr.format());
     }
     if (!dispatcher.alloc_shared(exception_total, s->exceptions_, cerr)) {
-        return refuse(error, "exception list of " + std::to_string(exception_total) + " bytes: " + cerr.format());
+        return refuse(error, "exceptions of " + std::to_string(exception_total) + " bytes: " + cerr.format());
     }
     uint8_t *exceptions = static_cast<uint8_t *>(s->exceptions_.contents());
-    const uint64_t list_bytes = s->catalog_.exception_bytes();
-    if (list_bytes != 0) {
+    if (!s->slot_exceptions_) {
+        const uint64_t list_bytes = s->catalog_.exception_bytes();
         weights::Error werr;
-        if (!store.read_into(weights::ByteRange{s->catalog_.exception_file(), 0, list_bytes}, exceptions,
-                             static_cast<size_t>(list_bytes), werr)) {
+        if (list_bytes && !store.read_into(weights::ByteRange{s->catalog_.exception_file(), 0, list_bytes}, exceptions,
+                                           static_cast<size_t>(list_bytes), werr)) {
             return refuse(error, "exception list: " + werr.format());
         }
+        memset(exceptions + list_bytes, 0, static_cast<size_t>(guard));
     }
-    memset(exceptions + list_bytes, 0, static_cast<size_t>(guard));
 
     if (!s->files_.open(s->catalog_.file_paths(), config.uncached_reads, error)) return false;
     s->binder_.reset(new MetalSlotBinder(dispatcher, s->slots_, s->catalog_, config.block_check));
 
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
-    // Unless a caller chooses, limit concurrent checks to the two measured M5 Pro cache configurations.
+    // Unless a caller chooses, limit concurrent parts of a load to the measured M5 Pro configuration.
     const auto &caps = dispatcher.device_caps();
     const bool measured = config.uncached_reads && cc.readers == 8 && cc.slot_bytes == kQwen4SlotBytes &&
-                          (cc.capacity == 2048 || cc.capacity == 5120) && caps.has_unified_memory && caps.name == "Apple M5 Pro";
+                          caps.has_unified_memory && caps.name == "Apple M5 Pro";
     cc.parallel_crc = config.slot_crc == SlotCrc::kParallel || (config.slot_crc == SlotCrc::kMeasured && measured);
     s->parallel_crc_ = cc.parallel_crc;
     cache::ByteSource *source = &s->files_;
@@ -292,7 +348,8 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         source = config.fault_source;
     }
     if (!cache::ExpertCache::create(cc, static_cast<uint8_t *>(s->slots_.contents()), s->slots_.bytes(), s->catalog_,
-                                    *source, *s->binder_, cache::make_lru_policy(), s->cache_, error)) {
+                                    *source, *s->binder_, cache::make_lru_policy(), s->cache_, error,
+                                    s->slot_exceptions_ ? exceptions : nullptr, s->slot_exceptions_ ? exception_total : 0)) {
         return false;
     }
     out = std::move(s);
@@ -326,9 +383,17 @@ bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &
         p.layout = WeightLayout::kF11K;
         p.weights = &slots_;
         p.weights_slice = slots_.slice(slot_at + e->source.blocks[b].offset, e->source.blocks[b].bytes);
-        p.exception_mode = ExceptionBindingMode::kGlobalList;
         p.exceptions = &exceptions_;
-        p.exceptions_slice = exceptions_.slice(0, exceptions_.bytes());
+        if (slot_exceptions_) {
+            // The window runs to the next block's exceptions, or the end of the area.
+            const uint64_t area = catalog_.side_bytes(), at = e->source.side.at[b];
+            const uint64_t end = b + 1 < cache::kSlotBlocks ? e->source.side.at[b + 1] : area;
+            p.exception_mode = ExceptionBindingMode::kBoundedWindow;
+            p.exceptions_slice = exceptions_.slice(leased.slot * area + at, end - at);
+        } else {
+            p.exception_mode = ExceptionBindingMode::kGlobalList;
+            p.exceptions_slice = exceptions_.slice(0, exceptions_.bytes());
+        }
         p.exception_base = e->blocks[b].exception_base;
         p.exception_length = e->blocks[b].exception_length;
     }

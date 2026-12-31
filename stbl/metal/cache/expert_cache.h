@@ -18,8 +18,8 @@
 // The order of evictions: a layer's cached routes become most recently used, its misses take slots
 // in rank order, a prefetch that its layer did not route becomes least recently used. A slot that is pinned, awaited, held or still loading is never taken.
 //
-// A load runs on a reader thread: one read of the whole slot into the buffer, then a CRC32C of
-// each block against the catalog's, then the binder for each block in order. The slot is published
+// A load runs on a reader thread: one read of the whole slot into the buffer, its side data if the
+// cache has any, a CRC32C of each against the catalog's, then the binder for each block in order. The slot is published
 // only when all of that succeeded; otherwise it returns to the free list and every lookup waiting
 // on it fails with a message naming the key, the stage, the file and the offset.
 //
@@ -63,11 +63,22 @@ struct BlockSpec {
     uint32_t crc32c = 0;  // of the block's bytes
 };
 
+// What a slot needs from a second file, one part a block, back to back from `offset`. Part b is
+// copied to at[b] of the slot's side area, and every other byte of the area is zero.
+struct SideSource {
+    uint32_t file = 0;
+    uint64_t offset = 0;
+    uint64_t bytes[kSlotBlocks] = {};
+    uint64_t at[kSlotBlocks] = {};
+    uint32_t crc32c = 0;  // of all parts
+};
+
 // Where a key's slot is in the store: slot_bytes bytes of `file` from `offset`.
 struct SlotSource {
     uint32_t file = 0;
     uint64_t offset = 0;
     BlockSpec blocks[kSlotBlocks];
+    SideSource side;  // read only by a cache with side_bytes
 };
 
 class SlotCatalog {
@@ -107,6 +118,7 @@ public:
 struct CacheConfig {
     uint32_t capacity = 0;        // slots
     uint64_t slot_bytes = 0;
+    uint64_t side_bytes = 0;      // of a slot's area in the side buffer; 0: no side data
     uint32_t layers = 0;          // main layers
     uint32_t experts = 0;
     uint32_t top_k = 0;           // the most keys one acquire takes
@@ -116,8 +128,9 @@ struct CacheConfig {
     bool verify_crc = true;
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
     uint32_t mtp_pins = 0;        // draft experts held alongside the main unions, independent of hints
-    bool parallel_crc = false;  // Allow independent checks of a slot's two blocks on Apple platforms.
+    bool parallel_crc = false;  // On Apple platforms, check a slot's parts at once and read its side data beside it.
 
+    uint64_t slot_cost() const { return slot_bytes + side_bytes; }  // memory a slot takes
     uint64_t pinned_slots() const { return uint64_t{top_k} * pinned_routes + mtp_pins; }
     uint64_t minimum_slots() const { return pinned_slots() + prefetch_round; }
 };
@@ -192,10 +205,12 @@ public:
     // `buffer` is capacity x slot_bytes bytes that outlive the cache; slot s is at s x slot_bytes.
     // Refuses a shape with a zero, a capacity below top_k x pinned_routes + mtp_pins + prefetch_round, a
     // buffer too small, and no reader thread. The catalog, the source and the binder must outlive
-    // the cache.
+    // the cache. With side_bytes, `side` is capacity x side_bytes bytes with the same lifetime, and
+    // slot s's area there is filled before the slot's blocks are bound.
     static bool create(const CacheConfig &config, uint8_t *buffer, uint64_t buffer_bytes, const SlotCatalog &catalog,
                        ByteSource &source, SlotBinder &binder, std::unique_ptr<EvictionPolicy> policy,
-                       std::unique_ptr<ExpertCache> &out, std::string &error);
+                       std::unique_ptr<ExpertCache> &out, std::string &error, uint8_t *side = nullptr,
+                       uint64_t side_buffer_bytes = 0);
     // Waits for the loads in progress. Loads still queued are dropped.
     ~ExpertCache();
 

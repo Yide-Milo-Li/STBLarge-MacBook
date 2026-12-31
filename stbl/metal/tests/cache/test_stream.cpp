@@ -474,6 +474,8 @@ void run_stream(const Dispatcher &disp, const WeightStore &store, const Args &ar
     cfg.pinned_routes = 2;
     cfg.readers = args.readers;
     cfg.block_check = block_check;
+    // Each check covers one place of the exceptions, the records check the one a decode uses.
+    cfg.exceptions = block_check == F11KBlockCheck::kRecords ? ExceptionPlace::kSlots : ExceptionPlace::kList;
     cfg.sample_store = sample;
     cfg.sample_seed = args.seed;
     std::unique_ptr<ExpertStream> stream;
@@ -490,9 +492,13 @@ void run_stream(const Dispatcher &disp, const WeightStore &store, const Args &ar
         check(stream->sample_report().passed && run.sample_blocks >= 2ull * stream->catalog().layers(), tag + "sample",
               "the sample verification compared " + std::to_string(run.sample_blocks) + " expert blocks");
     }
-    check(stream->exception_guard_bytes() >= f11_k_records_overrun_bytes(shape.hidden), tag + "guard",
-          "the exception list has a guard of " + std::to_string(stream->exception_guard_bytes()) + " bytes");
-    {
+    const uint64_t area = stream->catalog().side_bytes();
+    if (stream->slot_exceptions()) {
+        check(stream->exceptions().bytes() == cfg.capacity * area, tag + "areas",
+              "the exceptions take " + std::to_string(stream->exceptions().bytes()) + " bytes");
+    } else {
+        check(stream->exception_guard_bytes() >= f11_k_records_overrun_bytes(shape.hidden), tag + "guard",
+              "the exception list has a guard of " + std::to_string(stream->exception_guard_bytes()) + " bytes");
         const uint8_t *guard = bytes_of(stream->exceptions()) + stream->catalog().exception_bytes();
         check(std::all_of(guard, guard + stream->exception_guard_bytes(), [](uint8_t b) { return b == 0; }), tag + "guard zero",
               "the guard after the exception list is not zero");
@@ -529,13 +535,27 @@ void run_stream(const Dispatcher &disp, const WeightStore &store, const Args &ar
             ++run.route_sets;
             for (size_t r = 0; r < lease.slots().size(); ++r) {
                 const cache::LeasedSlot &leased = lease.slots()[r];
-                // Both projections see the whole list and its guard, wherever their exceptions are.
-                const uint64_t whole = stream->exceptions().bytes();
-                check(ready[r].expert_id == set.experts[r] && ready[r].gate_up.exceptions_slice.length_bytes == whole &&
-                          ready[r].down.exceptions_slice.length_bytes == whole &&
-                          ready[r].gate_up.exceptions_slice.offset_bytes == 0 && ready[r].down.exceptions_slice.offset_bytes == 0,
-                      at + " ready slot", "rank " + std::to_string(r) + " is not expert " + std::to_string(set.experts[r]) +
-                                              " over the whole exception list");
+                // Both projections see the whole list and its guard, wherever their exceptions are,
+                // or their part of the slot's area, up to a zero guard.
+                bool placed = ready[r].expert_id == set.experts[r];
+                uint64_t from = leased.slot * area;
+                for (const ReadyProjection *p : {&ready[r].gate_up, &ready[r].down}) {
+                    const uint64_t begin = p->exceptions_slice.offset_bytes, bytes = p->exceptions_slice.length_bytes;
+                    if (!stream->slot_exceptions()) {
+                        placed = placed && begin == 0 && bytes == stream->exceptions().bytes();
+                        continue;
+                    }
+                    std::vector<uint8_t> want(bytes);
+                    Error werr;
+                    placed = placed && begin == from && begin + bytes <= (leased.slot + 1) * area &&
+                             bytes >= p->exception_length + f11_k_records_overrun_bytes(shape.inter) &&
+                             store.read_into({stream->catalog().exception_file(), p->exception_base, p->exception_length}, want.data(),
+                                             static_cast<size_t>(p->exception_length), werr) &&
+                             !memcmp(want.data(), bytes_of(stream->exceptions()) + begin, static_cast<size_t>(bytes));
+                    from = begin + bytes;
+                }
+                check(placed, at + " ready slot", "rank " + std::to_string(r) + " is not expert " + std::to_string(set.experts[r]) +
+                                                      " over its exceptions");
                 ++run.leased_slots;
                 if (leased.generation > 1) ++run.reused_slots;
                 const bool same = memcmp(bytes_of(stream->slots()) + leased.buffer_offset,
@@ -555,14 +575,15 @@ void run_stream(const Dispatcher &disp, const WeightStore &store, const Args &ar
                 // exception slice ends with the format's slack is refused for a block bound by its
                 // records, which needs the guard, and runs for a block bound by the full scan.
                 const ReadyProjection &g = ready[0].gate_up;
-                const uint64_t end = g.exception_base + g.exception_length;
+                const uint64_t end = (stream->slot_exceptions() ? 0 : g.exception_base) + g.exception_length;
                 ProjectionView view;
                 view.rows = shape.inter * 2;
                 view.k = shape.hidden;
                 view.layout = WeightLayout::kF11K;
                 view.weights = g.weights_slice;
                 view.exception_mode = g.exception_mode;
-                view.exceptions = stream->exceptions().slice(0, std::max(end + f11::kSlack, (end & ~3ull) + 8ull));
+                view.exceptions = stream->exceptions().slice(g.exceptions_slice.offset_bytes,
+                                                             std::max(end + f11::kSlack, (end & ~3ull) + 8ull));
                 view.exception_base = g.exception_base;
                 view.exception_length = g.exception_length;
                 view.input = rig.x.slice(0, rig.out_bytes);

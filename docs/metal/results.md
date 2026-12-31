@@ -88,9 +88,9 @@ time, every prompt from an empty cache:
   without it. `make -C stbl/metal/engine bench-bf16-tiles` measures that for every shape. The limits in `selects_bf16_tiles` come from it.
   The table is from a session that still ran three more shapes as separate dispatches from width five, up to 0.7 ms a forward.
 
-## F11 columns
+## F11 columns and exceptions
 
-The output keeps every bit. All numbers are from the 48 GiB M5 Pro.
+Two changes that leave every bit of the output as it was. All numbers are from the 48 GiB M5 Pro.
 
 ### F11 for five to eight positions
 
@@ -110,6 +110,12 @@ table therefore understates the gain.
 
 Layer-wise prefill of 4,096 tokens fell from 45.4 and 45.1 s to 38.6 and 38.5 s for prose, and from 46.7 and 46.3 s to 40.3 and
 40.2 s for code. Decode did not change by more than the spread between runs.
+
+### Exceptions with the slots
+
+One list of the [exceptions](expert-cache.md#exceptions) of all experts takes 935 MB. Keeping them with the slots buys 131 to 133
+more slots at 2,900. Each load then has a second, small read. Done after the slot's read, it cost more than the extra slots saved, so
+the reader now does both at once and checks all parts at once.
 
 ## Memory
 

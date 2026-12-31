@@ -42,8 +42,9 @@ Metal needs both stores, so leave `STBL_F11` and `STBL_F11_RES` unset or at `1`.
 shard headers. If the load says that a store does not match, move the store away and run the command again.
 
 F11 preserves the original BF16 words. Keep the checkpoint for verification and raw tensors. A routed expert takes
-4,374,528 bytes to read on a cache miss, down from 6,291,456 bytes in BF16. The shared exception list and index
-also take space. To check the data and measure the stores, set `CKPT` to the absolute checkpoint path and run
+4,374,528 bytes and about 89 KB of [exceptions](expert-cache.md#exceptions) to read on a cache miss, down from
+6,291,456 bytes in BF16. The index also takes space. To check the data and measure the stores, set `CKPT` to the
+absolute checkpoint path and run
 
 ```sh
 make -C stbl/metal/weights verify CKPT="$CKPT" MODE=full JSON="$PWD/f11-full.json"
@@ -63,7 +64,8 @@ This may slow a scan, especially on repeated runs. The same bytes are compared, 
 
 ## Memory
 
-The experts share one buffer with 4,374,528 bytes per slot. Without a cache limit, both `run` and `serve` use these defaults.
+The experts share one buffer with 4,374,528 bytes per slot, and a second one with 116 KB per slot for their
+[exceptions](expert-cache.md#exceptions). Without a cache limit, both `run` and `serve` use these defaults.
 
 | Machine | Context | Slots | Buffer |
 | --- | --- | ---: | ---: |
@@ -103,7 +105,7 @@ will keep that much memory free. Other applications and temporary allocations ca
   `STBL_CACHE_RESERVE_GIB` overrides that session allowance. Use finite, nonnegative values for all budgets,
   including `--session-budget-gib` when no other limit is set.
 - In `stblarge run`, `stblarge serve` and `stbl/run.py`, a positive `--experts N` fixes the slot count and takes
-  precedence over automatic limits. Zero leaves sizing automatic. Each 256 slots cost 1,068 MiB.
+  precedence over automatic limits. Zero leaves sizing automatic. Each 256 slots cost 1,096 MiB.
   Rebuild an older Metal library before using limits or tiered KV.
 
 ## Options
@@ -116,7 +118,7 @@ The experimental [tiered KV cache](tiered-kv.md) keeps recent BF16 rows in memor
 a private file. `STBL_METAL_KV_HOT` sets the window in tokens. Leave it unset for the resident cache.
 
 `stblarge run` and `stblarge serve` draft with the checkpoint's MTP layer, as on CUDA. The output is the same with and without
-drafts. The library also reads these variables. Segmented LRU is on with drafts, the two marked with a star are on for the M5 Pro,
+drafts. The library also reads these variables. Segmented LRU is on with drafts, those marked with a star are on for the M5 Pro,
 and the others are off by default.
 Set to `1` they turn on, and to `0` they turn off. The output is the same either way.
 

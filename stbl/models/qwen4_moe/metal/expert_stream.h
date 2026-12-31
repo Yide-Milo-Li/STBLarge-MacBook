@@ -2,7 +2,7 @@
 
 // The Metal side of the expert cache (metal/cache/expert_cache.h) for Qwen4's routed experts: a
 // catalog over the weight store, a binder that hands each streamed block to the dispatcher, and
-// ExpertStream, which owns the cache buffer, the resident exception list and the cache itself.
+// ExpertStream, which owns the cache buffer, the exceptions and the cache itself.
 //
 // What is checked, and when, follows the CUDA engine (stbl/core/f11_store.cu), which verifies the
 // store when it opens it and streams without a check per slot:
@@ -13,8 +13,10 @@
 //                (F11KBlockCheck::kRecords): O(rows) instead of the O(rows * k) scan
 // ExpertStreamConfig::block_check = kFullScan brings the scan of every code back for a run.
 //
-// The exception list is allocated with a zeroed guard after its last byte, which the dispatcher
-// requires of every view of a block bound by its records (f11_k_records_overrun_bytes, types.h).
+// A block's exceptions lie in exc.bin, 0.09 of the 4.3 MB of an expert. ExpertStream keeps them with the
+// slot (the cache's side data) or, where that takes less memory, the whole list for all experts.
+// Either way a zeroed guard follows them, which the dispatcher requires of every view of a block
+// bound by its records (f11_k_records_overrun_bytes, types.h).
 //
 // One layer:
 //   cache().acquire(keys, n, lease, error)       the layer's routes, in rank order
@@ -92,6 +94,11 @@ public:
     stbl::metal::weights::FileId exception_file() const { return exception_file_; }
     // Length of the exc.bin prefix addressed by the enabled groups, before the zero guard.
     uint64_t exception_bytes() const { return exception_bytes_; }
+    // The side area that holds any one expert's exceptions, each block's with its guard.
+    uint64_t side_bytes() const { return side_bytes_; }
+    // Reads the exception prefix once and records each expert's CRC32C, which the store's index
+    // does not have. A slot's later read is checked against it.
+    bool checksum_exceptions(const stbl::metal::weights::WeightStore &store, std::string &error);
 
 private:
     uint32_t layers_ = 0;
@@ -102,6 +109,7 @@ private:
     std::vector<std::string> file_paths_;
     stbl::metal::weights::FileId exception_file_ = stbl::metal::weights::kInvalidFileId;
     uint64_t exception_bytes_ = 0;
+    uint64_t side_bytes_ = 0;
 };
 
 // Binds the blocks of streamed slots in one cache buffer. Called from the cache's reader threads,
@@ -125,10 +133,15 @@ private:
     stbl::metal::compute::F11KBlockCheck check_;
 };
 
-// Whether a reader checks the CRC32C of a slot's two blocks one after the other or at once (macOS
-// only). kMeasured runs them at once in the configurations where that was measured to be faster;
-// the other two are for runs that compare settings. Both blocks are always checked before a bind.
+// Whether a reader runs the parts of a load one after the other or at once (macOS only): the read of
+// the exceptions beside the slot's, then the CRC32C of each. kMeasured runs them at once where that was
+// measured to be faster; the other two are for runs that compare settings. Every part is checked
+// before a bind.
 enum class SlotCrc : uint8_t { kMeasured, kSerial, kParallel };
+
+// Where the F11 exceptions of cached experts are: in one list of all experts, or with each slot.
+// kAuto takes the smaller for the requested capacity.
+enum class ExceptionPlace : uint8_t { kAuto, kList, kSlots };
 
 struct ExpertStreamConfig {
     RoutedShape shape = kQwen4RoutedShape;
@@ -140,6 +153,7 @@ struct ExpertStreamConfig {
     // F_NOCACHE and no read-ahead on macOS, the setting the drive was measured with.
     bool uncached_reads = true;
     SlotCrc slot_crc = SlotCrc::kMeasured;
+    ExceptionPlace exceptions = ExceptionPlace::kAuto;
     // The store's sample verification when the stream opens. A caller that has just run it on the
     // same open store may turn it off.
     bool sample_store = true;
@@ -160,13 +174,14 @@ struct LoadAllReport {
 
 class ExpertStream {
 public:
-    // Run once with the actual slot geometry and guarded exceptions, before allocating the slot pool.
+    // Run once with the actual slot geometry and the bytes of a guarded exception list (0 if the
+    // exceptions lie with the slots), before allocating the slot pool.
     using PlanBuffers = std::function<void(const stbl::metal::cache::CacheConfig &, uint64_t exception_bytes)>;
     // Reads the catalog, verifies a sample of the store, allocates the cache buffer
-    // (capacity * slot_bytes) and the exception list with its guard, reads the list, opens the
+    // (capacity * slot_bytes) and the exceptions' buffer, reads the exceptions, opens the
     // layer files and starts the cache with LRU eviction. `dispatcher` and `store` must outlive
     // the stream. Refuses a shape whose expert count differs from the store's.
-    // With a budget, count the guarded exception list and limit the slots before allocating either buffer.
+    // With a budget, count the exceptions and limit the slots before allocating either buffer.
     static bool open(const stbl::metal::compute::Dispatcher &dispatcher,
                      const stbl::metal::weights::WeightStore &store,
                      const ExpertStreamConfig &config,
@@ -187,15 +202,18 @@ public:
     // What config().slot_crc came to on this device.
     bool parallel_crc() const { return parallel_crc_; }
     const stbl::metal::compute::DeviceBuffer &slots() const { return slots_; }
-    // The enabled exception prefix followed by the zero guard.
+    // Whether each slot has its own exceptions. Slot s then has catalog().side_bytes() bytes of
+    // exceptions() from s times that on. Otherwise the buffer holds the enabled exception prefix,
+    // followed by the zero guard.
+    bool slot_exceptions() const { return slot_exceptions_; }
     const stbl::metal::compute::DeviceBuffer &exceptions() const { return exceptions_; }
-    uint64_t exception_guard_bytes() const { return exceptions_.bytes() - catalog_.exception_bytes(); }
+    uint64_t exception_guard_bytes() const { return slot_exceptions_ ? 0 : exceptions_.bytes() - catalog_.exception_bytes(); }
     // What the sample verification at open covered; mode kMetadata and passed false if it was off.
     const stbl::metal::weights::VerifyReport &sample_report() const { return sample_report_; }
 
     // The loader's check before the device reads a slot: the slot must be ready,
-    // hold `leased.key` and be of `leased.generation`. Fills both projections with the global
-    // exception list and the full exception slice. The result is valid while the lease's pin lasts.
+    // hold `leased.key` and be of `leased.generation`. Fills both projections with the slot's
+    // exceptions, or the global list. The result is valid while the lease's pin lasts.
     bool ready_slot(const stbl::metal::cache::LeasedSlot &leased, ReadyExpertSlot &out, std::string &error) const;
     // Every slot of a lease that wait() reported ready, in the order of the lease's keys.
     bool ready_slots(const stbl::metal::cache::RouteLease &lease,
@@ -214,6 +232,7 @@ private:
 
     ExpertStreamConfig config_;
     bool parallel_crc_ = false;
+    bool slot_exceptions_ = false;
     StoreSlotCatalog catalog_;
     stbl::metal::weights::VerifyReport sample_report_;
     stbl::metal::compute::DeviceBuffer slots_;

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -65,13 +67,24 @@ uint64_t elapsed_ns(std::chrono::steady_clock::time_point from) {
 
 }  // namespace
 
+// Uncached reads bypass the file cache only between page boundaries, 16 KiB on Apple silicon.
+constexpr uint64_t kPage = 16384;
+
+struct FreeDelete {
+    void operator()(uint8_t *p) const { std::free(p); }
+};
+
 struct ExpertCache::Impl {
-    Impl(const CacheConfig &c, uint8_t *b, const SlotCatalog &cat, ByteSource &src, SlotBinder &bind,
+    Impl(const CacheConfig &c, uint8_t *b, uint8_t *s, const SlotCatalog &cat, ByteSource &src, SlotBinder &bind,
          std::unique_ptr<EvictionPolicy> p)
-        : cfg(c), buffer(b), catalog(cat), source(src), binder(bind), policy(std::move(p)) {}
+        : cfg(c), buffer(b), side(s), catalog(cat), source(src), binder(bind), policy(std::move(p)) {}
 
     const CacheConfig cfg;
     uint8_t *const buffer;
+    uint8_t *const side;
+    // A page-aligned part for each reader, which takes the pages around a slot's side data.
+    std::unique_ptr<uint8_t, FreeDelete> side_pages;
+    uint64_t side_window() const { return (cfg.side_bytes + kPage - 1) / kPage * kPage + kPage; }
     const SlotCatalog &catalog;
     ByteSource &source;
     SlotBinder &binder;
@@ -119,6 +132,17 @@ struct ExpertCache::Impl {
                         std::to_string(b.offset) + " of a slot of " + std::to_string(cfg.slot_bytes) + " bytes";
                 return false;
             }
+        }
+        if (!cfg.side_bytes) return true;
+        uint64_t end = 0;
+        for (uint32_t b = 0; b < kSlotBlocks; ++b) {
+            const uint64_t at = out.side.at[b], bytes = out.side.bytes[b];
+            if (at < end || at > cfg.side_bytes || bytes > cfg.side_bytes - at) {
+                error = key_text(key) + ": the store places " + std::to_string(bytes) + " side bytes at offset " + std::to_string(at) +
+                        " of an area of " + std::to_string(cfg.side_bytes) + " bytes";
+                return false;
+            }
+            end = at + bytes;
         }
         return true;
     }
@@ -225,9 +249,10 @@ struct ExpertCache::Impl {
         done_cv.notify_all();
     }
 
-    void fail_load(const std::shared_ptr<Load> &load, const char *stage, uint64_t file_offset, const std::string &detail) {
+    void fail_load(const std::shared_ptr<Load> &load, const char *stage, uint32_t file, uint64_t file_offset,
+                   const std::string &detail) {
         drop_load(load, key_text(load->key) + ": " + stage + " failed for slot " + std::to_string(load->slot) +
-                            " generation " + std::to_string(load->generation) + ", file " + source.name(load->source.file) +
+                            " generation " + std::to_string(load->generation) + ", file " + source.name(file) +
                             " offset " + std::to_string(file_offset) + ": " + detail);
         ++stats.failed_loads;
     }
@@ -318,10 +343,64 @@ struct ExpertCache::Impl {
         }
     };
 
-    void reader();
+    // One read of a load, and how far it came.
+    struct Transfer {
+        uint64_t got = 0, ns = 0;
+        bool ok = true;
+        std::string why;
+    };
+    void transfer(uint32_t file, uint64_t offset, uint8_t *dst, uint64_t bytes, uint64_t wanted, Transfer &out) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (out.ok && out.got < wanted) {
+            const int64_t n = source.read_at(file, offset + out.got, dst + out.got, bytes - out.got, out.why);
+            if (n == 0) out.why = "short read: " + std::to_string(out.got) + " of " + std::to_string(wanted) + " bytes";
+            if (n <= 0) out.ok = false;
+            else out.got += static_cast<uint64_t>(n);
+        }
+        out.ns = elapsed_ns(t0);
+    }
+    // The whole pages around a slot's side data. The file may end in the last one, after the wanted bytes.
+    void fetch_side(const SideSource &src, uint8_t *pages, Transfer &out) {
+        const uint64_t from = src.offset / kPage * kPage, wanted = src.offset - from + src.bytes[0] + src.bytes[1];
+        transfer(src.file, from, pages, (wanted + kPage - 1) / kPage * kPage, wanted, out);
+    }
+    // Checks the fetched data and lays it out in the slot's area, which nothing else touches before
+    // the slot is published.
+    bool place_side(const SideSource &src, const uint8_t *pages, uint8_t *dst, std::string &why) const {
+        const uint8_t *from = pages + src.offset % kPage;
+        const uint32_t crc = cfg.verify_crc ? slot_crc32c(from, src.bytes[0] + src.bytes[1]) : src.crc32c;
+        if (crc != src.crc32c) {
+            why = "the side data has CRC32C " + std::to_string(crc) + ", the store records " + std::to_string(src.crc32c);
+            return false;
+        }
+        uint64_t end = 0;
+        for (uint32_t b = 0; b < kSlotBlocks; ++b) {
+            std::memset(dst + end, 0, src.at[b] - end);
+            std::memcpy(dst + src.at[b], from, src.bytes[b]);
+            from += src.bytes[b];
+            end = src.at[b] + src.bytes[b];
+        }
+        std::memset(dst + end, 0, cfg.side_bytes - end);
+        return true;
+    }
+
+    // job(0) .. job(count - 1), at once if the configuration and the platform allow it. Returns after all.
+    template <class Job>
+    void run_parts(size_t count, Job job) const {
+#ifdef __APPLE__
+        if (cfg.parallel_crc && count > 1) {
+            dispatch_apply_f(count, DISPATCH_APPLY_AUTO, &job, [](void *context, size_t i) { (*static_cast<Job *>(context))(i); });
+            return;
+        }
+#endif
+        for (size_t i = 0; i < count; ++i) job(i);
+    }
+
+    void reader(uint32_t index);
 };
 
-void ExpertCache::Impl::reader() {
+void ExpertCache::Impl::reader(uint32_t index) {
+    uint8_t *const pages = side_pages ? side_pages.get() + index * side_window() : nullptr;
     std::unique_lock<std::mutex> lock(mu);
     for (;;) {
         work_cv.wait(lock, [this] { return stop || work_queued(); });
@@ -346,29 +425,20 @@ void ExpertCache::Impl::reader() {
         const SlotSource src = load->source;
         lock.unlock();
 
-        auto t0 = std::chrono::steady_clock::now();
-        uint64_t got = 0;
-        bool ok = true;
-        while (got < cfg.slot_bytes) {
-            const int64_t n = source.read_at(src.file, src.offset + got, dst + got, cfg.slot_bytes - got, detail);
-            if (n < 0) {
-                ok = false;
-                break;
-            }
-            if (n == 0) {
-                detail = "short read: " + std::to_string(got) + " of " + std::to_string(cfg.slot_bytes) + " bytes";
-                ok = false;
-                break;
-            }
-            got += static_cast<uint64_t>(n);
-        }
-        const uint64_t read_ns = elapsed_ns(t0);
+        // The side data comes at the same time, or its small read would wait behind the large ones of
+        // the other readers.
+        Transfer whole, extra;
+        run_parts(pages ? 2 : 1, [&](size_t i) {
+            if (i == 0) transfer(src.file, src.offset, dst, cfg.slot_bytes, cfg.slot_bytes, whole);
+            else fetch_side(src.side, pages, extra);
+        });
 
         lock.lock();
-        stats.read_bytes += got;
-        stats.read_ns += read_ns;
-        if (!ok) {
-            fail_load(load, "read", src.offset + got, detail);
+        stats.read_bytes += whole.got + extra.got;
+        stats.read_ns += whole.ns + extra.ns;
+        if (!whole.ok || !extra.ok) {
+            if (!whole.ok) fail_load(load, "read", src.file, src.offset + whole.got, whole.why);
+            else fail_load(load, "read", src.side.file, src.side.offset, extra.why);
             --active;
             done_cv.notify_all();
             continue;
@@ -384,34 +454,30 @@ void ExpertCache::Impl::reader() {
         lock.unlock();
 
         const char *stage = "crc";
+        uint32_t fail_file = src.file;
         uint64_t fail_offset = src.offset;
-        t0 = std::chrono::steady_clock::now();
-        if (cfg.verify_crc) {
-            uint32_t sums[kSlotBlocks] = {};
-            const auto checksum = [&](size_t b) {
-                return slot_crc32c(dst + src.blocks[b].offset, src.blocks[b].bytes);
-            };
-#ifdef __APPLE__
-            // This synchronous join keeps the slot private until both checks finish.
-            // Validate in block order, even if the second job finishes first.
-            if (cfg.parallel_crc) {
-                auto job = [&](size_t b) { sums[b] = checksum(b); };
-                dispatch_apply_f(kSlotBlocks, DISPATCH_APPLY_AUTO, &job, [](void *context, size_t part) {
-                    (*static_cast<decltype(job) *>(context))(part);
-                });
-            }
-            const bool joined = cfg.parallel_crc;
-#else
-            const bool joined = false;
-#endif
-            for (uint32_t b = 0; b < kSlotBlocks && ok; ++b) {
-                const uint32_t crc = joined ? sums[b] : checksum(b);
-                if (crc == src.blocks[b].crc32c) continue;
-                detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(crc) + ", the store records " +
-                         std::to_string(src.blocks[b].crc32c);
-                fail_offset = src.offset + src.blocks[b].offset;
-                ok = false;
-            }
+        bool ok = true, placed = true;
+        std::string side_why;
+        uint32_t sums[kSlotBlocks] = {};
+        auto t0 = std::chrono::steady_clock::now();
+        // The slot stays private until every part finishes. Judge in block order, even if a later part
+        // finished first.
+        run_parts(kSlotBlocks + (pages != nullptr), [&](size_t i) {
+            if (i == kSlotBlocks) placed = place_side(src.side, pages, side + static_cast<uint64_t>(load->slot) * cfg.side_bytes, side_why);
+            else if (cfg.verify_crc) sums[i] = slot_crc32c(dst + src.blocks[i].offset, src.blocks[i].bytes);
+        });
+        for (uint32_t b = 0; b < kSlotBlocks && ok && cfg.verify_crc; ++b) {
+            if (sums[b] == src.blocks[b].crc32c) continue;
+            detail = "block " + std::to_string(b) + " has CRC32C " + std::to_string(sums[b]) + ", the store records " +
+                     std::to_string(src.blocks[b].crc32c);
+            fail_offset = src.offset + src.blocks[b].offset;
+            ok = false;
+        }
+        if (ok && !placed) {
+            detail = side_why;
+            fail_file = src.side.file;
+            fail_offset = src.side.offset;
+            ok = false;
         }
         const uint64_t crc_ns = elapsed_ns(t0);
         t0 = std::chrono::steady_clock::now();
@@ -452,7 +518,7 @@ void ExpertCache::Impl::reader() {
             ++stats.loads;
             note_pins();
         } else {
-            fail_load(load, stage, fail_offset, detail);
+            fail_load(load, stage, fail_file, fail_offset, detail);
         }
         --active;
         done_cv.notify_all();
@@ -463,7 +529,8 @@ ExpertCache::ExpertCache(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t buffer_bytes, const SlotCatalog &catalog,
                          ByteSource &source, SlotBinder &binder, std::unique_ptr<EvictionPolicy> policy,
-                         std::unique_ptr<ExpertCache> &out, std::string &error) {
+                         std::unique_ptr<ExpertCache> &out, std::string &error, uint8_t *side,
+                         uint64_t side_buffer_bytes) {
     out.reset();
     if (config.capacity == 0 || config.slot_bytes == 0 || config.layers == 0 || config.experts == 0 || config.top_k == 0 ||
         config.pinned_routes == 0) {
@@ -507,18 +574,31 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
                 " slots of " + std::to_string(config.slot_bytes) + " bytes";
         return false;
     }
+    if (config.side_bytes && (!side || config.side_bytes > UINT32_MAX ||
+                              side_buffer_bytes < static_cast<uint64_t>(config.capacity) * config.side_bytes)) {
+        error = "the side buffer of " + std::to_string(side_buffer_bytes) + " bytes does not hold " + std::to_string(config.capacity) +
+                " areas of " + std::to_string(config.side_bytes) + " bytes";
+        return false;
+    }
     if (!policy) {
         error = "the cache needs an eviction policy";
         return false;
     }
-    auto impl = std::make_unique<Impl>(config, buffer, catalog, source, binder, std::move(policy));
+    auto impl = std::make_unique<Impl>(config, buffer, side, catalog, source, binder, std::move(policy));
     if (!impl->table.init(config.capacity, keys, error)) return false;
     impl->policy->reset(config.capacity);
     impl->load_of.resize(config.capacity);
     impl->pending.reserve(config.prefetch_round);
+    if (config.side_bytes) {
+        impl->side_pages.reset(static_cast<uint8_t *>(std::aligned_alloc(kPage, config.readers * impl->side_window())));
+        if (!impl->side_pages) {
+            error = "no memory for the readers' side pages";
+            return false;
+        }
+    }
     Impl *raw = impl.get();
     out.reset(new ExpertCache(std::move(impl)));
-    for (uint32_t i = 0; i < config.readers; ++i) raw->threads.emplace_back([raw] { raw->reader(); });
+    for (uint32_t i = 0; i < config.readers; ++i) raw->threads.emplace_back([raw, i] { raw->reader(i); });
     return true;
 }
 

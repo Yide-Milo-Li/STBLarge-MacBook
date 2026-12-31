@@ -26,9 +26,12 @@ struct CacheBudget {
     }
 
     uint32_t slots_that_fit(const CacheConfig &cache, uint64_t buffer_limit) const {
-        uint64_t room = std::min(remaining(), buffer_limit);
+        if (!cache.slot_bytes) return 0;
+        uint64_t room = remaining();
         if (cache_max) room = std::min(room, cache_max);
-        return cache.slot_bytes ? static_cast<uint32_t>(std::min<uint64_t>(cache.capacity, room / cache.slot_bytes)) : 0;
+        // The side areas are a buffer of their own, smaller than the slots'.
+        const uint64_t slots = std::min(room / cache.slot_cost(), buffer_limit / cache.slot_bytes);
+        return static_cast<uint32_t>(std::min<uint64_t>(cache.capacity, slots));
     }
 
     // Limit the usual automatic capacity. A shortfall must never produce the
@@ -41,7 +44,7 @@ struct CacheBudget {
                     " (bytes: available " + std::to_string(available) + ", pending " + std::to_string(pending) +
                     ", headroom including --reserve " + std::to_string(headroom) +
                     ", host reserve " + std::to_string(host_reserve) + ", cache limit " +
-                    std::to_string(cache_max) + ", slot " + std::to_string(cache.slot_bytes) + ")";
+                    std::to_string(cache_max) + ", slot " + std::to_string(cache.slot_cost()) + ")";
             return false;
         }
         cache.capacity = slots;

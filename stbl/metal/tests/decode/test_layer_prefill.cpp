@@ -62,6 +62,7 @@ void check_exception_prefix(const weights::WeightStore &store, const ExpertStrea
     const auto &catalog = stream.catalog();
     const uint64_t end = mtp ? es.esc_total : draft.esc_first;
     const uint64_t guard = exception_list_guard_bytes(stream.config().shape);
+    require(!stream.slot_exceptions(), "expected one exception list");
     require(catalog.exception_bytes() == end && stream.exceptions().bytes() == end + guard,
             "wrong exc.bin prefix or buffer size");
     const auto *data = static_cast<const uint8_t *>(stream.exceptions().contents());
@@ -89,6 +90,36 @@ void check_exception_prefix(const weights::WeightStore &store, const ExpertStrea
         if (!store.read_into({catalog.exception_file(), limit - sizeof tail, sizeof tail}, tail, sizeof tail, err))
             throw std::runtime_error(err.format());
         require(!std::memcmp(data + limit - sizeof tail, tail, sizeof tail), "loaded exception tail differs from exc.bin");
+    }
+}
+
+// The smaller place is the default, and a budget chooses by the slots it leaves.
+void check_exception_place(const Dispatcher &device, const weights::WeightStore &store, ExpertStreamConfig config) {
+    std::unique_ptr<ExpertStream> stream;
+    std::string why;
+    config.exceptions = ExceptionPlace::kAuto;
+    require(ExpertStream::open(device, store, config, stream, why), why);
+    const auto &catalog = stream->catalog();
+    const uint64_t area = catalog.side_bytes(), list = catalog.exception_bytes() + exception_list_guard_bytes(config.shape);
+    require(area && stream->slot_exceptions() == (config.capacity * area < list), "the larger exception place was chosen");
+    require(stream->exceptions().bytes() == std::min(config.capacity * area, list), "wrong exception buffer size");
+
+    const uint32_t all = (catalog.layers() + catalog.mtp_layers()) * catalog.experts();
+    for (const bool roomy : {false, true}) {
+        config.capacity = all;
+        const uint64_t slots = roomy ? all : list / area - 1;
+        cache::CacheBudget budget;
+        budget.available = slots * (catalog.slot_bytes() + area) + list;
+        budget.pending = roomy ? 0 : list;
+        const uint64_t pending = budget.pending;
+        uint64_t planned = 1;
+        require(ExpertStream::open(device, store, config, stream, why, &budget,
+                                   [&](const cache::CacheConfig &cc, uint64_t bytes) {
+                                       planned = bytes;
+                                       require(cc.slot_cost() == catalog.slot_bytes() + (bytes ? 0 : area), "wrong slot cost");
+                                   }), why);
+        require(stream->slot_exceptions() == !roomy && planned == (roomy ? list : 0) && budget.pending == pending + planned &&
+                stream->config().capacity == slots, "the budget and the exception place disagree");
     }
 }
 
@@ -610,17 +641,21 @@ int main(int argc, char **argv) try {
     {
         std::unique_ptr<ExpertStream> main_only;
         config.capacity = config.pinned_routes * s.top_k;
+        config.exceptions = ExceptionPlace::kList;
         require(ExpertStream::open(*device, *store, config, main_only, why), why);
         check_exception_prefix(*store, *main_only, false);
     }
     config.forward_width = kForwardWidth;
     config.capacity = (2 * kForwardWidth + 1) * s.top_k;
     config.include_mtp = true;
-    cache::FaultSource faults, expert_faults;
-    config.fault_source = &expert_faults;
     std::unique_ptr<ExpertStream> stream;
     require(ExpertStream::open(*device, *store, config, stream, why), why);
     check_exception_prefix(*store, *stream, true);
+    check_exception_place(*device, *store, config);
+    cache::FaultSource faults, expert_faults;
+    config.fault_source = &expert_faults;
+    config.exceptions = ExceptionPlace::kSlots;
+    require(ExpertStream::open(*device, *store, config, stream, why), why);
     std::unique_ptr<Qwen4Decoder> decoder;
     Qwen4DecoderConfig options;
     options.context = 80;

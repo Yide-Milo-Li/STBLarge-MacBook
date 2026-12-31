@@ -613,8 +613,8 @@ int main(int argc, char **argv) try {
         check(misses > 0 && lookups > 0, "no expert reads");
         uint64_t io[7] = {};
         io[6] = 42;
-        check(stbl_metal_expert_io(m, io, 7) == 6 && io[0] == budget[4] && io[2] == misses * io[0] &&
-              !io[3] && !io[4] && !io[5] && io[6] == 42, "expert I/O for demand reads");
+        check(stbl_metal_expert_io(m, io, 7) == 6 && io[0] <= budget[4] && (io[0] == budget[4]) == bool(io[1]) &&
+              io[2] >= misses * io[0] && io[2] <= misses * (budget[4] + (io[1] ? 0 : 2 * 16384)) && !io[3] && !io[4] && !io[5] && io[6] == 42, "expert I/O for demand reads");
         io[1] = 42;
         check(stbl_metal_expert_io(m, io, 1) == 6 && io[1] == 42, "expert I/O wrote past its count");
         check(stbl_timing(m, sec, 16) == 9 && sec[5] > 0.0 && sec[9] == 0.0, "stbl_timing");

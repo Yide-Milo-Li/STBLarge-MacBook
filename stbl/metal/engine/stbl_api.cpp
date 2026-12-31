@@ -330,6 +330,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + drafts);
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
     stream_config.sample_store = false;  // the staging has just verified the sample
+    if (const char *place = getenv("STBL_METAL_SLOT_EXCEPTIONS"); place && *place)
+        stream_config.exceptions = draft_option("STBL_METAL_SLOT_EXCEPTIONS", 1) ? ExceptionPlace::kSlots : ExceptionPlace::kList;
     std::string why;
     uint64_t resident = 0, selected = 0;
     const uint32_t depth = (limited || automatic) && drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
@@ -422,7 +424,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         m->kv_memory.staging = layout.device_bytes + layout.host_bytes;
     }
     if (automatic) {
-        const uint64_t slots = m->stream->catalog().slot_bytes() * capacity;
+        const uint64_t slots = m->stream->cache().config().slot_cost() * capacity;
         if (!checked_add_u64(m->kv_memory.planned, slots, m->kv_memory.planned))
             throw std::runtime_error("the automatic KV budget overflows uint64");
     }
@@ -431,14 +433,14 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         // Charge optional history only after sizing the cache. At an exact
         // slot boundary it must not evict a slot or prevent the model opening.
         const auto &cc = m->stream->cache().config();
-        const uint64_t extra = std::min(b.remaining(cc.slot_bytes * capacity),
+        const uint64_t extra = std::min(b.remaining(cc.slot_cost() * capacity),
                                         layer_prefill_retention_bytes(cc, s.top_k, m->prefill_limit));
         b.pending += extra;
         m->prefill_limit += extra;
         constexpr double gib = 1ULL << 30;
         fprintf(stderr, "stbl: Metal expert cache %u slots (%.2f GiB), estimated available %.2f GiB, "
                         "pending %.2f GiB, headroom including --reserve %.3f GiB, host reserve %.3f GiB\n",
-                capacity, capacity * m->stream->catalog().slot_bytes() / gib, b.available / gib, b.pending / gib,
+                capacity, capacity * cc.slot_cost() / gib, b.available / gib, b.pending / gib,
                 b.headroom / gib, b.host_reserve / gib);
     }
     if (stream_weights)
@@ -765,7 +767,7 @@ int stbl_metal_cache_budget(const stbl_model *m, uint64_t *out, size_t n) {
     if (!m || !m->stream) return 0;
     const auto &b = m->budget;
     const auto &cc = m->stream->cache().config();
-    const uint64_t values[] = {b.available, b.pending, b.headroom, b.host_reserve, cc.slot_bytes,
+    const uint64_t values[] = {b.available, b.pending, b.headroom, b.host_reserve, cc.slot_cost(),
                                cc.capacity, cc.minimum_slots(), b.cache_max};
     constexpr size_t count = sizeof values / sizeof values[0];
     if (out) std::copy_n(values, std::min(n, count), out);
@@ -847,13 +849,14 @@ uint32_t stbl_metal_decode_protection_limit(const stbl_model *m) {
     return m ? m->protection_limit : 0;
 }
 
+// A slot's bytes without its exceptions, then the list of all experts' exceptions if there is one.
 // Expert read bytes include preloads and prefetches. Only the last two
 // fields describe the most recent prefill. Gaps are not reads.
 int stbl_metal_expert_io(const stbl_model *m, uint64_t *out, int n) {
     if (!m || !m->stream) return 0;
     const auto &catalog = m->stream->catalog();
     const auto stats = m->stream->cache().stats();
-    const uint64_t values[] = {catalog.slot_bytes(), catalog.exception_bytes(), stats.read_bytes,
+    const uint64_t values[] = {catalog.slot_bytes(), m->stream->slot_exceptions() ? 0 : catalog.exception_bytes(), stats.read_bytes,
                                stats.failed_loads, m->retention_slots, m->handoff_gaps};
     constexpr int count = sizeof values / sizeof values[0];
     if (out && n > 0) std::copy_n(values, std::min(n, count), out);

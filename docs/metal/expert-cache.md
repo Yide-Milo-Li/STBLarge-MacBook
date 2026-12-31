@@ -6,7 +6,7 @@ The cache does not know Qwen4 or Metal. It reaches the rest through three interf
 
 | Interface | Supplies | Metal side |
 |---|---|---|
-| `SlotCatalog` | where a key's slot is in the store, and the CRC32C of each of its two blocks | `StoreSlotCatalog`, read once from the weight store |
+| `SlotCatalog` | where a key's slot is in the store, the CRC32C of each of its two blocks, and its [side data](#exceptions) if the cache has any | `StoreSlotCatalog`, read once from the weight store |
 | `ByteSource` | the bytes | [PosixFiles](../../stbl/metal/cache/posix_files.h): `pread`, with `F_NOCACHE` and no read-ahead on macOS |
 | `SlotBinder` | validation and device binding of one block | `MetalSlotBinder`, which calls `Dispatcher::bind_f11_k_block` |
 
@@ -46,9 +46,9 @@ cache.prefetch(guesses, n, error);  // optional: a later layer's likely experts
 
 ## Loads and failures
 
-A reader loads the whole slot and checks both CRC32C values against the catalog before binding blocks 0 and 1 in order. The cache releases its lock during reads, checks and bindings. When neither queue has work, a cache hit leaves sleeping readers alone.
+A reader loads the whole slot and its side data and checks every CRC32C against the catalog before binding blocks 0 and 1 in order. The cache releases its lock during reads, checks and bindings. When neither queue has work, a cache hit leaves sleeping readers alone.
 
-On an Apple M5 Pro with unified memory, `ExpertStream` enables concurrent block checks for 4,374,528-byte slots with uncached reads, eight reader threads and either 2,048 or 5,120 slots. Both checks finish before the first bind. If both fail, the error still names block 0. Other configurations keep the serial check, including both [default cache sizes](README.md#memory) on the 48 GiB M5 Pro. `ExpertStreamConfig::slot_crc`, or `--slot-crc` in the decoder test program, sets one kind of check for a run, so that a comparison of capacities or reader counts does not also compare the checks.
+On an Apple M5 Pro with unified memory, 4,374,528-byte slots, uncached reads and eight reader threads, `ExpertStream` lets each reader run the parts of a load at once: the reads of the slot and of its side data, then their checks. All checks finish before the first bind. If several fail, the error still names block 0 first. Other configurations run one part after the other. `ExpertStreamConfig::slot_crc`, or `--slot-crc` in the decoder test program, sets one of the two for a run.
 
 A failed load ends every lookup that waits on it. The message names the key, the stage, the slot, the file and the offset. A main expert's reads as below, and a draft expert's also names the MTP group:
 
@@ -84,7 +84,8 @@ Both entry points honor a positive fixed slot count.
 
 The budgeted path samples free pages plus pageable file-backed pages after staging the main weights. It counts speculative
 pages once and excludes anonymous pages that would need compression or swap. It subtracts buffers still to be allocated,
-including the expert exception list, decoder state and workspaces, MTP weights and any layer-wise prefill allowance.
+including decoder state and workspaces, MTP weights, any layer-wise prefill allowance, and the list of all exceptions where
+the slots do not carry [their own](#exceptions).
 The span needs at most one full context. After sizing the cache, optional recency records may use the remaining
 space up to the configured prefill limit. An environment change after open cannot enlarge the prefill allowance.
 It then deducts headroom and the host session allowance. The resulting slot buffer also has to fit the device's buffer
@@ -92,7 +93,7 @@ limit, the requested cache maximum and the default capacity. Rounding down to wh
 
 For diagnostics, `stbl_metal_cache_budget(model, uint64_t *out, size_t n)` returns 8 for an open model and writes up to
 `n` values in order. They are available bytes, pending bytes, headroom including the requested reserve, session allowance,
-bytes per slot, selected slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
+bytes per slot with its exceptions, selected slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
 the three slot fields are set. The values describe the decision at open, even after the cache fills.
 
 The [eviction policy](../../stbl/metal/cache/eviction.h) uses LRU during prefill, and in decode without MTP unless asked otherwise. With [segmented LRU](prefill.md#segmented-lru-in-decode),
@@ -102,7 +103,7 @@ Protection changes eviction order without pinning keys, allocating a second list
 
 ## Metal side
 
-[ExpertStream](../../stbl/models/qwen4_moe/metal/expert_stream.h) owns the cache buffer, the resident exception list and the cache for Qwen4's routed experts. After `wait` reports a lease ready, `ready_slots` turns it into the `ReadyExpertSlot` values the encoders take:
+[ExpertStream](../../stbl/models/qwen4_moe/metal/expert_stream.h) owns the cache buffer, the exceptions and the cache for Qwen4's routed experts. After `wait` reports a lease ready, `ready_slots` turns it into the `ReadyExpertSlot` values the encoders take:
 
 ```cpp
 std::unique_ptr<ExpertStream> stream;
@@ -119,7 +120,18 @@ if (!stream->ready_slots(lease, slots, error)) fail(error);
 stream->cache().release(lease);
 ```
 
-`ready_slot` checks each one: the slot must be ready and pinned, hold the lease's key and be of the lease's generation. Both projections share the exception list up to the last enabled projection. With drafts off, the loader skips the MTP suffix.
+`ready_slot` checks each one: the slot must be ready and pinned, hold the lease's key and be of the lease's generation.
+
+### Exceptions
+
+F11 keeps an exponent that misses its row's window as a byte of its own in `exc.bin`. That is 3% of the values, 89 KB for a usual
+expert and 116 KB for the largest. For all 10,496 experts it is 935 MB, while a 48 GiB machine caches fewer than a third of them.
+So each slot carries the exceptions of its own expert in a second buffer, 116 KB a slot. The reader takes the 16 KiB pages around
+an expert's exceptions, checks their CRC32C and lays out each block's part with a zero guard behind it. This adds 2.4% to the bytes of a load.
+The store's index has no checksum for `exc.bin`, so opening reads the file once and records one for each expert.
+
+A cache of more than about 8,000 slots needs less memory with the whole list, and gets it. With drafts off, the list
+ends before the MTP experts. `STBL_METAL_SLOT_EXCEPTIONS=0` asks for the list and `1` for the slots, for comparisons.
 
 ### What is checked, and when
 
@@ -129,8 +141,8 @@ This follows the CUDA engine ([f11_store.cu](../../stbl/core/f11_store.cu)), whi
 |---|---|---|
 | Conversion | `make -C stbl/metal/weights verify MODE=full`: every block decoded and compared with the checkpoint | once per store |
 | `ExpertStream::open` | `WeightStore::verify` in sample mode: one random expert of every layer file, both blocks, against the checkpoint's words | once per run |
-| `ExpertStream::open` | The store checks the size of `exc.bin`. The loader reads the prefix used by the enabled layers. Only the sampled ranges get a word comparison at open. The block CRCs exclude this file | once per run |
-| Every load, reader thread | CRC32C of each block against the store's index | 0.39 ms per slot |
+| `ExpertStream::open` | The store checks the size of `exc.bin`. The loader reads the prefix used by the enabled layers and records a CRC32C for each expert. Only the sampled ranges get a word comparison at open. The block CRCs exclude this file | once per run |
+| Every load, reader thread | CRC32C of each block against the store's index, and of the exceptions against the value from open | 0.39 ms per slot |
 | Every load, reader thread | bind by the row records alone (`F11KBlockCheck::kRecords`): shape, bounds, records chained over exactly the block's exception range | O(rows) |
 
 The full scan (`F11KBlockCheck::kFullScan`) also counts the exception codes of every row against its record. It costs 4.41 ms per slot on one thread of an M5 Pro, which is slower than the drive delivers slots, so a streamed block skips it. `ExpertStreamConfig::block_check = kFullScan` brings it back for a run. Blocks that are not streamed are bound with the full scan as before. Measured by the device test on the M5 Pro over 112 loads on eight reader threads, in two runs with different seeds: a load spends 0.40 ms on the CRC32C of its two blocks and 7 µs on the two binds by records, against 5.03 ms on the two full scans.
@@ -140,7 +152,7 @@ The full scan (`F11KBlockCheck::kFullScan`) also counts the exception codes of e
 A block bound by its records can hold more exception codes than they count only if its bytes match the store's CRC32C and the store itself is wrong. A kernel thread then walks past its own exceptions: it decodes k/8 values of a row, each of which may claim one exception byte, and the dec4 kernels read two aligned words from the cursor's word. The overrun is at most k/8 + 8 bytes past the block's exception range (`f11_k_records_overrun_bytes`).
 
 - The dispatcher refuses a view of a records-bound block, with field `exceptions`, unless its exception slice extends that far past the block's range.
-- `ExpertStream` allocates the exception list with a zeroed guard after its last byte (272 bytes for Qwen4).
+- `ExpertStream` keeps a zeroed guard after the exceptions of each block in a slot's area, or after the last byte of the whole list (272 bytes for Qwen4).
 
 With the guard, a kernel that reads the bound exceptions directly (`stage_words` 0, which includes the qualified pair) stays inside the slice whatever the block's codes say. Its output is then wrong, as it would be on CUDA, whose kernels read the list without a bound. A variant with `stage_words` above 0, such as the scalar rollback pair, would read past its staged copy in threadgroup memory in that case, which Metal leaves undefined. Nothing short of the full scan closes that, so a run that must rule it out sets `block_check = kFullScan`.
 

@@ -24,7 +24,7 @@ prefill skips retention.
 The same fallback applies on append, with prefetch enabled, with active leases or reads, or if the cache already fits
 all main experts. The policy needs room for one position across all layers beyond its live leases.
 
-The optional `stbl_metal_expert_io` query returns slot bytes, resident exception bytes, cumulative expert read bytes
+The optional `stbl_metal_expert_io` query returns slot bytes, the bytes of a resident list of all exceptions, cumulative expert read bytes
 and failed loads, then the retention target and missing keys at the last prefill handoff. Read bytes include preloads
 and prefetches. A missing key costs a read only if a subsequent step requests it.
 
