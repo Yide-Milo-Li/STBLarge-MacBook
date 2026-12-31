@@ -240,6 +240,69 @@ void faults(const std::string &dir) {
     refused([&] { gather.map(f.cache, 16, blocks, 1, map); });  // a third group exceeds the bound
 }
 
+void prefill_reuse(const std::string &dir) {
+    Fixture f(4, dir);
+    std::mt19937 rng(482);
+    Bytes k(context * row), v(k.size()), keys(12 * row), values(keys.size());
+    KvGather gather;
+    uint32_t n = 0;
+    const auto advance = [&] {
+        for (uint32_t i = 0; i != 8; ++i)
+            write_row(f, f.cache.offset(n) + i, k, v, n + i, rng);
+        f.cache.commit(n, 8);
+        n += 8;
+    };
+    const auto begin = [&](bool reuse) { gather.begin(f.cache, n, 3, keys.data(), values.data(), reuse); };
+    const auto read = [&](uint32_t group, uint32_t column = 0) {
+        uint32_t blocks[] = {0, 15u << (4 * group), 0, 0, 0}, map[32]{};
+        gather.map(f.cache, n + column, blocks, 1, map);
+        check((map[group] & KvGather::kCold) != 0, "cold group mapped to ring");
+        return (map[group] & ~KvGather::kCold) * row;
+    };
+    const auto verify = [&](uint32_t group, size_t at) {
+        check(at <= keys.size() - 4 * row && !std::memcmp(keys.data() + at, k.data() + group * 4 * row, 4 * row) &&
+              !std::memcmp(values.data() + at, v.data() + group * 4 * row, 4 * row), "staged group changed under a reader");
+    };
+    advance();
+    advance();
+    begin(false);
+    for (uint32_t g = 0; g < 3; ++g) verify(g, read(g));
+    advance();
+    begin(true);
+    const auto first = read(0);
+    const auto second = read(3, 1);
+    verify(4, read(4, 2));
+    verify(0, first);
+    verify(3, second);
+    check(read(0, 3) == first && gather.used() == 3 && f.cache.reads() == 5, "wrong replacement or hit count");
+    refused([&] { read(2, 4); });
+
+    advance();
+    begin(true);
+    failing_read = 0;
+    refused([&] { read(5); });
+    check(!gather.used(), "failed replacement pinned a slot");
+    verify(0, read(0));
+    verify(5, read(5, 1));
+    check(f.cache.reads() == 7, "failed replacement left a valid old tag");
+    advance();
+    begin(false);
+    verify(0, read(0));
+    check(f.cache.reads() == 8, "crossed the prefill span boundary");
+    const auto image = save(f.image(n), n);
+    advance();
+    begin(true);
+    verify(0, read(0));
+    std::vector<int64_t> history;
+    f.image(n - 8).load(image.data(), image.size(), n - 8, 3, history);
+    n -= 8;
+    advance();
+    advance();
+    begin(true);
+    verify(0, read(0));
+    check(f.cache.reads() == 9, "staging survived a new store generation");
+}
+
 void draft_reuse(const std::string &dir) {
     Fixture f(4, dir);
     f.cache.commit(0, 8);
@@ -302,6 +365,7 @@ int main() try {
     const std::string dir = tmp && *tmp ? tmp : "/tmp";
     for (const auto hot : {4, 8, 12, 32, 124, 128, 132}) random_history(hot, dir);
     sparse(dir);
+    prefill_reuse(dir);
     draft_reuse(dir);
     faults(dir);
     transactional_load(dir);

@@ -159,6 +159,10 @@ bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal:
 // QsaLayout, and workspace holds parallel_qsa_bytes of its own.
 struct ParallelQsaSpans {
     stbl::metal::compute::DeviceSpan q, qraw, scores, blocks, trace, o, sig, closed, workspace;
+    // A host-selected column owns only the count at workspace. Its partials
+    // start after all counts so no GPU write can clobber a later column.
+    uint32_t host_entries = 0;
+    stbl::metal::compute::DeviceSpan host_maxima{};
 };
 
 // Each stage reads what the one before it wrote. Encoding a stage for every

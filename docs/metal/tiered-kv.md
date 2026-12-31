@@ -47,7 +47,10 @@ reaches its ceiling or the extra slots would cover less than one token's
 routed experts (eight on Qwen4-35B-A3B). Above 131,072 positions the planner
 can choose 16,384 hot positions if that buys another such group of slots.
 It also tries the smaller window when the larger one would miss the minimum
-slot count. Meeting this minimum takes priority over the eight-slot threshold.
+slot count. If 24,576 hot positions fit the same expert pool as 16,384,
+the planner keeps the larger window. It tries 8,192 only when resident KV
+and both the 32K and 16K windows fall short of the minimum. Meeting this
+minimum takes priority over the eight-slot threshold.
 If scratch space is unavailable, auto can fall back to a resident layout
 that fits the budget.
 
@@ -69,7 +72,7 @@ fixed slots or layer prefill off. The engine can reduce optional scratch or
 fall back to chunked prefill. This cannot guarantee that macOS will avoid
 compression or swap.
 
-The 16K fallback and contexts beyond 64K are experimental. The allocation
+The 8K, 16K and 24K alternatives and contexts beyond 64K are experimental. The allocation
 policy does not extend the model's trained context limit.
 
 ## Environment controls
@@ -159,7 +162,10 @@ group. The decoder reads the union of the selected cold groups once per layer
 and forward and keeps the original logical masks for each query. Block zero,
 the final normalization block, the order of FP32 operations and the BF16 rounding
 points stay the same. Draft extensions reuse the anchor's selection and its staged
-cold rows. A new draft, another layer or a restored session gathers its own rows.
+cold rows. During layer prefill, consecutive tiles within a span reuse validated
+cold groups in the same staging buffer. A tile pins every group it uses until
+all its columns finish. A new span, a new draft, another layer or a restored
+session gathers its own rows.
 Only accepted rows can enter the file. A small window can move selection to the host at
 positions where the resident path uses a single GPU submission.
 
@@ -225,6 +231,17 @@ The separate `decode --write-kv-fixture` variant puts two QSA layers next to
 each other. Use that converted checkpoint with the Python matrix and a build
 that defines `STBL_DECODE_FIXTURE` and sets `STBL_METAL_ANY_SHAPE=1` to test
 workspace reuse across layers.
+With the Linux simulator, run the following extra check against the converted
+dual-QSA fixture. It compares the predicted token, logits and saved state
+with and without rank storage reuse. The 200-position case writes the shared
+outputs in two reductions. Two 512-position spans cover a short tail and a
+full second span in separate calls.
+
+```bash
+make -C stbl/metal/engine test-kv-retention \
+    KV_FIXTURE_LIB="$lib" CKPT="$CKPT" IDS="$CKPT/ids.txt"
+```
+
 The session transfer check needs at least 27 IDs. The HTTP test runs both
 draft modes with a zero memory budget for idle sessions. It interrupts a stream,
 restarts the server and compares a restored conversation with a fresh prefill.

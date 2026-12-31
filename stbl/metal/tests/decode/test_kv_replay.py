@@ -88,6 +88,33 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(result["total"]["main_write_groups"], 5)
         self.assertEqual(result["by_phase"]["uncaptured"]["main_write_groups"], 3)
         self.assertEqual(result["by_phase"]["layer_prefill"]["misses"], 1)
+        self.assertFalse(kv.replay(lines, [4])["partial_prefill_stage"])
+        lines[0] = '["kv2",1,10]\n'
+        self.assertTrue(kv.replay(lines, [4])["partial_prefill_stage"])
+
+    def test_prefill_reuse_is_per_layer_and_span(self):
+        batch = [query(pos, "layer_prefill", layer, pos % 8, 8)
+                 for layer in (3, 7) for pos in range(16, 40)]
+        rows = trace(["load", 16, 0], *batch, ["commit", 40, 24], layers=2)
+        self.assertEqual(kv.replay(rows, [4])["windows"]["4"]["total"]["misses"], 12)
+        rows[0] = json.dumps(["kv2", 0, kv.LIMIT]) + "\n"
+        full = kv.replay(rows, [4])
+        self.assertFalse(full["partial_prefill_stage"])
+        total = full["windows"]["4"]["total"]
+        self.assertEqual((total["misses"], total["staged_hits"]), (4, 8))
+        rows = trace(["load", 16, 0], *batch[:8], ["commit", 24, 8], *batch[8:16], ["commit", 32, 8])
+        rows[0] = json.dumps(["kv2", 0, kv.LIMIT]) + "\n"
+        self.assertEqual(kv.replay(rows, [4])["windows"]["4"]["total"]["misses"], 4)
+
+    def test_pinned_groups_survive_replacement(self):
+        stage = kv.PrefillStage(3)
+        self.assertEqual(stage.read([0, 1, 2], 5), [0, 1, 2])
+        self.assertEqual(stage.read([0, 3, 4], 5), [3, 4])
+        self.assertEqual(stage.read([4, 3, 0], 5), [])
+        self.assertEqual(stage.read([1, 0, 3], 5), [0, 1, 3])
+        self.assertEqual(stage.read([2, 1, 3], 2), [])
+        with self.assertRaisesRegex(ValueError, "staging capacity"):
+            stage.read([1, 2, 3, 4], 5)
 
     def test_block_boundaries_and_gaps(self):
         total = four(["load", 148, 0], query(148, winners=[31, 32, 34]), budget=3)["total"]

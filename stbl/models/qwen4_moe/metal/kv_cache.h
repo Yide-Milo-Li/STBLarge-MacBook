@@ -70,13 +70,18 @@ public:
         slots_.reserve(cold);
         groups_.reserve(groups);
     }
-    void begin(const KvCache &cache, uint64_t first, uint32_t max_groups, void *keys, void *values);
+    void begin(const KvCache &cache, uint64_t first, uint32_t max_groups, void *keys, void *values,
+               bool next_prefill_tile = false);
     void map(KvCache &cache, uint64_t position, const uint32_t *blocks, uint32_t entries, uint32_t *rows);
     size_t used() const { return used_; }
 
 private:
     uint64_t first_ = 0, generation_ = 0, committed_ = 0;
-    size_t group_bytes_ = 0, used_ = 0;
+    // Each inverse entry stores a group ID below 2^28. A pin protects its
+    // physical slot until all columns of the current tile finish reading it.
+    static constexpr uint32_t kPinned = 1u << 31;
+    static constexpr uint32_t kInvalid = kPinned - 1;
+    size_t group_bytes_ = 0, used_ = 0, valid_ = 0, victim_ = 0;
     uint8_t *keys_ = nullptr, *values_ = nullptr;
     std::vector<uint32_t> slots_, groups_;
 };

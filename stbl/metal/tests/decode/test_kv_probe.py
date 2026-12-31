@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import ctypes as ct
 import io
 import json
 import os
@@ -25,11 +26,73 @@ def counter(*values):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_protection_snapshots(self):
+        values = iter((0, 72))
+        lib = SimpleNamespace(stbl_metal_decode_protection_limit=lambda m: next(values))
+        policy = probe.cache_policy(lib, 1, 96, False, None)
+        probe.read_protection(lib, 1, policy, "protected_slots_end")
+        self.assertEqual(policy, {"protected_slots": 0, "protected_slots_end": 72})
+        legacy = {}
+        probe.read_protection(SimpleNamespace(), 1, legacy, "protected_slots_end")
+        self.assertFalse(legacy)
+
+    def test_burst_across_sample_boundary(self):
+        def draft(model, head, ids, *price):
+            ids[:6] = range(head + 1, head + 7)
+            return 6
+
+        def step(model, tokens, width, logits, guesses):
+            guesses[:width] = range(tokens[0] + 1, tokens[0] + width + 1)
+            return 0
+
+        lib = SimpleNamespace(stbl_step_n=step, stbl_draft_auto=draft, stbl_rollback=lambda m, n: 0)
+        cost = SimpleNamespace(fit=lambda: (1, 1), add=lambda n, t: None)
+        out, data = probe.decode(lib, 1, cost, 0, 256, True)
+        self.assertEqual(out, list(range(257)))
+        self.assertEqual(data["by_width"], [4, 0, 0, 0, 0, 0, 36, 0])
+        self.assertEqual(data["by_width"], data["by_keep"])
+        self.assertEqual(data["through_token_positions"],
+                         {"128": {"retained": 133, "verified": 133}, "256": {"retained": 256, "verified": 256}})
+
+        # The same two rejected proposals in reverse order change neither
+        # the greedy tokens nor the total number of columns verified.
+        def rejected(offers):
+            lib.stbl_draft_auto = lambda *args: next(offers)
+            return probe.decode(lib, 1, cost, 0, 9, True)
+
+        a, first = rejected(iter([1, 2]))
+        b, second = rejected(iter([2, 1]))
+        self.assertEqual(a, b)
+        self.assertEqual(first["by_width"], second["by_width"])
+        self.assertEqual(first["by_keep"], [9, 0, 0, 0, 0, 0, 0, 0])
+        self.assertNotEqual(first["schedule_sha256"], second["schedule_sha256"])
+
+    def test_phase_counters(self):
+        lib = SimpleNamespace()
+        self.assertEqual(probe.work_counters(lib, 1), {})
+        lib.stbl_timing = counter(0, 0.25, 0, 1, 3, 8, 0, 2, 0)
+        lib.stbl_metal_expert_io = counter(1024, 0, 6144, 0, 0, 0)
+        before = probe.work_counters(lib, 1)
+        lib.stbl_timing = counter(0, 0.5, 0, 1.5, 4, 12, 0, 2, 0)
+        lib.stbl_metal_expert_io = counter(1024, 0, 9216, 0, 0, 0)
+        self.assertEqual(probe.delta(before, probe.work_counters(lib, 1)),
+                         dict(row_wait_s=0.25, select_lookup_s=0.5, expert_wait_s=1, batch_encode_s=4,
+                              head_s=0, expert_read_bytes=3072))
+        lib.stbl_metal_expert_io = counter(1024, 0, 9216, 1, 0, 0)
+        with self.assertRaisesRegex(ValueError, "failed expert reads"):
+            probe.work_counters(lib, 1)
+        with self.assertRaisesRegex(ValueError, "counter set"):
+            probe.delta(before, {})
+        lib.stbl_timing = counter(0, 0)
+        with self.assertRaisesRegex(ValueError, "incomplete main"):
+            probe.work_counters(lib, 1)
+
     def test_policy_and_window(self):
         for requested, hot, context, code, effective in (
             (None, 0, 65536, 0, 0), (None, 4, 32, 1, 4), ("tiered", 0, 65536, 1, 32768),
             ("resident", 0, 65536, 0, 0), ("auto", 0, 32768, 2, 0),
             ("auto", 0, 65536, 2, 32768), ("auto", 0, 131072, 2, 16384),
+            ("auto", 0, 65536, 2, 8192), ("auto", 0, 262144, 2, 24576),
         ):
             with self.subTest(requested=requested, hot=hot, context=context):
                 options = SimpleNamespace(kv_policy=requested, hot=hot, context=context, capacity=96)
@@ -120,6 +183,52 @@ class ProbeTests(unittest.TestCase):
                     probe.check_replay(options, report)
 
 
+def retention_boundary(args):
+    """Compare overlapping and disjoint rank storage on a full span and a short final span."""
+    probe.require(sys.platform == "linux", "retention boundary needs a simulated VM snapshot")
+    words = list(map(int, Path(args.ids).read_text().split()))
+    probe.require(words, "empty fixture input")
+    lib = probe.bind(Path(args.lib))
+    controls = dict(STBL_METAL_LAYER_PREFILL="1",
+                    STBL_METAL_PREFILL_RETAIN="1", STBL_METAL_PREFILL_PIPELINE="1",
+                    STBL_METAL_PREFILL_BATCH_SWIGLU="0", STBL_METAL_DECODE_SLRU="0",
+                    STBL_METAL_PREFETCH_FILL="0", STBL_METAL_ANY_SHAPE="1", STBL_DSPARK="1",
+                    STBL_MTP_DRAFTS="7", STBL_METAL_KV_HOT="32768", STBL_METAL_TEST_AVAILABLE_BYTES=str(16 << 30))
+
+    def run(n, mode, capacity, budget, retained):
+        error = ct.create_string_buffer(2048)
+        os.environ["STBL_METAL_KV_POLICY"] = mode
+        os.environ["STBL_METAL_LAYER_PREFILL_BYTES"] = str(budget)
+        model = lib.stbl_open(os.fsencode(args.ckpt), 65536, 96, error, len(error))
+        probe.require(model, error.value.decode(errors="replace"))
+        try:
+            tokens = (ct.c_int * n)(*(words[i % len(words)] for i in range(n)))
+            logits = (ct.c_float * lib.stbl_vocab(model))()
+            result = lib.stbl_prefill(model, tokens, n, logits)
+            probe.require(result >= 0 and lib.stbl_pos(model) == n, "invalid prefill result")
+            spans = probe.prefill_stats(lib, model)
+            probe.validate_prefill(spans, n, 96, budget)
+            cache = probe.cache_policy(lib, model, 96, False, None)
+            probe.require(spans["span_capacity"] == capacity and cache.get("retention_slots") == retained,
+                          f"unexpected retention or span in {mode} at {n} positions")
+            size = lib.stbl_state_size(model)
+            image = ct.create_string_buffer(size)
+            probe.require(size and lib.stbl_state_save(model, image, size) == size, "incomplete state")
+            return (result, bytes(logits), bytes(image)), spans["span_bytes"]
+        finally:
+            lib.stbl_close(model)
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, STBL_METAL_KV_DIR=tmp, **controls):
+        # Exact unpacked limits without history. At capacity 200 the overlapping
+        # output rows straddle two reduction submissions, as they do at 776.
+        for n, capacity, budget in ((200, 200, 11501609), (520, 512, 29440361), (1024, 512, 29440361)):
+            fixed, old = run(n, "tiered", capacity, budget, 0)
+            auto, new = run(n, "auto", capacity, budget, 64)
+            probe.require(old - new == 64 * 2048 * 2, "expected one block of shared rank storage")
+            probe.require(fixed == auto, "automatic retention changed the prediction, logits or saved state")
+            print(f"PASS {n} positions, {capacity} per span, 64 retained slots", flush=True)
+
+
 def fixture(args):
     # Use an identical VM snapshot in both arms. On macOS the engine takes a real snapshot.
     probe.require(sys.platform == "linux", "slot comparison requires the Linux fixture's simulated VM snapshot")
@@ -170,10 +279,26 @@ def fixture(args):
         rescue = run("rescue", "auto", *reserve, context=32769, available=tight)
         probe.require(rescue["hot"] == 16384 and rescue["kv_policy"]["resident_slots"] == b["minimum_slots"] - 1,
                       "smaller window not tried when the resident and 32K layouts both fail")
+        # Let the engine price each layout, including the fixture's own staging and exception list.
+        def at_minimum(hot):
+            manual = run(f"manual-{hot}", "tiered", *reserve, "--hot", str(hot))
+            cost = manual["cache_policy"]["budget"]
+            limit = (cost["headroom_bytes"] + cost["host_reserve_bytes"] + cost["pending_bytes"]
+                     + cost["minimum_slots"] * cost["slot_bytes"])
+            active = run(f"minimum-{hot}", "auto", *reserve, available=limit)
+            probe.require(active["prefill"]["slots"] == cost["minimum_slots"] and active["hot"] == hot,
+                          f"wrong allocation at the {hot}-position window boundary")
+            return manual, active
+
+        # In the two-layer fixture, an additional 8K positions cost less than one expert slot.
+        medium = at_minimum(24576)
+        smallest = at_minimum(8192)
         cold = run("cold", "tiered", *fixed, "--hot", "4")
         probe.require(not short["tiered"] and not short["kv_end"]["staging_bytes"], "short context was tiered")
         probe.require(cold["kv_end"]["read_groups"] and cold["kv_end"]["write_groups"], "missing cold traffic")
-        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, rescue, cold)
+        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, rescue,
+                *medium, *smallest, cold)
+        probe.require(all(r["cache_policy"]["protected_slots_end"] == 0 for r in runs), "unexpected decode protection")
         probe.require(len({r["output_sha256"] for r in runs}) == 1, "output mismatch")
         print(f"PASS equal token IDs with {plan['resident_slots']} resident and {plan['selected_slots']} automatic slots")
 
@@ -183,6 +308,8 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         for key in ("lib", "ckpt", "ids"):
             parser.add_argument("--" + key, required=True)
-        fixture(parser.parse_args())
+        parser.add_argument("--retention-boundary", action="store_true", help="longer span, logits and state comparison")
+        options = parser.parse_args()
+        (retention_boundary if options.retention_boundary else fixture)(options)
     else:
         unittest.main()

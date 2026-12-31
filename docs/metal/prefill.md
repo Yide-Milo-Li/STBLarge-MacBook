@@ -14,9 +14,13 @@ not hold more than eight positions, the prompt runs the default way. The library
 - `STBL_METAL_PREFILL_RETAIN=1` ranks experts by when each layer last used them. This can avoid rereading early
   layers on the next span and on the first decode steps. It does no extra reads at the handoff.
 
-Set retention before opening the model, especially with `--reserve`. The recency table uses 120 KiB of the span budget,
-or 123 KiB with MTP. Automatic cache sizing takes priority. If the table would cost a cache slot or shorten the span,
-prefill keeps the original schedule and skips retention.
+Set retention before opening the model, especially with `--reserve`. The recency table uses eight bytes per
+expert across all layers including MTP, plus four bytes per cache slot. At 2,900 slots with MTP that is
+95,568 bytes. Retention cannot displace an expert slot or shorten a span. With `--kv-policy auto` and
+a tiered layout, the unpacked path also counts job descriptors against the scratch limit. If space
+is tight, it can store the last 64 output rows in rank storage that the first reduction has finished
+reading. This requires at least 128 rows of capacity. If the table still cannot fit the existing span,
+prefill skips retention.
 The same fallback applies on append, with prefetch enabled, with active leases or reads, or if the cache already fits
 all main experts. The policy needs room for one position across all layers beyond its live leases.
 

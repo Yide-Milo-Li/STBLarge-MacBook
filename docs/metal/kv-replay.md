@@ -28,14 +28,14 @@ python3 -B "$tests/kv_replay.py" "$work/example.jsonl" --windows 4 8 12 --io-dir
 
 With four hot positions, the example reads seven groups in five runs. It writes three
 groups on restore and evicts three more. With twelve hot positions it only reads experts.
-Omit `--windows` to compare 8192, 16384 and 32768 positions. Other windows must be
+Omit `--windows` to compare 8192, 16384, 24576 and 32768 positions. Other windows must be
 positive multiples of four. For a captured run, `--input FILE` and `--build FILE` add
 SHA-256 fingerprints of the token file and decoder binary. Keep the checkpoint revision,
 options and phase timings alongside the trace.
 
 ## Trace records
 
-Each line is a JSON array. The sink writes `["kv1",begin,end]` first, then the decoder
+Each line is a JSON array. The sink writes `["kv2",begin,end]` first, then the decoder
 supplies `["shape",kv_bytes_per_token,winning_groups]` and `["layers",main_qsa_count,has_mtp]`.
 The row size includes both BF16 planes of one layer. `has_mtp` is 0 or 1.
 
@@ -74,7 +74,12 @@ a later phase.
 Each layer merges the columns of one tile. `column_groups` counts requests before merging.
 Each resulting four-token group belongs to its oldest selected row. `hits` and `misses`
 partition the committed history. The subset `staged_hits` counts cold rows by group
-when MTP extensions reuse the validated data from the same draft's anchor.
+when MTP extensions reuse the same draft's anchor or consecutive prefill tiles reuse
+validated groups in the same layer and span. Replay also accepts `kv1` traces, which
+only reuse MTP anchors. If a `kv2` capture starts inside a span, the report sets
+`partial_prefill_stage`. In that case the first observed tiles start with an empty
+simulated stage and their read counts are estimates. Capture from a span boundary
+for exact prefill counts. Decode-only comparisons exclude prefill reads.
 Earlier provisional rows are `uncommitted` and rows
 projected by this tile are `supplied`. Token counts split mixed groups exactly.
 `loaded_tokens` is the subset of committed tokens supplied by the last load.
@@ -108,12 +113,26 @@ is the effective slot count and `switches` holds the decoder's numerical control
 Dumps, inherited trace settings and `STBL_METAL_PREFETCH_FILL` are off. An older library
 runs as the resident arm only.
 
-On macOS the five `process_*` samples span open, prefill, decode and close. Each reports
+On macOS the six `process_*` samples span open, prefill, decode and close. Each reports
 the current footprint, lifetime peak footprint, resident bytes, page-ins and disk counters
 from [Darwin's RUSAGE_INFO_V4](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h).
 Subtract consecutive disk counters to estimate process I/O per phase. The counters include
 expert reads, model loading and diagnostic output. They cannot isolate KV traffic.
 Use `process_closed.peak_footprint_bytes` for the whole run. The samples are null off macOS.
+
+`prefill_work` and `decode_work` separate main forward times from the expert bytes
+read by both models. `expert_wait_s` measures exposed main-model wait, while
+`batch_encode_s` includes host encoding and work submitted to the device.
+These counters do not partition wall time. `decode_work.disk_read_bytes` is the
+macOS process delta for the same phase. `vm_decode_delta` supplements the full
+run's VM checks. Compare the initial `verify_prior_s`, rounds and verified positions
+when interpreting adaptive draft runs. Identical output IDs can take different work.
+`through_token_positions` gives the actual retained and verified counts when a
+round crosses the 128- or 256-position time marker. One round can overshoot a marker.
+In `generation`, `by_width` and `by_keep` count rounds with one through eight verified
+and retained positions, respectively. `schedule_sha256` hashes the ordered pairs of
+verification width and retained count, one byte each. Equal digests identify the
+same sequence of widths and lengths. Compare expert counters and output IDs separately.
 
 On trace runs, `kv_prefill` and `kv_end` include cumulative `read_ns` and `write_ns`.
 These measure successful synchronous KV store calls, including CRC checks and the readback

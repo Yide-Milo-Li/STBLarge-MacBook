@@ -13,7 +13,7 @@ from time import perf_counter_ns
 
 LIMIT = 1 << 30  # qsa_layout
 WIDTH = 8  # kForwardWidth
-WINDOWS = (8192, 16384, 32768)
+WINDOWS = (8192, 16384, 24576, 32768)
 MAIN = {"main", "verify", "prefill", "layer_prefill"}
 MTP = {"mtp", "mtp_extend", "mtp_hint"}
 EXPERT_PHASES = {phase + "_experts": phase for phase in MAIN | MTP} | {"experts": "unattributed"}
@@ -141,6 +141,36 @@ class IoProbe:
                               for kind, times in self.waits.items()}}
 
 
+class PrefillStage:
+    """Replay KvGather in column order. Each tile pins its own physical slots."""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.slots = []
+        self.resident = set()
+        self.victim = 0
+
+    def read(self, order, limit):
+        pinned, misses = set(), []
+        for group in order:
+            if group >= limit:
+                continue
+            if group not in self.resident:
+                misses.append(group)
+                if len(self.slots) < self.capacity:
+                    self.slots.append(group)
+                else:
+                    require(len(pinned) < self.capacity, "tile exceeds staging capacity")
+                    while self.slots[self.victim] in pinned:
+                        self.victim = (self.victim + 1) % self.capacity
+                    self.resident.remove(self.slots[self.victim])
+                    self.slots[self.victim] = group
+                    self.victim = (self.victim + 1) % self.capacity
+                self.resident.add(group)
+            pinned.add(group)
+        return sorted(misses)
+
+
 class Window:
     def __init__(self, hot, group_bytes, probe):
         self.hot = hot
@@ -174,13 +204,16 @@ class Window:
             counter[source + "_write_groups"] += count
             counter["write_bytes"] += count * self.size
 
-    def read(self, phase, layer, prefix, groups, counts):
+    def read(self, phase, layer, prefix, groups, counts, order=None):
         # An extension was checked against its anchor in observe(). The
         # only new row is speculative, so every cold group is still staged.
         needed = bisect_left(groups, self.cold(prefix))
-        staged = needed if phase == "mtp_extend" else 0
-        misses = needed - staged
-        cold = groups[:misses]
+        if order is not None:
+            cold = self.stage.read(order, self.cold(prefix))
+        else:
+            cold = [] if phase == "mtp_extend" else groups[:needed]
+        misses = len(cold)
+        staged = needed - misses
         runs = list(spans(cold))
         size = misses * self.size
         self.bursts[size] += 1
@@ -233,6 +266,8 @@ class Replay:
         self.queries = self.prefix = self.mtp = self.loaded = 0
         self.columns = self.column_groups = 0
         self.blocks = {}
+        self.order = {}
+        self.partial_prefill = False
         self.frontiers = {}
         self.layer_ids = self.phase = self.retained = self.anchor = None
         self.ended = False
@@ -240,6 +275,15 @@ class Replay:
     def observe(self, phase, layer, base, width, blocks):
         draft = phase in MTP
         local = phase == "layer_prefill"
+        reuse = local and self.reuse_prefill
+        if reuse and (layer not in self.frontiers or layer != self.last_layer):
+            # A bounded capture can omit the preceding tiles of this span.
+            # Their cached groups and replacement order cannot be recovered.
+            if layer not in self.frontiers and base > self.prefix:
+                self.partial_prefill = True
+            for window in self.ledgers:
+                window.stage = PrefillStage(WIDTH * self.budget)
+        self.last_layer = layer if local else None
         prefix = self.mtp if draft else self.prefix
         loaded = max(0, self.loaded - draft)
         require(base >= prefix, "query before committed prefix")
@@ -288,7 +332,7 @@ class Replay:
                   "uncommitted_tokens": earlier - history, "supplied_tokens": tokens - earlier}
         key = "mtp" if draft else str(layer)
         for window in self.ledgers:
-            window.read(phase, key, prefix, groups, counts)
+            window.read(phase, key, prefix, groups, counts, self.order if reuse else None)
             if local:
                 window.advance(base, base + width, 1, "main", phase)
 
@@ -303,6 +347,9 @@ class Replay:
             self.tile = phase, layer, base, width
         require(col == self.columns and self.tile == (phase, layer, base, width), "incomplete or reordered tile")
         masks = selection(words, pos, self.budget, phase == "mtp_extend")
+        if self.reuse_prefill and phase == "layer_prefill":
+            # Sorting a tile's union would change which previous groups get evicted first.
+            self.order.update(dict.fromkeys(group_ids(masks)))
         for block, mask in masks.items():
             self.blocks[block] = self.blocks.get(block, 0) | mask
             self.column_groups += (mask & LOW_BITS).bit_count()
@@ -311,6 +358,7 @@ class Replay:
         if self.columns == width:
             self.observe(phase, layer, base, width, self.blocks)
             self.blocks = {}
+            self.order.clear()
             self.columns = self.column_groups = 0
 
     def check_layers(self):
@@ -383,7 +431,9 @@ class Replay:
         require(not self.columns and len(row) == 3 and uint(row[1]) and uint(row[2]), "incomplete tile or invalid event")
         _, a, b = row
         if line == 1:
-            require(name == "kv1" and a < b <= LIMIT, "invalid KV trace header")
+            require(name in ("kv1", "kv2") and a < b <= LIMIT, "invalid KV trace header")
+            self.reuse_prefill = name == "kv2"
+            self.last_layer = None
             self.begin, self.end = a, b
             return
         if line == 2:
@@ -406,7 +456,8 @@ class Replay:
 
     def report(self):
         require(self.ended, "missing KV trace trailer")
-        return {"range": [self.begin, self.end], "row_bytes": self.row_bytes, "budget_groups": self.budget,
+        return {"range": [self.begin, self.end], "partial_prefill_stage": self.partial_prefill,
+                "row_bytes": self.row_bytes, "budget_groups": self.budget,
                 "main_layers": self.layers, "has_mtp": bool(self.has_mtp), "queries": self.queries,
                 "committed": self.prefix, "mtp_committed": self.mtp, "events": self.events,
                 "observed_pending_rows": (self.retained or self.prefix) - self.prefix, "expert_bytes": self.experts,
@@ -428,7 +479,7 @@ def replay(lines, windows=WINDOWS, probe=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
-    parser.add_argument("--windows", nargs="+", type=int, default=WINDOWS, help="hot tokens, default 8192 16384 32768")
+    parser.add_argument("--windows", nargs="+", type=int, default=WINDOWS, help=f"hot tokens, default {WINDOWS}")
     parser.add_argument("--input", type=Path, help="fingerprint the token file used for capture")
     parser.add_argument("--build", type=Path, help="fingerprint the decoder binary used for capture")
     parser.add_argument("--io-dir", type=Path, help="also time serial, cacheable synthetic transfers in this directory")

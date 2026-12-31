@@ -35,7 +35,7 @@ public:
     bool encode(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                 const ModelShape &shape, const QsaView &view, KvCache &cache, uint32_t columns,
                 const uint32_t *entries, stbl::metal::compute::ComputeError &err,
-                const stbl::metal::compute::DeviceSpan &parallel = {});
+                const stbl::metal::compute::DeviceSpan &parallel = {}, bool next_prefill_tile = false);
     uint64_t bytes() const { return storage_.valid() ? storage_.bytes() : 0; }
 
 private:

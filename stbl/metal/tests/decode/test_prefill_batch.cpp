@@ -38,11 +38,54 @@ void check_storage() {
     require(control.capacity == 776 && packed.capacity == 1080 && packed.workspace_bytes == 192 * 1024 &&
             packed.rank_stride == vec && !packed.down_offset && (control.rank_stride - packed.rank_stride) * shape.top_k == 24576,
             "unexpected Qwen4 span capacity or scratch cost");
-    const auto extra = PrefillRetention::bytes(41, shape.num_experts);
-    require(PrefillRetention::bytes(40, shape.num_experts) == 120 * 1024 && extra == 123 * 1024 &&
+    stbl::metal::cache::CacheConfig cfg;
+    cfg.layers = 40;
+    cfg.experts = shape.num_experts;
+    cfg.capacity = 2898;
+    require(PrefillRetention::bytes(cfg) == 93512, "main retention charge");
+    cfg.mtp_layers = 1;
+    const auto extra = PrefillRetention::bytes(cfg);
+    require(extra == 95560 &&
             prefill_storage(model, rank, 4096, budget - extra, false).capacity == control.capacity &&
             prefill_storage(model, rank, 4096, budget - extra, true).capacity == packed.capacity,
             "retention tables should fit both Qwen4 schedules without changing their spans");
+    // A partial scratch allowance can leave room for this span but not a full key-space order.
+    constexpr uint64_t room = 67016582;
+    const auto retained = [&] {
+        return prefill_storage(model, rank, 65536, room - PrefillRetention::bytes(cfg), false).capacity;
+    };
+    require(retained() == control.capacity, "retention lost a full span");
+    cfg.capacity = 5719;
+    require(retained() == control.capacity, "last fitting slot");
+    ++cfg.capacity;
+    require(retained() == control.capacity - kForwardWidth, "one slot crossed the span boundary");
+    cfg.capacity = 2900;
+    constexpr uint64_t reduced = 66230126;
+    const auto plain = prefill_storage(model, rank, 65280, reduced, false);
+    const auto history = PrefillRetention::bytes(cfg);
+    const auto manual = plan_prefill_storage(model, rank, 65280, reduced, false, false, history);
+    require(plain.capacity == 768 && manual.capacity == 760 && !manual.output_overlap, "fixed span control changed");
+    const auto check_auto = [&](uint64_t limit, uint32_t expected, bool reuse) {
+        const auto keep = plan_prefill_storage(model, rank, 65280, limit, false, true, history);
+        const auto original = plan_prefill_storage(model, rank, 65280, limit, false, true, 0);
+        const auto bytes = prefill_storage(model, rank, expected, UINT64_MAX, false).max_bytes;
+        require(original.capacity == expected && keep.capacity == expected && keep.max_bytes <= limit &&
+                keep.output_overlap == (reuse ? kPrefillReduceRows * vec : 0) &&
+                bytes + history + width * sizeof(PrefillJob) - keep.output_overlap <= limit,
+                "unpacked history and jobs must fit without losing a tile");
+    };
+    check_auto(reduced, 768, true);
+    check_auto(room, 776, true);
+    check_auto(budget, 776, false);
+    for (uint32_t n : {9u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 512u, 768u}) {
+        const auto tight = prefill_storage(model, rank, n, UINT64_MAX, false).max_bytes;
+        const auto keep = plan_prefill_storage(model, rank, n, tight, false, true, history);
+        require((keep.capacity == n) == (n >= 2 * kPrefillReduceRows) &&
+                bool(keep.output_overlap) == (n >= 2 * kPrefillReduceRows), "overlap used before the first batch retired");
+        const auto large = plan_prefill_storage(model, rank, n, tight, false, true, vec * kPrefillReduceRows);
+        require(!large.output_overlap && large.capacity < n, "oversized history exceeded reclaimed space");
+        require(!plan_prefill_storage(model, rank, n, tight, true, true, history).output_overlap, "packed jobs overlapped");
+    }
     require(prefill_storage(model, rank, 65, 3ull << 20, false).capacity == 32 &&
             prefill_storage(model, rank, 65, (3ull << 20) - extra, false).capacity == 32,
             "multi-span retention check needs two full spans and a tail");

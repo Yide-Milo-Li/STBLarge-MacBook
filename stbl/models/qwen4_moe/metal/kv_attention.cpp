@@ -82,7 +82,7 @@ bool KvAttention::allocate(const Dispatcher &d, uint64_t max_cold, const KvStagi
 
 bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
                          KvCache &cache, uint32_t columns, const uint32_t *counts, ComputeError &err,
-                         const DeviceSpan &parallel) {
+                         const DeviceSpan &parallel, bool next_prefill_tile) {
     QsaLayout step, a;
     QsaStateLayout state;
     if (!qsa_layout(s, v.context, step, err, true) || !qsa_state_layout(s, v.context, state, err, v.kv_rows)) return false;
@@ -147,7 +147,7 @@ bool KvAttention::encode(const Dispatcher &d, CommandBatch &batch, const ModelSh
     auto *storage = static_cast<uint8_t *>(storage_.contents());
     const auto *scratch = static_cast<const uint8_t *>(v.scratch.buffer->contents()) + v.scratch.offset_bytes;
     try {
-        gather_.begin(cache, v.position, layout_.groups, storage, storage + plane);
+        gather_.begin(cache, v.position, layout_.groups, storage, storage + plane, next_prefill_tile);
         for (uint32_t i = 0; i < width; ++i) {
             const auto n = counts[i];
             if (!n || n > (v.position + i) / kQsaKeyBlock + 1 || n > top + 2) {

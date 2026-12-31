@@ -304,9 +304,32 @@ bool qsa_write_blocks(const ModelShape &s, const QsaView &view, uint32_t &entrie
             }
         }
     }
+    const uint32_t last = static_cast<uint32_t>(pos / kQsaKeyBlock);
+    if (!view.kv_rows && s.index_budget == 2048 && pos >= uint64_t{kParallelQsaBlocks} * kQsaKeyBlock) {
+        // Finite scores and the lower group ID define the same total order as
+        // the stable sort. Only membership matters before emitting masks in order.
+        const uint32_t top = s.index_budget / 4;
+        std::vector<uint32_t> order(scores.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::nth_element(order.begin(), order.begin() + top, order.end(), [&](uint32_t a, uint32_t b) {
+            return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+        });
+        std::vector<uint32_t> masks((last + 1) * 4);
+        const auto mark = [&](uint32_t group, uint32_t bits) { masks[group / 8] |= bits << (4 * (group % 8)); };
+        for (uint32_t i = 0; i < top; ++i) mark(order[i], 15u);
+        const uint32_t tail = (pos + 1) % 4;
+        if (tail) mark(static_cast<uint32_t>(scores.size()), (1u << tail) - 1);
+        for (uint32_t b = 0; b <= last; ++b) {
+            const auto *mask = masks.data() + 4 * b;
+            if (!(mask[0] | mask[1] | mask[2] | mask[3]) && b != last) continue;
+            const uint32_t entry[kQsaBlockWords] = {b, mask[0], mask[1], mask[2], mask[3]};
+            memcpy(scratch + sp.lay.blocks + entries * sizeof entry, entry, sizeof entry);
+            ++entries;
+        }
+        return true;
+    }
     std::vector<uint8_t> selected;
     qsa_select(s, pos, scores.data(), selected);
-    const uint32_t last = static_cast<uint32_t>(pos / kQsaKeyBlock);
     std::vector<uint32_t> list;
     for (uint32_t block = 0; block <= last; ++block) {
         uint32_t mask[4] = {};
@@ -418,16 +441,19 @@ bool encode_parallel_qsa_stage(const Dispatcher &d, CommandBatch &batch, const M
     if (!qsa_state_layout(s, view.context, keep, err, view.kv_rows)) return false;
     if (view.kv_rows && (view.kv_position != view.position || view.position >= view.kv_rows))
         return refuse(err, "kv", "parallel QSA needs resident rows");
-    const uint32_t cap = static_cast<uint32_t>(view.position / kQsaKeyBlock + 1);
+    const uint32_t last = static_cast<uint32_t>(view.position / kQsaKeyBlock);
+    // Gaps in the selected list shrink the grid, never the absolute closing block.
+    const uint32_t cap = v.host_entries ? v.host_entries : last + 1;
+    const DeviceSpan maxima = v.host_entries ? v.host_maxima : at(v.workspace, 16);
     const uint32_t hd = s.head_dim, qrow = s.heads * hd, pairs = s.heads * cap;
     const uint64_t cached = (view.position + 1) * s.kv_heads * hd * 2;
-    const DeviceSpan maxima = at(v.workspace, 16);
     const DeviceSpan terms = at(maxima, uint64_t{pairs} * 4);
     const uint64_t masks = uint64_t{cap} * kQsaBlockWords * 4, traces = uint64_t{pairs} * kQsaTraceValues * 4;
     const uint64_t products = uint64_t{pairs} * (hd + 8) * 4;
-    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, cap, cap - 1, 1.0f / std::sqrt(static_cast<float>(hd))};
+    const AttentionParams params{hd, s.kv_heads, s.heads / s.kv_heads, cap, last, 1.0f / std::sqrt(static_cast<float>(hd))};
     switch (stage) {
     case ParallelQsaStage::kSelect: {
+        if (v.host_entries) return refuse(err, "parallel_qsa", "host-selected blocks cannot use the GPU selector");
         if (!qsa_selects(s, view.position)) return true;
         const KernelBuffer args[] = {
             kernel_arg(v.scores, (view.position + 1) / 4 * 4, false),

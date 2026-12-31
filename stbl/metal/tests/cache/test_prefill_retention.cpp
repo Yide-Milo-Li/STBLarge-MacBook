@@ -80,7 +80,7 @@ struct Host final : SlotCatalog, ByteSource, SlotBinder {
     }
 
     bool rejects_seed() const {
-        PrefillRetention trial(layers, experts, ranks, capacity - width, cache->config().mtp_layers);
+        PrefillRetention trial(cache->config(), ranks, capacity - width);
         return seed_unchanged(trial, *cache, false);
     }
 
@@ -209,7 +209,7 @@ void compare(bool pipeline) {
     Host chunked, plain, retained;
     replay(chunked, 0, prompt, kForwardWidth);
     replay(plain, 0, prompt, span, nullptr, pipeline);
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
+    PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
     replay(retained, 0, prompt, span, &policy, pipeline);
     const auto target = chunked.ready(), before = retained.ready();
     const auto missing = std::count_if(target.begin(), target.end(), [&](auto k) {
@@ -249,6 +249,19 @@ void warm(Host &h, const std::vector<uint64_t> &keys) {
     check(h.ready() == keys && h.source_reads == keys.size(), "wrong initial warm order");
 }
 
+void wide_history() {
+    Host h;
+    warm(h, {0, 1, 2, 3});
+    PrefillRetention policy(config(), ranks, capacity - width);
+    check(policy.seed(*h.cache), "warm order unavailable");
+    // Consecutive tiles straddle a 32-bit timestamp wrap.
+    constexpr uint64_t position = (uint64_t{1} << 32) / (layers * ranks);
+    policy.observe(0, position - kForwardWidth, {{ranks, {0, 1}}});
+    policy.observe(0, position, {{ranks, {2, 3}}});
+    check(!policy.restore(*h.cache) && h.ready() == std::vector<uint64_t>{3, 2, 1, 0},
+          "handoff truncated the absolute timestamp");
+}
+
 void equal_priority() {
     auto cfg = config();
     cfg.layers = 2;
@@ -257,7 +270,7 @@ void equal_priority() {
     std::vector<uint64_t> initial;
     for (uint32_t i = capacity; i--;) initial.push_back((1ull << 32) | i);
     warm(h, initial);
-    PrefillRetention policy(cfg.layers, cfg.experts, 1, capacity - 1);
+    PrefillRetention policy(cfg, 1, capacity - 1);
     check(policy.seed(*h.cache), "warm order unavailable");
 
     // Expert 1 is used seven times, so its one-slot lease comes first.
@@ -297,7 +310,7 @@ void warm_handoff(bool pipeline, uint32_t count) {
     }
     chunked.chunked_order = chunked.ready();
     check(chunked.chunked_order != keys && chunked.chunked_order == retained.ready(), "unequal warm controls");
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(cfg, ranks, width, pipeline), cfg.mtp_layers);
+    PrefillRetention policy(cfg, ranks, PrefillRetention::target_slots(cfg, ranks, width, pipeline));
     check(seed_unchanged(policy, *retained.cache, true), "seed changed the warm cache");
     replay(chunked, 0, count, kForwardWidth);
     replay(retained, 0, count, span, &policy, pipeline);
@@ -329,7 +342,7 @@ void busy_seed() {
     cfg.prefetch_round = 1;
     Host h(cfg);
     h.probe_seed = true;
-    PrefillRetention empty(layers, experts, ranks, capacity - width);
+    PrefillRetention empty(cfg, ranks, capacity - width);
     check(seed_unchanged(empty, *h.cache, true), "empty cache seed");
     warm(h, {3, 2, 1});
     const ExpertKey held{0, 0, 2}, demand{0, 0, 4};
@@ -348,7 +361,7 @@ void busy_seed() {
 void failure() {
     Host h, chunked;
     replay(chunked, 0, prompt, kForwardWidth);
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(config(), ranks, width, false));
+    PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, false));
     replay(h, 0, prompt, span, &policy);
     const auto target = chunked.ready(), actual = h.ready();
     const auto gap = std::find_if(target.begin(), target.end(), [&](auto k) {
@@ -381,7 +394,7 @@ void partial_cache() {
     batch.start(keys, 2);
     batch.wait();
     h.cache->release(batch.lease);
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(config(), ranks, width, false));
+    PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, false));
     policy.observe(0, 0, {{ranks, {0, 1}}});
     check(!policy.restore(*h.cache) && h.ready() == std::vector<uint64_t>{1, 0} && h.cache->stats().lookups == 2 &&
           reads(h) == 2, "partial cache reorder");
@@ -424,7 +437,7 @@ void guards() {
 
 void span_boundary(bool pipeline) {
     Host h;
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
+    PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
     replay(h, 0, span, span, &policy, pipeline);
 
     // The first span leaves layers 2 and 3 resident. In the next span
@@ -450,7 +463,7 @@ void span_boundary(bool pipeline) {
 
 void mixed_lease(bool pipeline) {
     Host h;
-    PrefillRetention policy(layers, experts, ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
+    PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
     const auto observe = [&](uint32_t l, uint32_t first, uint32_t count) {
         std::vector<RouteSelection> rows(span);
         for (uint32_t j = 0; j < span; ++j) rows[j] = {ranks, {j % count, (j + 1) % count}};
@@ -503,6 +516,7 @@ void mixed_lease(bool pipeline) {
 int main() try {
     guards();
     busy_seed();
+    wide_history();
     equal_priority();
     for (bool pipeline : {false, true}) {
         warm_handoff(pipeline, 1);

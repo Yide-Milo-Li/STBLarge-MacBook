@@ -60,13 +60,14 @@ uint64_t span_limit() {
     return bytes;
 }
 
-PrefillStorage plan_span(const ModelShape &s, RoutedShape one, uint32_t count, uint64_t budget) {
+PrefillStorage plan_span(const ModelShape &s, RoutedShape one, uint32_t count, uint64_t budget,
+                         bool balance, uint64_t history = 0) {
     ComputeError err;
     one.top_k = 1;
     RoutedScratchLayout rank;
     if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
     const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
-    return prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"));
+    return plan_prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"), balance, history);
 }
 
 }  // namespace
@@ -76,9 +77,9 @@ uint64_t layer_prefill_budget() {
     return flag && !std::strcmp(flag, "1") ? span_limit() : 0;
 }
 
-uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context) {
+uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context, bool balance) {
     const uint64_t limit = layer_prefill_budget();
-    return limit && context > kForwardWidth ? plan_span(s, routed, context, limit).max_bytes : 0;
+    return limit && context > kForwardWidth ? plan_span(s, routed, context, limit, balance).max_bytes : 0;
 }
 
 uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t ranks, uint64_t span) {
@@ -89,7 +90,7 @@ uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t r
     const uint32_t width = group_width(cfg, cfg.experts, pipeline);
     if (!PrefillRetention::target_slots(cfg, ranks, width, pipeline)) return 0;
     // The context can cap span storage below the configured byte limit.
-    return std::min(limit - span, PrefillRetention::bytes(cfg.layers + cfg.mtp_layers, cfg.experts));
+    return std::min(limit - span, PrefillRetention::bytes(cfg));
 }
 
 void check_layer_prefill_switches() {
@@ -150,19 +151,22 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     if (!pool || count <= kForwardWidth || d.stream_.config().forward_width != kForwardWidth ||
         d.config_.moe_trace || d.config_.lookahead || d.guess_) return false;
     ComputeError err;
-    storage = plan_span(s, d.moe_shape().routed, count, budget);
+    storage = plan_span(s, d.moe_shape().routed, count, budget, d.config_.balance_prefill);
     capacity = storage.capacity;
     if (!capacity) return false;
     // Even a single span can change which experts survive into decode.
     if (retention_enabled() && !d.position_ && !d.pending_ &&
         !d.config_.prefetch_on_fill && (!d.mtp_ || !d.mtp_->hints_enabled())) {
-        const auto target = PrefillRetention::target_slots(cache_.config(), s.top_k, lease_width(), pipeline);
-        const auto draft_layers = cache_.config().mtp_layers;
-        const auto extra = PrefillRetention::bytes(d.layers_ + draft_layers, s.experts);
-        // Do not change the user's span boundaries to make room for the policy.
-        if (target && extra < budget && plan_span(s, d.moe_shape().routed, count, budget - extra).capacity == capacity) {
-            retention.emplace(d.layers_, s.experts, s.top_k, target, draft_layers);
-            if (!retention->seed(cache_)) retention.reset();
+        const auto &cfg = cache_.config();
+        const auto target = PrefillRetention::target_slots(cfg, s.top_k, lease_width(), pipeline);
+        const auto extra = PrefillRetention::bytes(cfg);
+        if (target && extra < budget) {
+            const auto retained = plan_span(s, d.moe_shape().routed, count, budget, d.config_.balance_prefill, extra);
+            if (retained.capacity == capacity) {
+                retention.emplace(cfg, s.top_k, target);
+                if (retention->seed(cache_)) storage = retained;
+                else retention.reset();
+            }
         }
     }
     uint64_t bytes = 0;
@@ -177,6 +181,8 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     shared = take(vec);
     gate = take(kSharedGateRows * 2);
     out = take(vec);
+    // Dense has restored every preceding output before the first expert writes a rank.
+    bytes -= storage.output_overlap;
     ranks = take(s.top_k * storage.rank_stride);
     // submit() waits before reuse. Keeping scratch in the same allocation
     // also retains it with the ranks if completion becomes uncertain.
@@ -262,7 +268,8 @@ void LayerPrefill::dense(uint32_t first) {
     };
     if (s.qsa[layer] && !split && !parallel) select();
     submit([&](CommandBatch &batch, ComputeError &err) {
-        if (!d.encode_entry(layer, batch, err) || !d.encode_attention(layer, true, !split, batch, err, parallel)) return false;
+        if (!d.encode_entry(layer, batch, err) ||
+            !d.encode_attention(layer, true, !split, batch, err, parallel, first != 0)) return false;
         if (split) return true;
         if (!d.encode_exit(layer, false, batch, err)) return false;
         if (s.qsa[layer]) return true;
@@ -277,7 +284,8 @@ void LayerPrefill::dense(uint32_t first) {
     if (split) {
         select();
         submit([&](CommandBatch &batch, ComputeError &err) {
-            return d.encode_attention(layer, false, true, batch, err) && d.encode_exit(layer, false, batch, err);
+            return d.encode_attention(layer, false, true, batch, err, false, first != 0) &&
+                   d.encode_exit(layer, false, batch, err);
         }, false, 2);
     }
     if (s.qsa[layer]) {
@@ -619,9 +627,8 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
                 if (d.config_.kv_trace)
                     d.config_.kv_trace->experts("layer_prefill_experts", base, read_before, cache_.stats().read_bytes);
                 // Reduction reads only span storage, independent of tile state.
-                constexpr uint32_t batch_rows = kForwardWidth * kMaxRoutedExperts;
-                for (uint32_t first = 0; first < n; first += batch_rows)
-                    reduce(first, std::min(first + batch_rows, n));
+                for (uint32_t first = 0; first < n; first += kPrefillReduceRows)
+                    reduce(first, std::min(first + kPrefillReduceRows, n));
             }
             d.position_ = base;
             const auto prediction = head(tokens, n, count == n, bounded);

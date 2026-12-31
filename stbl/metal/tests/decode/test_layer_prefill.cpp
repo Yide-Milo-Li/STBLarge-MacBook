@@ -44,7 +44,7 @@ void check_retention_budget(const ModelShape &s, RoutedShape routed, cache::Cach
         require(!setenv(limit, "67108864", 1) && !setenv(retain, "0", 1), "set prefill budget");
         const uint64_t span = layer_prefill_max_bytes(s, routed, 17);
         const auto extra = [&] { return layer_prefill_retention_bytes(config, s.top_k, span); };
-        const uint64_t table = 12ull * (s.qsa.size() + mtp) * s.experts;
+        const uint64_t table = 8ull * (s.qsa.size() + mtp) * s.experts + 4ull * config.capacity;
         require(span && !extra() && !layer_prefill_max_bytes(s, routed, kForwardWidth), "control span budget");
         require(!setenv(retain, "1", 1), "enable retention");
         require(extra() == table && !layer_prefill_retention_bytes(config, s.top_k, 0), "short-context retention budget");

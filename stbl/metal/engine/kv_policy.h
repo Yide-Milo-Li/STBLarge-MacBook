@@ -11,7 +11,9 @@ namespace stbl::metal::engine {
 
 enum class KvPolicy : uint32_t { Resident, Tiered, Auto };
 constexpr uint32_t kHotWindow = 32768;
+constexpr uint32_t kMiddleWindow = 24576;
 constexpr uint32_t kSmallWindow = 16384;
+constexpr uint32_t kRescueWindow = 8192;
 
 struct KvPlan {
     KvPolicy policy = KvPolicy::Resident;
@@ -61,10 +63,12 @@ inline KvPlan kv_plan(std::string_view mode, std::string_view window, uint32_t c
 }
 
 // The same VM sample, exception list, prefill allowance and caps apply to all layouts.
-// Keep the larger window through 128K unless it would prevent opening the model.
+// Price extra windows only if the preferred layout is constrained. A slot
+// is indivisible, and the staging allocation depends on the cold prefix.
+template<class Price>
 inline void choose_kv_window(KvPlan &plan, uint32_t context, const cache::CacheConfig &cache,
                              uint64_t buffer_limit, cache::CacheBudget &budget, uint64_t resident,
-                             uint64_t selected, uint64_t smaller, uint32_t route) {
+                             uint64_t selected, uint32_t route, Price price) {
     const auto fit = [&](uint64_t bytes) {
         auto candidate = budget;
         candidate.pending = bytes;
@@ -78,10 +82,28 @@ inline void choose_kv_window(KvPlan &plan, uint32_t context, const cache::CacheC
         const auto worth_shrinking = [&](uint32_t old_slots, uint32_t new_slots) {
             return new_slots > old_slots && (old_slots < cache.minimum_slots() || new_slots - old_slots >= route);
         };
-        if (smaller && (context > 131072 || fit(selected) < cache.minimum_slots()) &&
-            worth_shrinking(fit(selected), fit(smaller))) {
-            plan.hot = kSmallWindow;
-            selected = smaller;
+        const auto minimum = cache.minimum_slots();
+        if (context > 131072 || fit(selected) < minimum) {
+            const auto small = price(kSmallWindow);
+            if (worth_shrinking(fit(selected), fit(small))) {
+                plan.hot = kSmallWindow;
+                selected = small;
+            }
+        }
+        if (fit(selected) < minimum && plan.resident_slots < minimum) {
+            const auto rescue = price(kRescueWindow);
+            if (fit(rescue) > fit(selected)) {
+                plan.hot = kRescueWindow;
+                selected = rescue;
+            }
+        }
+        if (plan.hot == kSmallWindow && fit(selected) >= minimum) {
+            // Device or user limits can leave both windows at the same capacity.
+            const auto middle = price(kMiddleWindow);
+            if (fit(middle) >= fit(selected)) {
+                plan.hot = kMiddleWindow;
+                selected = middle;
+            }
         }
         if (!worth_shrinking(plan.resident_slots, fit(selected))) {
             plan.hot = 0;

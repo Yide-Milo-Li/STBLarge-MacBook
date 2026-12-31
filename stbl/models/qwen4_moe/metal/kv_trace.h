@@ -66,7 +66,7 @@ public:
     explicit KvTrace(const std::string &path) {
         if (begin_ >= end_ || path.empty() || path.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid KV trace range or path");
-        const auto header = "[\"kv1\"," + std::to_string(begin_) + "," + std::to_string(end_) + "]\n";
+        const auto header = "[\"kv2\"," + std::to_string(begin_) + "," + std::to_string(end_) + "]\n";
         do {
             fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         } while (fd_ < 0 && errno == EINTR);

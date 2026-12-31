@@ -697,7 +697,8 @@ void Qwen4Decoder::trace_new_sequence(const char *event) {
     }
 }
 
-bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatch &batch, ComputeError &err) {
+bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatch &batch, ComputeError &err,
+                                  bool next_prefill_tile) {
     const auto *counts = qsa_entries_[layer].data();
     if (gather_kv(layer)) {
         // The GPU selector is limited by absolute position. Once the host
@@ -706,7 +707,12 @@ bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatc
         if (layout_.qsa_workspace && v.position >= kFirstParallelQsaPosition &&
             kv_parallel_bytes(shape(), layout_.qsa.max_entries) <= layout_.work_bytes - layout_.qsa_workspace)
             parallel = at(layout_.qsa_workspace);
-        return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err, parallel);
+        return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err, parallel, next_prefill_tile);
+    }
+    if (layout_.qsa_workspace) {
+        const auto needed = resident_qsa_bytes(shape(), v, columns_, counts);
+        if (needed && needed <= layout_.work_bytes - layout_.qsa_workspace)
+            return encode_resident_qsa(disp_, batch, shape(), v, columns_, counts, at(layout_.qsa_workspace), err);
     }
     if (columns_) return encode_qsa_attention_columns(disp_, batch, shape(), v, columns_, counts, err);
     return encode_qsa_attention(disp_, batch, shape(), v, counts[0], err);
@@ -726,7 +732,8 @@ bool Qwen4Decoder::read_parallel_blocks(uint32_t layer, uint32_t count, std::str
     return true;
 }
 
-bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err, bool parallel) {
+bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, CommandBatch &batch, ComputeError &err,
+                                   bool parallel, bool next_prefill_tile) {
     STBL_PREFILL_OBSERVE(trace->mark(batch, weights_.shape.qsa[layer] ? "qsa" : "gdn"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].attention : nullptr);
     const ModelShape &s = weights_.shape;
@@ -743,7 +750,7 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
         if (front && !encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) return false;
         if (!back) return true;
         if (parallel) return encode_parallel_qsa_columns(disp_, batch, s, v, columns_, at(layout_.qsa_workspace), err);
-        return encode_selected(layer, v, batch, err);
+        return encode_selected(layer, v, batch, err, next_prefill_tile);
     }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;

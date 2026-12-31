@@ -107,7 +107,8 @@ stbl::metal::engine::SessionState::Publish KvCache::prepare(const uint8_t *src, 
     };
 }
 
-void KvGather::begin(const KvCache &cache, uint64_t first, uint32_t max_groups, void *keys, void *values) {
+void KvGather::begin(const KvCache &cache, uint64_t first, uint32_t max_groups, void *keys, void *values,
+                     bool next_prefill_tile) {
     const auto cold = cache.cold();
     const auto row_bytes = cache.row_bytes();
     if (!keys || !values || !row_bytes || !max_groups || cold > first / 4 || first >= (1ull << 30) ||
@@ -116,10 +117,19 @@ void KvGather::begin(const KvCache &cache, uint64_t first, uint32_t max_groups, 
     // Only a draft extension starts beyond the committed frontier. Its
     // anchor's immutable cold rows are still in the same staging buffer.
     // Rebuild all hot addresses: the next projection may have wrapped.
-    const bool extension = first > cache.committed() && first == first_ + 1 && committed_ == cache.committed() &&
-                           generation_ && generation_ == cache.generation() && keys == keys_ && values == values_ &&
-                           groups_.size() == max_groups;
-    if (!extension) used_ = 0;
+    const bool same = generation_ && generation_ == cache.generation() && keys == keys_ && values == values_ &&
+                      groups_.size() == max_groups && group_bytes_ == row_bytes * 4;
+    const bool extension = same && first > cache.committed() && first == first_ + 1 && committed_ == cache.committed();
+    if (!extension) {
+        used_ = 0;
+        if (next_prefill_tile && same && first == cache.committed() && first > committed_) {
+            // The previous submission finished. Its cold groups are immutable,
+            // but every slot is eligible for replacement until requested again.
+            for (size_t i = 0; i < valid_; ++i) groups_[i] &= ~kPinned;
+        } else {
+            valid_ = victim_ = 0;
+        }
+    }
     generation_ = cache.generation();
     committed_ = cache.committed();
     first_ = first;
@@ -153,11 +163,25 @@ void KvGather::map(KvCache &cache, uint64_t position, const uint32_t *blocks, ui
             }
             auto &slot = slots_[group];
             // Stale reverse entries cost no clearing pass over the context.
-            if (slot >= used_ || groups_[slot] != group) {
+            if (slot >= valid_ || (groups_[slot] & ~kPinned) != group) {
                 if (used_ == groups_.size()) throw std::logic_error("tiered KV selection exceeds its staging bound");
-                slot = static_cast<uint32_t>(used_);
-                cache.read(group, keys_ + used_ * group_bytes_, values_ + used_ * group_bytes_);
-                groups_[used_++] = group;
+                size_t at = valid_;
+                if (at == groups_.size()) {
+                    while (groups_[victim_] & kPinned)
+                        if (++victim_ == valid_) victim_ = 0;
+                    at = victim_;
+                    // Even a short or failed read can overwrite the previous bytes.
+                    groups_[at] = kInvalid;
+                }
+                cache.read(group, keys_ + at * group_bytes_, values_ + at * group_bytes_);
+                if (at == valid_) ++valid_;
+                else if (++victim_ == valid_) victim_ = 0;
+                slot = static_cast<uint32_t>(at);
+                groups_[at] = group;
+            }
+            if (!(groups_[slot] & kPinned)) {
+                groups_[slot] |= kPinned;
+                ++used_;
             }
             rows[j] = kCold | (slot * 4);
         }

@@ -12,9 +12,12 @@ namespace stbl::models::qwen4_moe::metal {
 // covers the span and the scheduler tables live during expert execution.
 struct PrefillStorage {
     uint64_t rank_stride = 0, down_offset = 0, workspace_bytes = 0;
+    uint64_t output_overlap = 0;
     uint64_t max_bytes = 0;  // Upper bound for any prompt of at most count positions.
     uint32_t capacity = 0;
 };
+
+inline constexpr uint32_t kPrefillReduceRows = kForwardWidth * kMaxRoutedExperts;
 
 inline PrefillStorage prefill_storage(const ModelShape &s, const RoutedScratchLayout &rank,
                                       uint32_t count, uint64_t budget, bool packed) {
@@ -45,6 +48,26 @@ inline PrefillStorage prefill_storage(const ModelShape &s, const RoutedScratchLa
     if (p.capacity < count) p.capacity -= p.capacity % kForwardWidth;
     if (p.capacity <= kForwardWidth) p.capacity = 0;
     return p;
+}
+
+inline PrefillStorage plan_prefill_storage(const ModelShape &s, const RoutedScratchLayout &rank, uint32_t count,
+                                           uint64_t budget, bool packed, bool balance, uint64_t history) {
+    const uint64_t jobs = balance && !packed ? uint64_t{kForwardWidth} * s.top_k * sizeof(PrefillJob) : 0;
+    if (history >= budget || jobs >= budget - history) return {};
+    const uint64_t charge = jobs + history;
+    auto plan = prefill_storage(s, rank, count, budget - charge, packed);
+    if (plan.max_bytes) plan.max_bytes += charge;
+    if (!jobs || plan.capacity == count) return plan;
+
+    // Only the last block of outputs can overlap the first block of ranks.
+    // The first reduction has finished before any later block can write them.
+    const uint64_t row = 2ull * s.hidden, overlap = kPrefillReduceRows * row;
+    if (row % 16 || rank.total_bytes < row || charge > overlap) return plan;
+    auto shared = prefill_storage(s, rank, count, budget, false);
+    if (shared.capacity < 2 * kPrefillReduceRows || shared.capacity <= plan.capacity) return plan;
+    shared.output_overlap = overlap;
+    shared.max_bytes = budget;  // A shorter prompt may use disjoint buffers.
+    return shared;
 }
 
 }  // namespace stbl::models::qwen4_moe::metal

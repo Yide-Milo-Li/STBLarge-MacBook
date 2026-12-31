@@ -19,7 +19,7 @@ import sys
 from time import perf_counter
 
 from check_forward import bind
-from kv_replay import replay
+from kv_replay import WINDOWS, replay
 from test_layer_prefill import prefill_stats, validate_prefill
 
 KV_POLICIES = ("resident", "tiered", "auto")
@@ -45,7 +45,7 @@ def require(ok, message):
 def vm():
     if sys.platform != "darwin":
         return {}
-    output = subprocess.check_output(["vm_stat"], text=True)
+    output = subprocess.check_output(["/usr/bin/vm_stat"], text=True, close_fds=False)
     fields = dict(line.split(":", 1) for line in output.splitlines() if ":" in line)
     return {k: int(fields[k].strip().removesuffix(".")) for k in
             ("Compressions", "Pageouts", "Swapins", "Swapouts", "Pages free")}
@@ -88,6 +88,30 @@ def experts(lib, model):
     return dict(hits=hits.value, misses=misses.value, mtp_hits=dh.value, mtp_misses=dm.value)
 
 
+def work_counters(lib, model):
+    """Main forward clocks and shared expert traffic. Older libraries can omit either interface."""
+    counters = {}
+    timing = getattr(lib, "stbl_timing", None)
+    if timing is not None:
+        timing.argtypes, timing.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
+        seconds = (ct.c_double * 9)()
+        require(timing(model, seconds, len(seconds)) == len(seconds), "incomplete main forward times")
+        counters.update(row_wait_s=seconds[1], select_lookup_s=seconds[3], expert_wait_s=seconds[4],
+                        batch_encode_s=seconds[5], head_s=seconds[7])
+    io = getattr(lib, "stbl_metal_expert_io", None)
+    if io is not None:
+        io.argtypes, io.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
+        words = (ct.c_uint64 * 6)()
+        require(io(model, words, len(words)) == len(words) and not words[3], "missing or failed expert reads")
+        counters["expert_read_bytes"] = words[2]
+    return counters
+
+
+def delta(before, after):
+    require(before.keys() == after.keys(), "counter set changed between samples")
+    return {k: after[k] - v for k, v in before.items()}
+
+
 def kv_policy(lib, model, a, opened):
     """Check the startup decision before timing any of the prompt."""
     get = getattr(lib, "stbl_metal_kv_policy", None)
@@ -105,7 +129,7 @@ def kv_policy(lib, model, a, opened):
     require(policy["policy"] == KV_POLICIES.index(mode), "wrong KV policy")
     require(opened and opened["hot"] == hot, "KV statistics disagree with the selected window")
     if mode == "auto":
-        require(hot in ((0, 16384, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
+        require(hot in ((0, 8192, 16384, 24576, 32768) if a.context > 32768 else (0,)), "invalid automatic window")
         if hot and not a.capacity:
             require(policy["extra_slots"] and policy["selected_pending_bytes"] < policy["resident_pending_bytes"],
                     "automatic tiering did not increase expert capacity")
@@ -131,6 +155,13 @@ def check_staging(plan, stats, positions):
     # A forward crossing the first complete cold group may reserve staging before committing it.
     if plan["policy"] == KV_POLICIES.index("auto") and positions < plan["effective_hot"] + 4:
         require(not allocated, "automatic KV staging allocated before the first spill")
+
+
+def read_protection(lib, model, policy, field):
+    protection = getattr(lib, "stbl_metal_decode_protection_limit", None)
+    if protection is not None:
+        protection.argtypes, protection.restype = [ct.c_void_p], ct.c_uint32
+        policy[field] = protection(model)
 
 
 def cache_policy(lib, model, slots, limited, kv):
@@ -160,10 +191,7 @@ def cache_policy(lib, model, slots, limited, kv):
         words = (ct.c_uint64 * 6)()
         require(io(model, words, len(words)) == len(words) and not words[3], "missing or failed expert reads")
         policy.update(retention_slots=words[4], handoff_gaps=words[5])
-    protection = getattr(lib, "stbl_metal_decode_protection_limit", None)
-    if protection is not None:
-        protection.argtypes, protection.restype = [ct.c_void_p], ct.c_uint32
-        policy["protected_slots"] = protection(model)
+    read_protection(lib, model, policy, "protected_slots")
     return policy
 
 
@@ -208,28 +236,37 @@ def decode(lib, model, cost, first, remaining, drafts):
     waits = sorted(dt for _, _, dt in rounds)
     # A verification round can return a burst of tokens. Report whole-round
     # latencies and use the round that produced the boundary token as its time.
-    windows = {}
-    emitted, previous, seconds = 0, 0, 0.0
-    for keep, _, dt in rounds:
+    windows, positions = {}, {}
+    by_width, by_keep, schedule = [0] * 8, [0] * 8, bytearray()
+    emitted, previous, verified, seconds = 0, 0, 0, 0.0
+    for keep, width, dt in rounds:
+        by_width[width - 1] += 1
+        by_keep[keep - 1] += 1
+        schedule.extend((width, keep))
         emitted += keep
+        verified += width
         seconds += dt
         for boundary in (128, 256):
             if previous < boundary <= emitted:
                 windows[str(boundary)] = seconds
+                positions[str(boundary)] = dict(retained=emitted, verified=verified)
         previous = emitted
     return accepted, dict(seconds=elapsed, tokens_per_s=(len(accepted) - 1) / elapsed, rounds=len(rounds),
-                          verified=sum(width for _, width, _ in rounds), through_token_s=windows,
+                          verified=verified, through_token_s=windows, through_token_positions=positions,
+                          by_width=by_width, by_keep=by_keep, schedule_sha256=hashlib.sha256(schedule).hexdigest(),
                           p95_round_s=waits[(95 * len(waits) - 1) // 100],
                           p99_round_s=waits[(99 * len(waits) - 1) // 100], max_round_s=waits[-1])
 
 
 def check_replay(a, report):
     hot = report["hot"]
-    windows = [hot] if hot else [8192, 16384, 32768]
+    windows = [hot] if hot else list(WINDOWS)
     with a.trace.open(encoding="ascii") as stream:
         captured = replay(stream, windows)
     report["trace_queries"] = captured["queries"]
     report["trace_range"] = captured["range"]
+    report["partial_prefill_stage"] = captured.get("partial_prefill_stage", False)
+    require(a.trace_decode or not report["partial_prefill_stage"], "cannot verify KV reads from a partial prefill span")
     if not hot:
         return
     window, actual = captured["windows"][str(hot)], report["kv_end"]
@@ -290,6 +327,8 @@ def probe(a, prompt):
         report["tiered"] = 0 < hot < a.context
         limited = bool(a.reserve or (a.kv_policy == "auto" and a.context > 32768 and not a.capacity))
         cost = VerifyCost() if a.drafts else None
+        report["verify_prior_s"] = cost.fit() if cost else None
+        opened = work_counters(lib, m)
         begin = perf_counter()
         head = lib.stbl_prefill(m, tokens, len(prompt), None)
         report["prefill_s"] = perf_counter() - begin
@@ -304,12 +343,22 @@ def probe(a, prompt):
         report["cache_policy"] = cache_policy(lib, m, report["prefill"]["slots"], limited, selected)
         report["kv_prefill"] = kv_words(lib, m)
         report["experts_prefill"] = experts(lib, m)
+        after_prefill = work_counters(lib, m)
+        report["prefill_work"] = delta(opened, after_prefill)
+        decode_vm = vm()
+        report["process_decode_start"] = process_usage()
         out, report["generation"] = decode(lib, m, cost, head, a.tokens, a.drafts)
         report["process_decode"] = process_usage()
+        report["vm_decode_delta"] = delta(decode_vm, vm())
+        work = report["decode_work"] = delta(after_prefill, work_counters(lib, m))
+        if report["process_decode"]:
+            work["disk_read_bytes"] = (report["process_decode"]["disk_read_bytes"] -
+                                       report["process_decode_start"]["disk_read_bytes"])
         require(lib.stbl_pos(m) == len(prompt) + a.tokens, "incorrect final position")
         report["output_sha256"] = fingerprint(out)
         report["kv_end"] = kv_words(lib, m)
         report["experts_end"] = experts(lib, m)
+        read_protection(lib, m, report["cache_policy"], "protected_slots_end")
         kv = report["kv_end"]
         for stats, positions in ((report["kv_open"], 0), (report["kv_prefill"], len(prompt)), (kv, len(prompt) + a.tokens)):
             require(not stats or stats["hot"] == hot, "wrong effective hot window")

@@ -25,6 +25,14 @@ bool encode_qsa_attention_columns(const stbl::metal::compute::Dispatcher &dispat
                                   const ModelShape &shape, const QsaView &view, uint32_t columns,
                                   const uint32_t *counts, stbl::metal::compute::ComputeError &err);
 
+// Zero keeps the original path. An unspilled ring can also use resident
+// attention while every physical K/V row still has its absolute index.
+// columns == 0 denotes a step. The list and counts come from qsa_write[_column]_blocks.
+uint64_t resident_qsa_bytes(const ModelShape &shape, const QsaView &view, uint32_t columns, const uint32_t *counts);
+bool encode_resident_qsa(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
+                         const ModelShape &shape, const QsaView &view, uint32_t columns, const uint32_t *counts,
+                         stbl::metal::compute::DeviceSpan workspace, stbl::metal::compute::ComputeError &err);
+
 // Room for one position's block partials, trace and gate in the workspace below.
 uint64_t parallel_qsa_column_bytes(const ModelShape &shape, uint32_t max_entries);
 

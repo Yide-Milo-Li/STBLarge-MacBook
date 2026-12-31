@@ -71,12 +71,18 @@ static void test_kv_policy() {
     cc.top_k = 64;
     cache::CacheBudget b;
     constexpr uint64_t resident = 3ull << 30, tiered = resident - 703629316, small = tiered - (320ull << 20);
+    const auto price = [&](uint32_t hot) -> uint64_t {
+        if (hot == 24576) return small + (160ull << 20);
+        if (hot == 16384) return small;
+        assert(hot == 8192);
+        return small - (160ull << 20);
+    };
     b.headroom = 5ull << 30;
     b.host_reserve = 2ull << 30;
     b.available = b.headroom + b.host_reserve + resident + 3328 * cc.slot_bytes;
     const auto decide = [&](uint32_t ctx, uint64_t device_cap = UINT64_MAX) {
         auto p = kv_plan("auto", "", ctx);
-        engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, small, 8);
+        engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, 8, price);
         p.selected_slots = b.slots_that_fit(cc, device_cap);
         return p;
     };
@@ -91,11 +97,33 @@ static void test_kv_policy() {
     assert(decide(65536).hot == 32768 && decide(65536).extra_slots() == 8);
     b.cache_max = 0;
     assert(!decide(65536, 3328 * cc.slot_bytes).extra_slots());
+    // A constrained expert pool can keep 8K more recent rows without losing a slot.
+    const auto cap = 3500 * cc.slot_bytes;
+    for (bool user : {true, false}) {
+        b.cache_max = user ? cap : 0;
+        p = decide(262144, user ? UINT64_MAX : cap);
+        assert(p.hot == 24576 && p.selected_slots == 3500 && b.pending == price(24576));
+    }
+    b.cache_max = 0;
+    b.available = b.headroom + b.host_reserve + 3500 * cc.slot_bytes + price(24576);
+    b.cache_max = cap;
+    assert(decide(262144).hot == 24576);
+    --b.available;
+    assert(decide(262144).hot == 16384);
+    b.cache_max = 0;
     b.available = b.headroom + b.host_reserve + tiered + cc.minimum_slots() * cc.slot_bytes - 1;
     assert(decide(65536).hot == 16384);
     auto rescue = kv_plan("auto", "", 32769);
-    engine::choose_kv_window(rescue, 32769, cc, UINT64_MAX, b, tiered, tiered + 1024, small, 8);
+    engine::choose_kv_window(rescue, 32769, cc, UINT64_MAX, b, tiered, tiered + 1024, 8, price);
     assert(rescue.hot == 16384 && rescue.resident_slots == cc.minimum_slots() - 1);
+    b.available = b.headroom + b.host_reserve + price(8192) + cc.minimum_slots() * cc.slot_bytes;
+    p = decide(65536);
+    assert(p.hot == 8192 && p.selected_slots == cc.minimum_slots() && b.pending == price(8192));
+    --b.available;
+    assert(decide(65536).selected_slots < cc.minimum_slots());
+    auto constrained = cc;
+    std::string error;
+    assert(!b.limit(constrained, UINT64_MAX, error) && constrained.capacity == cc.capacity);
     constexpr uint64_t gib = 1ull << 30;
     engine::KvHeadroom monitor{3 * gib, 18 * gib, 4 * gib, 32 << 20};
     // Untouched slots are future allocations. A session that has been materialized already

@@ -93,6 +93,7 @@ struct Qwen4DecoderConfig {
     std::shared_ptr<KvTrace> kv_trace;
     // Charge staging to the startup budget even if no query needs it yet.
     bool lazy_staging = false;
+    bool balance_prefill = false;
 
     bool tiered_kv() const { return kv.hot && kv.hot < context; }
     // The last query sees at most context - 1 committed positions. Draft extensions cannot evict more.
@@ -350,7 +351,7 @@ private:
     void bind_kv(std::shared_ptr<KvAttention> workspace = {});
     bool gather_kv(uint32_t layer) const { return !kv_.empty() && kv_[layer] && kv_[layer]->cold(); }
     bool encode_selected(uint32_t layer, const QsaView &view, stbl::metal::compute::CommandBatch &batch,
-                         stbl::metal::compute::ComputeError &err);
+                         stbl::metal::compute::ComputeError &err, bool next_prefill_tile = false);
     void trace_selection(const char *phase, uint32_t layer) const;
     // Records a restart or a load, which has already replaced the sequence and must not fail any more.
     // A trace that cannot be written ends here for both decoders. Without its trailer no replay accepts it.
@@ -371,7 +372,7 @@ private:
                                stbl::metal::compute::ComputeError &err) const;
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
-                          stbl::metal::compute::ComputeError &err, bool parallel = false);
+                          stbl::metal::compute::ComputeError &err, bool parallel = false, bool next_prefill_tile = false);
     bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
                      stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,

@@ -330,23 +330,22 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
     stream_config.sample_store = false;  // the staging has just verified the sample
     std::string why;
-    uint64_t resident = 0, selected = 0, smaller = 0;
+    uint64_t resident = 0, selected = 0;
+    const uint32_t depth = (limited || automatic) && drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
+    const auto estimate = [&](uint32_t window) {
+        auto candidate = config;
+        candidate.kv.hot = window;
+        uint64_t bytes;
+        if (!decoder_budget_bytes(*m->disp, s, candidate, stream_config.forward_width, depth, bytes, why))
+            throw std::runtime_error("the decoder memory budget: " + why);
+        return bytes;
+    };
     if (limited || automatic) {
-        const uint32_t depth = drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
-        const auto estimate = [&](uint32_t window) {
-            auto candidate = config;
-            candidate.kv.hot = window;
-            uint64_t bytes;
-            if (!decoder_budget_bytes(*m->disp, s, candidate, stream_config.forward_width, depth, bytes, why))
-                throw std::runtime_error("the decoder memory budget: " + why);
-            return bytes;
-        };
         resident = estimate(0);
         selected = config.tiered_kv() ? estimate(plan.hot) : resident;
         // The budgeted path must still try 16K if neither resident nor 32K can keep the minimum pool.
         if (!limited) plan.prefer_resident_if_cheaper(resident, selected);
         if (!plan.hot) selected = resident;
-        if (limited && adaptive && plan.hot) smaller = estimate(stbl::metal::engine::kSmallWindow);
     }
     if (!automatic) {
         config.kv = explicit_kv;
@@ -355,7 +354,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (automatic) m->kv_memory.footprint_at_open = physical_footprint();
     if (limited) {
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
-        m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 : layer_prefill_max_bytes(s, stream_config.shape, ctx);
+        m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 :
+                           layer_prefill_max_bytes(s, stream_config.shape, ctx, adaptive);
         m->budget.pending = m->prefill_limit;
         m->budget.available = available_memory(fixture);
     }
@@ -369,7 +369,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         };
         if (limited) {
             stbl::metal::engine::choose_kv_window(plan, ctx, cc, buffer_limit, b, pending(resident), pending(selected),
-                                                 smaller ? pending(smaller) : 0, s.top_k);
+                                                 s.top_k, [&](uint32_t hot) { return pending(estimate(hot)); });
             // ExpertStream charges its exception list immediately after this callback.
             b.pending -= exceptions;
         }
@@ -397,6 +397,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         }
         config.kv.hot = plan.hot;
         config.lazy_staging = automatic && plan.hot;
+        config.balance_prefill = automatic && plan.hot;
         if (plan.hot && !m->disp->load_library(kTieredLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_tiered.metal", err))
             throw std::runtime_error("tiered KV shader: " + err.format());
         if (automatic) {
@@ -534,7 +535,7 @@ uint64_t check_headroom(stbl_model *m, uint64_t requested, uint32_t length) {
     if (requested) {
         const auto &d = *m->decoder;
         const auto &cc = m->stream->cache().config();
-        const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length);
+        const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length, d.config().balance_prefill);
         need = std::min(requested, span + layer_prefill_retention_bytes(cc, d.shape().top_k, span));
     }
     uint64_t room = 0;

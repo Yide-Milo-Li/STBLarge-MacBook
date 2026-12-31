@@ -7,6 +7,8 @@
 #include "metal/compute/validate.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
+#include "models/qwen4_moe/metal/kv_attention.h"
+#include "models/qwen4_moe/metal/kv_selection.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -262,6 +264,74 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
         if (!d.encode_kernel(batch, kQwen4Library, "qw_qsa_attention", args, 9, &params, sizeof params,
                              {s.heads, std::max(hd, kQsaKeyBlock)}, err)) return false;
     }
+    return encode_projection_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
+}
+
+uint64_t resident_qsa_bytes(const ModelShape &s, const QsaView &v, uint32_t columns, const uint32_t *counts) {
+    const uint32_t width = columns ? columns : 1;
+    if (!counts || width > kForwardWidth || v.position >= v.context || width > v.context - v.position ||
+        v.position + width - 1 < uint64_t{kParallelQsaBlocks} * kQsaKeyBlock) return 0;
+    if (v.kv_rows) {
+        // The first group spills at hot + 4, before the first physical wrap.
+        // Pending columns can cross that boundary until the caller commits.
+        if (v.kv_rows <= KvCache::rows(0) || v.kv_position != v.position) return 0;
+        const uint64_t hot = v.kv_rows - KvCache::rows(0);
+        if (hot % 4 || hot > v.context || v.position >= hot + 4 || v.position + width > v.kv_rows - kForwardWidth) return 0;
+    }
+    uint32_t peak = 0;
+    for (uint32_t i = 0; i < width; ++i) {
+        if (!counts[i] || counts[i] > (v.position + i) / kQsaKeyBlock + 1 || counts[i] > kv_block_bound(s.index_budget)) return 0;
+        peak = std::max(peak, counts[i]);
+    }
+    return (width - 1) * 16 + kv_parallel_bytes(s, peak);
+}
+
+bool encode_resident_qsa(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const QsaView &v,
+                         uint32_t columns, const uint32_t *counts, DeviceSpan workspace, ComputeError &err) {
+    const auto bytes = resident_qsa_bytes(s, v, columns, counts);
+    if (!bytes || !supports_parallel_qsa(d, s)) {
+        err = {"parallel_qsa", "unsupported resident selection, device, shape or shader"};
+        return false;
+    }
+    Layouts l;
+    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0) ||
+        !qsa_state_layout(s, v.context, l.state, err, v.kv_rows)) return false;
+    const auto &a = columns ? l.columns : l.step;
+    const uint32_t width = columns ? columns : 1, qrow = s.heads * s.head_dim;
+    const auto scratch = kernel_arg(v.scratch, a.total_bytes, true).slice;
+    const auto state = kernel_arg(v.state, l.state.total_bytes, false).slice;
+    const auto out = kernel_arg(v.out, uint64_t{width} * s.hidden * 2, true).slice;
+    const auto region = kernel_arg(workspace, bytes, true).slice;
+    if (!validate_buffer_slice(scratch, a.total_bytes, 16, "scratch", err) ||
+        !validate_buffer_slice(state, l.state.total_bytes, 16, "state", err) ||
+        !validate_buffer_slice(out, uint64_t{width} * s.hidden * 2, 2, "output", err) ||
+        !validate_buffer_slice(region, bytes, 16, "workspace", err)) return false;
+    if (slices_overlap(scratch, state) || slices_overlap(out, scratch) || slices_overlap(out, state) ||
+        slices_overlap(region, out) || slices_overlap(region, state) || slices_overlap(region, scratch) ||
+        slices_overlap(region, kernel_arg(v.weights.o, uint64_t{s.hidden} * qrow * 2, false).slice)) {
+        err = {"overlap", "resident QSA requires disjoint workspace, scratch, state and output"};
+        return false;
+    }
+    if (!workspace.buffer->contents()) {
+        err = {"workspace", "resident QSA needs host-visible counts"};
+        return false;
+    }
+
+    // The CPU publishes every count before submission. Only the ordered GPU
+    // stages can share the partials and trace after each column's reduction.
+    const DeviceSpan maxima = at(workspace, width * 16), o = at(v.scratch, a.o);
+    for (uint32_t i = 0; i < width; ++i) {
+        const auto row = columns ? column_view(v, l, i) : v;
+        const DeviceSpan count = at(workspace, i * 16);
+        memcpy(data(count), counts + i, sizeof(uint32_t));
+        const ParallelQsaSpans spans{at(v.scratch, a.q + i * qrow * 2), at(v.scratch, a.qraw + i * qrow * 4), {},
+                                     at(row.scratch, l.step.blocks), at(v.scratch, a.trace), at(o, i * qrow * 2),
+                                     at(v.scratch, a.sig), at(v.scratch, a.closed), count, counts[i], maxima};
+        for (const auto stage : {ParallelQsaStage::kLogits, ParallelQsaStage::kProducts, ParallelQsaStage::kReduce}) {
+            if (!encode_parallel_qsa_stage(d, batch, s, row, spans, stage, err)) return false;
+        }
+    }
+    if (!columns) return encode_projection(d, batch, s.hidden, qrow, v.weights.o, o, v.out, err);
     return encode_projection_columns(d, batch, {s.hidden, qrow, v.weights.o, o, v.out, {}}, columns, err);
 }
 

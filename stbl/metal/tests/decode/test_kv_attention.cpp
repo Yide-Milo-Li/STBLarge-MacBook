@@ -221,6 +221,11 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
             for (uint32_t j = 0; j < (first + i + 1) / 4; ++j)
                 scores[j] = sparse ? float(j % 32 == i) : mode == 0 ? 0.0f : mode == 1 ? float(j) :
                             float((j * 7933u + i * 17u) % 8563u);
+            // Force 256, 257, then 17 entries in a single submission. A shared
+            // CPU-written count would make all eight dispatches read the last one.
+            if (first == 32767 && columns == 8 && mode == 2) {
+                for (uint32_t j = 0; j < (first + i + 1) / 4; ++j) scores[j] = i < 2 ? float(j % 32 == 0) : 0.0f;
+            }
             memcpy(bytes(trial.scratch) + compact.scores + i * (one.o - one.scores), scores, (first + i + 1) / 4 * 4);
         }
         const auto select = [&](QsaView view, const QsaLayout &lay, uint32_t *entries) {
@@ -251,6 +256,8 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
             REQUIRE(d.begin_batch(batch, err));
             if (tiered) REQUIRE(stage.encode(d, batch, s, trial, cache, columns, counts, err,
                                              parallel ? DeviceSpan{parallel, 16} : DeviceSpan{}));
+            else if (parallel && first + width > 32768)
+                REQUIRE(encode_resident_qsa(d, batch, s, v, columns, counts, {parallel, 16}, err));
             else if (parallel) REQUIRE(encode_parallel_qsa(d, batch, s, v, {parallel, 0}, err));
             else if (columns) REQUIRE(encode_qsa_attention_columns(d, batch, s, v, width, counts, err));
             else REQUIRE(encode_qsa_attention(d, batch, s, v, counts[0], err));
@@ -259,6 +266,50 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
         };
         run(false);
         const std::vector<uint8_t> out(bytes(v.out), bytes(v.out) + width * s.hidden * 2);
+        REQUIRE(!resident_qsa_bytes(s, trial, columns, counts));
+        const auto required = resident_qsa_bytes(s, v, columns, counts);
+        REQUIRE(bool(required) == (first + width > 32768));
+        if (required && by_block) {
+            if (first == 32767 && columns == 8 && mode == 2)
+                REQUIRE(counts[0] == 256 && counts[1] == 257 && counts[7] == 17);
+            if (sparse) {
+                REQUIRE(counts[0] == (extended ? 514 : 513));
+                REQUIRE(required > parallel_qsa_column_bytes(s, step.max_entries));
+            }
+            const auto peak = *std::max_element(counts, counts + width);
+            REQUIRE(required == width * 16 + uint64_t{s.heads} * peak * (s.head_dim + 9) * 4);
+            const std::vector<uint8_t> expected(bytes(v.scratch) + a.o, bytes(v.scratch) + a.total_bytes);
+            DeviceBuffer workspace;
+            REQUIRE(d.alloc_shared(required + 32, workspace, err));
+            memset(workspace.contents(), 0x5a, workspace.bytes());
+            const auto rejects = [&](DeviceSpan region, const uint32_t *n) {
+                CommandBatch batch;
+                REQUIRE(d.begin_batch(batch, err));
+                REQUIRE(!encode_resident_qsa(d, batch, s, v, columns, n, region, err) && !err.message.empty());
+            };
+            rejects({&workspace, 48}, counts);
+            rejects({&workspace, 4}, counts);
+            rejects(v.scratch, counts);
+            rejects(v.state, counts);
+            rejects(v.weights.o, counts);
+            uint32_t invalid[kForwardWidth];
+            std::copy_n(counts, width, invalid);
+            invalid[width - 1] = 0;
+            rejects({&workspace, 16}, invalid);
+            invalid[width - 1] = std::min(515u, (first + width - 1) / kQsaKeyBlock + 2);
+            rejects({&workspace, 16}, invalid);
+            run(false, &workspace);
+            REQUIRE(!memcmp(bytes(v.out), out.data(), out.size()));
+            REQUIRE(!memcmp(bytes(v.scratch) + a.o, expected.data(), expected.size()));
+            const auto *p = static_cast<const uint8_t *>(workspace.contents());
+            for (uint32_t i = 0; i < width; ++i) {
+                REQUIRE(!memcmp(p + 16 + 16 * i, counts + i, sizeof(uint32_t)));
+                REQUIRE(!memcmp(bytes(v.scratch) + qsa_blocks_offset(step, columns != 0, i),
+                                bytes(trial.scratch) + qsa_blocks_offset(one, columns != 0, i), counts[i] * kQsaBlockWords * 4));
+            }
+            for (size_t i = 0; i < 16; ++i) REQUIRE(p[i] == 0x5a && p[workspace.bytes() - i - 1] == 0x5a);
+            std::cout << "PASS resident block QSA, first " << first << ", columns " << columns << ", peak " << peak << std::endl;
+        }
         // With a small window the resident path can still select on the device
         // after the tiered path has switched to gathering on the host.
         if (large && !columns && parallel_qsa_position(first) && supports_parallel_qsa(d, s)) {
@@ -306,12 +357,42 @@ void compare(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot, bool
               << ", reads " << cache.reads() << ", stage " << stage.bytes() << std::endl;
 }
 
+void hot_ring_guards(Dispatcher &d, const ModelShape &s, const QsaView &v, uint32_t hot, uint32_t columns,
+                     const uint32_t *counts, DeviceSpan workspace) {
+    ComputeError err;
+    const auto refused = [&](QsaView bad, bool ineligible) {
+        if (ineligible) REQUIRE(!resident_qsa_bytes(s, bad, columns, counts));
+        CommandBatch batch;
+        REQUIRE(d.begin_batch(batch, err));
+        REQUIRE(!encode_resident_qsa(d, batch, s, bad, columns, counts, workspace, err) && !err.message.empty());
+    };
+    QsaView bad = v;
+    bad.kv_position ^= 1;
+    refused(bad, true);
+    bad = v;
+    bad.position = bad.kv_position = hot + 4;  // already spilled, no physical wrap yet
+    refused(bad, true);
+    bad.position = hot + 12;
+    bad.kv_position = 0;
+    refused(bad, true);
+    bad.kv_position = bad.position;  // a forged identity offset in the write padding
+    refused(bad, true);
+    bad = v;
+    bad.kv_rows = KvCache::rows(0);
+    refused(bad, true);
+    bad = v;
+    bad.scratch.offset_bytes += 16;
+    refused(bad, false);
+    bad = v;
+    bad.state.offset_bytes += 16;
+    refused(bad, false);
+}
+
 // Until its first eviction a tiered decoder on the measured device keeps the parallel
 // path. The ring's size and the shorter block list must leave that path's bytes alone.
-void compare_parallel(Dispatcher &d, uint32_t first, uint32_t columns) {
+void compare_parallel(Dispatcher &d, uint32_t first, uint32_t columns, uint32_t hot = 32768) {
     ComputeError err;
     const auto s = shape_of(true);
-    constexpr uint32_t hot = 32768;
     const uint32_t width = columns ? columns : 1;
     const uint64_t qrow = uint64_t{s.heads} * s.head_dim * 2, row = uint64_t{s.kv_heads} * s.head_dim * 2;
     DeviceBuffer weights;
@@ -323,7 +404,7 @@ void compare_parallel(Dispatcher &d, uint32_t first, uint32_t columns) {
     for (const bool tiered : {false, true}) {
         QsaView v;
         v.position = first;
-        v.context = tiered ? 1u << 20 : hot;
+        v.context = tiered ? 1u << 20 : std::max(hot, first + width);
         v.weights.o = {&weights, 0};
         if (tiered) v.kv_rows = KvCache::rows(hot), v.kv_position = first;
         QsaLayout step, a;
@@ -348,21 +429,44 @@ void compare_parallel(Dispatcher &d, uint32_t first, uint32_t columns) {
             auto *scores = reinterpret_cast<float *>(bytes(v.scratch) + a.scores + i * (step.o - step.scores));
             for (uint32_t j = 0; j < (first + i + 1) / 4; ++j) scores[j] = float((j * 7933u + i * 17u) % 8563u);
         }
+        const DeviceSpan workspace{&buffers[3], 0};
+        uint32_t counts[kForwardWidth]{};
         CommandBatch batch;
         GemvTiming timing;
+        const bool host = first + width > kParallelQsaBlocks * kQsaKeyBlock;
+        if (host) {
+            if (columns) REQUIRE(qsa_write_column_blocks(s, v, width, counts, err));
+            else REQUIRE(qsa_write_blocks(s, v, counts[0], err));
+            if (tiered) {
+                KvCache cache({hot, ""}, v.context, row, bytes(v.state) + state.keys, bytes(v.state) + state.values);
+                for (uint32_t p = 0; p < first; p += kForwardWidth) cache.commit(p, std::min(kForwardWidth, first - p));
+                REQUIRE(!cache.cold() && cache.offset(first) == first && cache.fits(first, width));
+                REQUIRE(a.max_entries == 514 && resident_qsa_bytes(s, v, columns, counts));
+                hot_ring_guards(d, s, v, hot, columns, counts, workspace);
+            }
+        }
         REQUIRE(d.begin_batch(batch, err));
-        if (columns) REQUIRE(encode_parallel_qsa_columns(d, batch, s, v, width, {&buffers[3], 0}, err));
-        else REQUIRE(encode_parallel_qsa(d, batch, s, v, {&buffers[3], 0}, err));
+        if (host) {
+            if (tiered) REQUIRE(encode_resident_qsa(d, batch, s, v, columns, counts, workspace, err));
+            else if (columns) REQUIRE(encode_qsa_attention_columns(d, batch, s, v, width, counts, err));
+            else REQUIRE(encode_qsa_attention(d, batch, s, v, counts[0], err));
+        } else
+        if (columns) REQUIRE(encode_parallel_qsa_columns(d, batch, s, v, width, workspace, err));
+        else REQUIRE(encode_parallel_qsa(d, batch, s, v, workspace, err));
         REQUIRE(d.commit(batch, err));
         REQUIRE(d.wait(batch, timing, err));
         std::vector<uint8_t> result(bytes(v.out), bytes(v.out) + sizes[2]);
         const auto keep = [&](const uint8_t *from, uint64_t size) { result.insert(result.end(), from, from + size); };
         keep(bytes(v.scratch) + a.o, width * qrow);
         for (uint32_t i = 0; i < width; ++i) {
-            uint32_t entries;
-            memcpy(&entries, static_cast<uint8_t *>(buffers[3].contents()) + i * part, sizeof entries);
+            auto &entries = counts[i];
+            if (!entries) memcpy(&entries, bytes(workspace) + i * part, sizeof entries);
             REQUIRE(entries && entries <= first / kQsaKeyBlock + 2);
             keep(bytes(v.scratch) + qsa_blocks_offset(step, columns != 0, i), entries * kQsaBlockWords * 4);
+        }
+        if (host) {
+            keep(bytes(v.scratch) + a.trace, uint64_t{s.heads} * counts[width - 1] * kQsaTraceValues * 4);
+            keep(bytes(v.scratch) + a.sig, a.total_bytes - a.sig);
         }
         if (!tiered) expected = std::move(result);
         else REQUIRE(result == expected);
@@ -396,6 +500,11 @@ int main(int argc, char **argv) try {
     compare(*d, 131072, 8, 8, false);
     compare(*d, 131072, 0, 8, false, true);
     if (supports_parallel_qsa(*d, shape_of(true))) {
+        compare(*d, 32767, 8, 128, true);
+        compare(*d, 32768, 0, 128, true);
+        compare_parallel(*d, 32765, 8);
+        compare_parallel(*d, 40960, 0, 40960);
+        compare_parallel(*d, 40963, 8, 40960);
         for (uint32_t columns : {0u, 8u}) for (uint32_t first : {2047u, 4093u, 32760u}) compare_parallel(*d, first, columns);
         // The compact list can exceed 256 entries even though selection
         // on the GPU stops at 32K. Include both a tile and the extra closing entry.
