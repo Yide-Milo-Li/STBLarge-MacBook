@@ -263,8 +263,8 @@ retention, the resident and selected slot counts, and extra whole slots.
 The probe clears inherited `STBL_CACHE_*` limits so the reserve adds to the
 engine's default headroom. On builds with cache counters, `cache_policy`
 reports the budget, the retention target, gaps at handoff and protected
-decode slots. A requested policy may be inactive. For example, drafting
-disables segmented LRU.
+decode slots. A requested policy may be inactive. For example, segmented LRU
+with drafts starts at the first decode forward that finds the cache full.
 The example needs at least 4,096 input IDs and a fresh output path.
 
 ```sh

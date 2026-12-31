@@ -96,11 +96,16 @@ Enable `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_RETAIN=1` and pass t
 After retention succeeds, hits can move into a protected segment covering at most three quarters of the cache.
 The other slots absorb new reads. Both segments remain eligible for eviction.
 
-The default is off. MTP and prefetch during fill disable this option. A reset, successful state load or another
-`stbl_prefill` call clears protection. Appending at a nonzero position does not activate it. In particular, a server
-that loads a saved prefix or splits a prompt across calls can reach decode with ordinary LRU. The query
-`stbl_metal_decode_protection_limit(model)` returns the maximum protected slot count, or zero when inactive.
-The number of protected keys can be smaller.
+With MTP the option needs neither retention nor a single prompt call. Protection starts at the first decode forward
+that finds the expert cache full, also after a session load or an append. There the limit adapts. Each miss lowers
+it by five slots and each hit raises it by two, up to the same three quarters. A working set that no longer matches
+the text gives its slots back while more than two in seven lookups miss.
+
+The default is off. Prefetch during fill disables this option. A reset, successful state load or another
+`stbl_prefill` call clears protection. With MTP off, appending at a nonzero position does not activate it. In
+particular, a server that loads a saved prefix or splits a prompt across calls can then reach decode with ordinary
+LRU. The query `stbl_metal_decode_protection_limit(model)` returns the maximum protected slot count, or zero when
+inactive. The number of protected keys can be smaller.
 
 On the 48 GiB M5 Pro at `cc6668f9`, both settings used the same retained pipeline, 3,072 slots, a 64 MiB span
 budget and serial CRC. Each prompt above ran with MTP off in four fresh processes, in off, on, on, off order.
@@ -116,7 +121,7 @@ generated tokens and final saved state matched within each comparison. Each pair
 repeated training input. This small screen does not establish a gain for other capacities, prompts or HTTP traffic.
 
 To check activation and continuation, use the same checkpoint and token IDs as above. Repeat with `--draft`
-to check that MTP keeps ordinary LRU.
+to check that MTP activates protection in decode instead of at the end of the prompt.
 
 ```sh
 STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU=1 \

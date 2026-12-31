@@ -778,11 +778,11 @@ CacheStats ExpertCache::stats() const {
     return s;
 }
 
-uint32_t ExpertCache::protect_decode(bool enabled) {
+uint32_t ExpertCache::protect_decode(bool enabled, bool adaptive) {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);
     const uint32_t n = enabled ? static_cast<uint32_t>(uint64_t{m.cfg.capacity} * 3 / 4) : 0;
-    return m.policy->protect(n);
+    return m.policy->protect(n, adaptive);
 }
 
 uint32_t ExpertCache::free_slots() const {

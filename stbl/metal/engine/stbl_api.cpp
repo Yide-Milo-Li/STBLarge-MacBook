@@ -240,7 +240,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     const bool drafts = draft_option("STBL_DSPARK", 0);
-    m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", 0) && !drafts && !prefetch_on_fill;
+    m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", 0) && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
@@ -582,6 +582,10 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     const auto limit = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                            ? std::min(m->prefill_limit, layer_prefill_budget()) : 0;
     const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
+    // With MTP, start at the first decode forward that finds the cache full.
+    // This includes a loaded session, which has no prefill of its own.
+    if (m->decode_slru && m->mtp && feed != Feed::Prefill && !m->protection_limit && !m->stream->cache().free_slots())
+        m->protection_limit = m->stream->cache().protect_decode(true, true);
     if (m->decoder->config().kv_trace)
         m->decoder->trace_feed(feed == Feed::Prefill ? "prefill" : feed == Feed::Verify ? "verify" : "main");
     const bool verified = feed == Feed::Verify && size_t(n) == m->proposed.size() &&
@@ -819,7 +823,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         PrefillTrace trace(n);
 #endif
         forward(m, tokens, n, Feed::Prefill, logits, &next);
-        if (m->decode_slru && m->retention_slots) m->protection_limit = m->stream->cache().protect_decode(true);
+        if (m->decode_slru && !m->mtp && m->retention_slots) m->protection_limit = m->stream->cache().protect_decode(true);
 #ifdef STBL_METAL_PREFILL_TRACE
         trace.finish(m->stream->config().readers);
 #endif

@@ -104,6 +104,12 @@ def check(lib, model, prompt, draft, budget, guards, batch_swiglu=False, retain=
         for i in range(2):
             choice = ok(lib.stbl_step(model, choice, logits))
             result[f"continuation {i}"] = (choice, bytes(logits))
+        if draft and slru:
+            # MTP starts protection at the first decode forward with a full cache.
+            if lib.stbl_cache_free_slots(model):
+                raise ValueError("decode protection needs a full cache, lower --capacity")
+            if protection(model) != slots * 3 // 4:
+                raise ValueError(f"drafts did not start decode protection at {slots * 3 // 4} slots")
         result["continued state"] = save()
         return result
 

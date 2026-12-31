@@ -97,7 +97,7 @@ the three slot fields are set. The values describe the decision at open, even af
 
 The [eviction policy](../../stbl/metal/cache/eviction.h) uses LRU by default. With [segmented LRU](prefill.md#segmented-lru-in-decode),
 hits move to a protected prefix of the same list and misses enter immediately behind it. At the limit, the oldest protected
-slot becomes the newest unprotected one. Eviction still scans from the back and skips ineligible slots in both segments.
+slot becomes the newest unprotected one. With MTP the limit falls on misses and recovers on hits. Eviction still scans from the back and skips ineligible slots in both segments.
 Protection changes eviction order without pinning keys, allocating a second list or displacing any slots.
 
 ## Metal side

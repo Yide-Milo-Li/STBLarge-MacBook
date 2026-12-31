@@ -125,7 +125,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_LAYER_PREFILL_BYTES=N` | Its extra memory in bytes, 64 MiB when unset |
 | `STBL_METAL_PREFILL_PIPELINE=1` | With it: reads the next experts while the GPU works |
 | `STBL_METAL_PREFILL_RETAIN=1` | With layer-wise prefill, keeps recently routed experts across spans and into decode |
-| `STBL_METAL_DECODE_SLRU=1` | [Segmented LRU](prefill.md#segmented-lru-in-decode) after a single retained prefill, with MTP and prefetch off |
+| `STBL_METAL_DECODE_SLRU=1` | [Segmented LRU](prefill.md#segmented-lru-in-decode) after a single retained prefill, or in decode with MTP. Needs prefetch off |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |

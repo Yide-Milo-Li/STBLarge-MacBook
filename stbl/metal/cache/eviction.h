@@ -19,7 +19,8 @@ public:
     virtual void reset(uint32_t capacity) = 0;
     // Start a new interval with no protected slots. Return the supported
     // limit. A zero limit restores normal eviction without changing order.
-    virtual uint32_t protect(uint32_t) { return 0; }
+    // With `adaptive`, misses lower the limit and hits restore it.
+    virtual uint32_t protect(uint32_t, bool = false) { return 0; }
     // The slot now holds an expert: most recent among unprotected slots.
     virtual void inserted(uint32_t slot) = 0;
     // The slot's expert was routed.

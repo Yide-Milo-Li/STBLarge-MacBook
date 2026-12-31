@@ -471,18 +471,36 @@ void test_segmented_lru() {
     p->inserted(3);
     CHECK(order() == std::vector<uint32_t>({3, 1, 2, 0}));
 
+    // Three misses in a row release six protected slots, two hits restore four.
+    p->reset(8);
+    for (uint32_t i = 0; i < 8; ++i) p->inserted(i);
+    CHECK(p->protect(6, true) == 6);
+    for (uint32_t i = 0; i < 6; ++i) p->used(i);
+    p->inserted(6);
+    CHECK(order() == std::vector<uint32_t>({5, 6, 4, 3, 2, 1, 0, 7}));
+    p->inserted(7);
+    p->inserted(0);
+    CHECK(order() == std::vector<uint32_t>({0, 7, 5, 6, 4, 3, 2, 1}));
+    p->used(4);
+    p->used(3);
+    p->inserted(1);
+    CHECK(order() == std::vector<uint32_t>({1, 3, 4, 0, 7, 5, 6, 2}));
+    CHECK(std::string(p->name()) == "slru" && p->protect(0) == 0 && std::string(p->name()) == "lru");
+
     // Two independent queues catch stale links when a protected slot is
     // removed, demoted, or picked because the unprotected ones are pinned.
     std::mt19937 rng(95831);
     for (uint32_t capacity : {1U, 2U, 4U, 13U, 80U}) {
         p->reset(capacity);
         std::deque<uint32_t> hot, cold;
-        uint32_t limit = 0;
-        for (uint32_t i = 0; i < 2000; ++i) {
+        uint32_t limit = 0, ceiling = 0;
+        bool adaptive = false;
+        for (uint32_t i = 0; i < 4000; ++i) {
             const uint32_t op = rng() % 100, slot = rng() % capacity;
             if (op < 2) {
-                limit = rng() % 3 ? capacity * 3 / 4 : 0;
-                CHECK(p->protect(limit) == limit);
+                limit = ceiling = rng() % 3 ? capacity * 3 / 4 : 0;
+                adaptive = rng() % 2;
+                CHECK(p->protect(limit, adaptive) == limit);
                 cold.insert(cold.begin(), hot.begin(), hot.end());
                 hot.clear();
             } else {
@@ -497,9 +515,12 @@ void test_segmented_lru() {
                     cold.push_back(slot);
                 } else if (op < 40) {
                     p->inserted(slot);
+                    if (adaptive) limit -= std::min(limit, 5U);
+                    for (; hot.size() > limit; hot.pop_back()) cold.push_front(hot.back());
                     cold.push_front(slot);
                 } else {
                     p->used(slot);
+                    if (adaptive) limit = std::min(ceiling, limit + 2);
                     hot.push_front(slot);
                     if (hot.size() > limit) {
                         cold.push_front(hot.back());
