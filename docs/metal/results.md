@@ -141,17 +141,25 @@ stable difference and is not in the engine.
 | Prose | 20.75, 20.61 | 22.09, 21.83 | +6.2% | 40,109 → 35,680 | 17.07 → 15.32 |
 | Code | 19.57, 19.38 | 21.64, 21.32 | +10.3% | 55,859 → 47,057 | 21.67 → 18.79 |
 
-The engine as committed, prose only, one run each:
+The engine as committed (`87373e77`), two runs of each configuration and text in the orders of the table and back:
 
-| Configuration | Slots | Prefill s | Decode, tok/s | Main expert misses | Read, GB |
+| Configuration | Slots | Prose, tok/s | Code, tok/s | Main expert misses, prose and code | Read, GB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `06dd9fb2` | 2,900 | 45.4 | 20.83 | 39,872 | 180.5 |
-| F11 columns and parallel loads | 2,900 | 38.5 | 21.08 | 39,969 | 180.9 |
-| Also the F11 output head | 2,969 | 38.3 | 21.49 | 38,415 | 173.9 |
-| Also exceptions with the slots, the defaults | 3,100 | 38.5 | 22.15 | 35,596 | 164.9 |
+| `06dd9fb2` | 2,900 | 20.83, 20.74 | 19.61, 19.59 | 39,770 and 55,697 | 180.0 and 250.7 |
+| F11 columns and parallel loads | 2,900 | 21.08, 21.07 | 19.89, 19.61 | 39,993 and 55,550 | 181.0 and 250.1 |
+| Also the F11 output head | 2,969 | 21.49, 21.42 | 20.51, 20.31 | 38,407 and 53,513 | 173.8 and 240.9 |
+| Also exceptions with the slots, the defaults | 3,100 | 22.15, 22.06 | 21.76, 21.39 | 35,686 and 46,544 | 165.3 and 214.2 |
 
-All runs of a text gave the same tokens, and none had compression, pageouts or swap activity. The separate gains for code, a filled
-context of 65,536 positions and the default slot counts of the [README](README.md#memory) have not been measured with these changes.
+Together that is 6.3% for prose and 10.1% for code. The prompt took 38.4 to 38.5 s instead of 45.4 s for prose, and 40.0 to 40.2 s
+instead of 46.4 s for code.
+
+A context of 65,536 positions, filled from position zero as in [Resident or windowed KV at 64K](#resident-or-windowed-kv-at-64k), took
+786.2 s for the prompt and decoded at 21.81 tok/s with 2,943 slots, which take the memory of 2,739 before. The earlier run with resident
+KV took 915.8 s and decoded at 20.36 tok/s. That is one run each, in different sessions: a run of `06dd9fb2` beside the new one stopped when
+the Mac reported a raised thermal state.
+
+All runs of a text gave the same tokens, and none had compression, pageouts or swap activity. The default slot counts of the
+[README](README.md#memory) have not been measured with these changes.
 
 ## Memory
 
