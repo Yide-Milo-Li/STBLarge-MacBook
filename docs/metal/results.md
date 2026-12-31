@@ -88,6 +88,29 @@ time, every prompt from an empty cache:
   without it. `make -C stbl/metal/engine bench-bf16-tiles` measures that for every shape. The limits in `selects_bf16_tiles` come from it.
   The table is from a session that still ran three more shapes as separate dispatches from width five, up to 0.7 ms a forward.
 
+## F11 columns
+
+The output keeps every bit. All numbers are from the 48 GiB M5 Pro.
+
+### F11 for five to eight positions
+
+Positions that route to the same expert share one dispatch of
+[kernels_f11_columns.metal](../../stbl/metal/compute/kernels_f11_columns.metal). For more than four positions it now decodes the weights
+in tiles, eight rows for each thread group. Median GPU time of one projection of an expert, in two sessions of a kernel benchmark:
+
+| Projection | Positions | Before, µs | Now, µs |
+| --- | ---: | ---: | ---: |
+| Gate or up | 6 | 41.1 | 23.5 |
+| Gate or up | 8 | 50.9 | 22.3 |
+| Down | 6 | 21.6 | 20.5 |
+| Down | 8 | 26.5 | 18.2 |
+
+The GPU ran slower in the second session: the unchanged kernel for one position took 23.5 µs there and 13.5 µs in the first. The
+table therefore understates the gain.
+
+Layer-wise prefill of 4,096 tokens fell from 45.4 and 45.1 s to 38.6 and 38.5 s for prose, and from 46.7 and 46.3 s to 40.3 and
+40.2 s for code. Decode did not change by more than the spread between runs.
+
 ## Memory
 
 Each run fills its context, one mode after the other. A run passes if macOS swaps nothing and compresses nothing after the first 60
