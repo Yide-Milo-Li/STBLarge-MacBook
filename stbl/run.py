@@ -772,15 +772,16 @@ def main():
                   f" ({t[1] / max(t[0], 1):.0%}), covering {t[1] / max(t[2], 1):.0%} of {t[2]} routed; stale guesses {t[3]},"
                   f" routed {t[4]} ({t[4] / max(t[3], 1):.0%}); either covers {t[5] / max(t[2], 1):.0%}", flush=True)
     if sys.platform == "darwin":
-        policy = "during cache fill" if os.environ.get("STBL_METAL_PREFETCH_FILL") == "1" else None
+        policy = "during cache fill" if os.environ.get("STBL_METAL_PREFETCH_FILL") == "1" else "in decode"
     else:
         top = os.environ.get("STBL_PREFETCH", "5")
         policy = f"top {top}" if top not in ("", "0") else None
     if policy:
         pf = (ctypes.c_uint64 * 4)()
         lib.stbl_prefetch(m, pf)
-        print(f"stbl: prefetch {policy}: issued {pf[0]}, routed and landed {pf[1]},"
-              f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
+        if pf[0] or policy != "in decode":  # Metal decides at open whether decode reads ahead
+            print(f"stbl: prefetch {policy}: issued {pf[0]}, routed and landed {pf[1]},"
+                  f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
     with open(a.out, "wb") as f:  # a file object: np.savez keeps the name as given
         np.savez(f, prompt_ids=np.array(ids, np.int64), ids=np.array(out_ids, np.int64), logits=np.stack(all_logits),
                  text=np.array(tok.decode(out_ids)), passes=np.array(json.dumps(pass_log)))

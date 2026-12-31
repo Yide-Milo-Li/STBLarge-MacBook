@@ -284,6 +284,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.top_k = static_cast<uint32_t>(std::min<uint64_t>(cc.experts, uint64_t{config.shape.top_k} * config.forward_width));
     cc.pinned_routes = config.pinned_routes;
     cc.prefetch_round = config.prefetch_round;
+    cc.prefetch_after_prompt = config.prefetch_after_prompt;
     cc.readers = config.readers;
 
     const uint64_t guard = exception_list_guard_bytes(config.shape);

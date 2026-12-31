@@ -42,6 +42,11 @@ public:
             limit_ -= std::min(limit_, kMissCost);
             while (hot_ > limit_) demote_last();
         }
+        guessed(slot);
+    }
+
+    void guessed(uint32_t slot) override {
+        unlink(slot);
         if (!hot_) return link_front(slot);
         const uint32_t after = next_[last_hot_];
         prev_[slot] = last_hot_;

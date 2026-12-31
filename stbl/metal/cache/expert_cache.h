@@ -13,10 +13,11 @@
 //   ... encode, commit and wait for the batch that reads the slots ...
 //   release(lease)  ends the pins; quarantine(lease) instead if the batch's completion is uncertain
 //   prefetch(keys)  between acquire and the next layer's acquire: reads the guesses for a later
-//                   layer at lower priority and holds them until that layer's acquire
+//                   layer whenever no lookup waits for a read, and holds them until that layer's acquire
 //
 // The order of evictions: a layer's cached routes become most recently used, its misses take slots
-// in rank order, a prefetch that its layer did not route becomes least recently used. A slot that is pinned, awaited, held or still loading is never taken.
+// in rank order, and so do the routes that a prefetch has read for it. A prefetch that its layer did not
+// route becomes least recently used. A slot that is pinned, awaited, held or still loading is never taken.
 //
 // A load runs on a reader thread: one read of the whole slot into the buffer, its side data if the
 // cache has any, a CRC32C of each against the catalog's, then the binder for each block in order. The slot is published
@@ -124,6 +125,7 @@ struct CacheConfig {
     uint32_t top_k = 0;           // the most keys one acquire takes
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // the most prefetch guesses outstanding at once; 0 turns prefetch off
+    bool prefetch_after_prompt = false;  // no guess is outstanding while a prompt is read
     uint32_t readers = 8;         // reader threads, the read queue depth
     bool verify_crc = true;
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
@@ -270,6 +272,8 @@ public:
     SlotInfo slot(uint32_t slot) const;
     // The slot that holds key, or kNoSlot.
     uint32_t find(const ExpertKey &key) const;
+    // out[e] is 1 if expert e of the layer holds no slot. The layer must be inside the key space.
+    void missing(uint32_t group, uint32_t layer, std::vector<uint8_t> &out) const;
     // Reorder an evictable key without reading it or counting a lookup.
     // A missing or busy key stays untouched and returns false.
     enum class Recency { kMostRecent, kLeastRecent };

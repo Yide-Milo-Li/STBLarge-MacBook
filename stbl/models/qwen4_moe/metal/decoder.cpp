@@ -134,6 +134,14 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     if (config.prefetch_on_fill && (!stream.config().prefetch_round || stream.config().prefetch_round > s.top_k)) {
         return refuse(error, "cache fill requires a prefetch round between one and top_k");
     }
+    if (config.decode_guesses) {
+        if (config.prefetch_on_fill || config.lookahead)
+            return refuse(error, "decode guesses exclude a cache fill and a route capture");
+        if (config.decode_guesses > stream.config().prefetch_round)
+            return refuse(error, "the prefetch round is below the guesses for a layer");
+        r->likely_ = std::make_unique<ExpertGuess>(
+            ExpertGuess::Config{r->layers_, s.experts, s.top_k, config.decode_guesses});
+    }
     if (config.context == 0) return refuse(error, "a context of no positions");
     if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
     if (config.kv.hot) {
@@ -365,10 +373,11 @@ static bool decoder_layout(const Dispatcher &dispatcher, const ModelShape &s, co
         a.moe = take(layout.moe.total_bytes * width);
         a.shared = take(layout.moe.routed * width);
         a.moe_out = take(vec);
-        if ((config.lookahead || config.prefetch_on_fill) && i + 1 < layers) a.ahead = take(uint64_t{s.experts} * 2 * width);
+        if ((config.lookahead || config.prefetch_on_fill || config.decode_guesses) && i + 1 < layers) a.ahead = take(uint64_t{s.experts} * 2 * width);
     }
     layout.final_h = take(streams);
     layout.final_site = site(false);
+    if (!mtp && config.decode_guesses) layout.guess_site = site(false);
     // The draft layer selects its blocks on the host at every position (MtpDecoder::project).
     if (!mtp && any_qsa && config.context > kFirstParallelQsaPosition && supports_parallel_qsa(dispatcher, s)) {
         // A step uses only the start of the first position's part.
@@ -781,7 +790,8 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : !encode_hc_mix(disp_, batch, s, m, err)) return false;
     ForwardProfile::Scope projections(batch, forward_profile_ ? &forward_profile_->layers[layer].router_shared : nullptr);
     STBL_PREFILL_OBSERVE(trace->mark(batch, "router_shared"));
-    if (columns_) return encode_shared_columns(layer, project_next, batch, err);
+    const bool guess = project_next && layout_.guess_site.n;
+    if (columns_) return encode_shared_columns(layer, project_next && !guess, batch, err) && (!guess || encode_ahead(layer, batch, err));
 
     RouterRequest router;
     router.shape = moe_shape();
@@ -807,8 +817,29 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     MoeSublayerPlan plan;
     if (!encode_moe_sublayer(disp_, batch, req, plan, err)) return false;
     if (!project_next) return true;
+    if (guess) return encode_ahead(layer, batch, err);
     const ReadyProjection &ahead = routers_[layer + 1].weights;
     return encode_projection(disp_, batch, s.experts, s.hidden, {ahead.weights, ahead.weights_slice.offset_bytes}, at(a.mlp.x), at(a.ahead), err);
+}
+
+bool Qwen4Decoder::encode_ahead(uint32_t layer, CommandBatch &batch, ComputeError &err) const {
+    const ModelShape &s = weights_.shape;
+    const LayerArea &a = layout_.layers[layer];
+    const SiteArea &g = layout_.guess_site;
+    const LayerWeights &w = layer_weights_[layer + 1];
+    HcNormView n;
+    n.order = HcSumOrder::kPacks;
+    n.x = at(a.res), n.weight = w.mlp.norm, n.n = at(g.n), n.trace = at(g.trace);
+    HcMixView m;
+    m.weights = w.mlp.mix, m.weights.inject = {};  // the router needs only the mixed vector
+    m.n = at(g.n), m.scratch = at(g.mix), m.x = at(g.x);
+    const ReadyProjection &r = routers_[layer + 1].weights;
+    const DeviceSpan weights{r.weights, r.weights_slice.offset_bytes};
+    if (columns_)
+        return encode_hc_norm_columns(disp_, batch, s, n, columns_, err) && encode_hc_mix_columns(disp_, batch, s, m, columns_, err) &&
+               encode_projection_columns(disp_, batch, {s.experts, s.hidden, weights, at(g.x), at(a.ahead), {}}, columns_, err);
+    return encode_hc_norm(disp_, batch, s, n, err) && encode_hc_mix(disp_, batch, s, m, err) &&
+           encode_projection(disp_, batch, s.experts, s.hidden, weights, at(g.x), at(a.ahead), err);
 }
 
 const uint16_t *Qwen4Decoder::lookahead(uint32_t layer) const {
@@ -848,7 +879,7 @@ void Qwen4Decoder::end_sequence(bool uncertain) {
     failed_ = true;
     uncertain_ |= uncertain;
     // A failed step has no next acquire to retire its speculative holds.
-    if (guess_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
+    if (guess_ || likely_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
     if (!lease_.empty()) {
         // Only a batch that did not report its completion may still read the slots.
         if (uncertain) stream_.cache().quarantine(lease_);
@@ -860,6 +891,18 @@ bool Qwen4Decoder::fail(uint32_t layer, const char *stage, const std::string &wh
     end_sequence(uncertain);
     error = "token at position " + std::to_string(position_) + ", layer " + std::to_string(layer) + ", stage " + stage + ": " + why;
     return false;
+}
+
+bool Qwen4Decoder::prefetch_likely(uint32_t layer, uint32_t columns, DecodeTokenReport &report, std::string &why) {
+    cache::ExpertCache &slots = stream_.cache();
+    slots.missing(0, layer, missing_);
+    const auto *ahead = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer - 1].ahead);
+    const auto &experts = likely_->pick(layer, ahead, columns, missing_);
+    if (experts.empty()) return true;
+    std::vector<cache::ExpertKey> keys;
+    for (uint32_t e : experts) keys.push_back({0, layer, e});
+    report.guesses += static_cast<uint32_t>(keys.size());
+    return slots.prefetch(keys.data(), static_cast<uint32_t>(keys.size()), why);
 }
 
 bool Qwen4Decoder::release_routes(std::string &error) {
@@ -989,6 +1032,8 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     for (uint32_t j = 0; j < count; ++j)
         if (tokens[j] < 0 || tokens[j] >= s.vocab) return refuse(error, "token outside the vocabulary");
     if (forward_profile_) forward_profile_->reset(layers_);
+    const bool likely = likely_ && !prefix && !guess_;
+    if (likely) likely_->begin();
     const Clock::time_point token_start = token_start_ = Clock::now();
     if (!prepare_fold(error)) return false;
     // This forward paid for the flush. Rolling all of it back leaves the next draft none of its own.
@@ -1063,7 +1108,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         const uint32_t round = slots_cache.config().prefetch_round;
         const bool fill = config_.prefetch_on_fill && !guess_ && layer + 1 < layers_ &&
                           slots_cache.free_slots() >= round;
-        const bool project_next = fill || (config_.lookahead && layer + 1 < layers_);
+        const bool project_next = fill || ((likely || config_.lookahead) && layer + 1 < layers_);
         const auto select_blocks = [&] {
             const auto start = Clock::now();
             auto &entries = qsa_entries_[layer];
@@ -1115,6 +1160,11 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         const uint32_t unique = columns ? static_cast<uint32_t>(union_.size()) : s.top_k;
         for (uint32_t i = 0; i < unique; ++i) keys[i] = {0, layer, columns ? union_[i].id : selected[0].expert_ids[i]};
         if (!slots_cache.acquire(keys, unique, lease_, why)) return fail(layer, "acquire", why, error);
+        if (likely) {
+            uint32_t routed[kForwardWidth * kMaxRoutedExperts];
+            for (uint32_t i = 0; i < unique; ++i) routed[i] = keys[i].expert;
+            likely_->learn(layer, routed, unique);
+        }
         lease_position_ = position_;
         lease_layer_ = layer, lease_read_ = false;
         bool stalled = false;
@@ -1147,6 +1197,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             if (count && !slots_cache.prefetch(hints.data(), count, why)) return fail(layer, "prefetch", why, error);
             report.guesses += count;
         }
+        if (likely && layer + 1 < layers_ && !prefetch_likely(layer + 1, count, report, why)) return fail(layer, "prefetch", why, error);
         report.lookup_us += us_since(start);
 
         start = Clock::now();

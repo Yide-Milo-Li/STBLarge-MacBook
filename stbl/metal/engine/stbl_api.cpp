@@ -20,6 +20,8 @@
 // The kernel sources are read at open from the directory this library is in (stbl/), or from
 // STBL_METAL_ROOT. STBL_METAL_PREFETCH_FILL=1 allows the next layer's
 // predicted experts to occupy free cache slots. It can increase I/O.
+// STBL_METAL_PREFETCH_DECODE=1 reads the likely experts of the next layer after the prompt, also in
+// place of cached ones, and 0 does not. Unset, the device and the slots decide.
 //
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
@@ -81,6 +83,9 @@ using stbl::metal::engine::VerifyPrice;
 // a whole layer, so the GPU's work cannot be told apart by part: all of it, with the host's
 // encoding, is under kCompute. The parts with no time of their own stay zero.
 enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 4, kCompute = 5, kShared = 6, kHead = 7, kPerPosition = 8, kTimings = 9 };
+
+// Decode reads up to six likely experts of the next layer ahead, by default only with room for many more.
+constexpr uint32_t kDecodeGuesses = 6, kGuessSlots = 1024;
 
 }  // namespace
 
@@ -332,11 +337,16 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     config.down_variant = probe.down_variant;
     ExpertStreamConfig stream_config;
     stream_config.shape = probe.shape.routed;
-    stream_config.prefetch_round = prefetch_on_fill ? s.top_k : 0;
     stream_config.forward_width = kForwardWidth;
     stream_config.include_mtp = drafts;
     const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + drafts);
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
+    // The guesses need a drive that reads several slots during one layer, and a cache they do not crowd.
+    const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
+                       !prefetch_on_fill && stream_config.capacity < all;
+    config.decode_guesses = guess ? kDecodeGuesses : 0;
+    stream_config.prefetch_round = prefetch_on_fill ? s.top_k : config.decode_guesses;
+    stream_config.prefetch_after_prompt = guess;
     stream_config.sample_store = false;  // the staging has just verified the sample
     if (const char *place = getenv("STBL_METAL_SLOT_EXCEPTIONS"); place && *place)
         stream_config.exceptions = draft_option("STBL_METAL_SLOT_EXCEPTIONS", 1) ? ExceptionPlace::kSlots : ExceptionPlace::kList;

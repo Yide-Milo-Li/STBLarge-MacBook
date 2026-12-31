@@ -41,6 +41,7 @@
 #include "metal/engine/session_state.h"
 #include "metal/weights/store.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/expert_guess.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
 #include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
@@ -89,6 +90,9 @@ struct Qwen4DecoderConfig {
     // Speculate on the next layer only while a whole round fits in free slots.
     // An explicit RouteGuess takes precedence. Independent of full route capture.
     bool prefetch_on_fill = false;
+    // In a forward after the prompt, read up to this many likely experts of the next layer while the device
+    // works. They may evict. 0 turns it off. Needs a stream with a prefetch round of at least as many.
+    uint32_t decode_guesses = 0;
     KvSettings kv;
     std::shared_ptr<KvTrace> kv_trace;
     // Charge staging to the startup budget even if no query needs it yet.
@@ -137,6 +141,7 @@ struct DecodeLayout {
     std::vector<LayerArea> layers;
     uint64_t final_h = 0;  // [streams][hidden]: the streams after the last layer
     SiteArea final_site;   // the mixer; its x is what lm_head reads
+    SiteArea guess_site;   // with decode guesses: encode_ahead's work, for one layer at a time
     // Optional block partials, one part per position of a forward and shared across
     // layers. Zero for the host selector.
     uint64_t qsa_workspace = 0;
@@ -375,6 +380,10 @@ private:
     bool encode_entry(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_attention(uint32_t layer, bool front, bool back, stbl::metal::compute::CommandBatch &batch,
                           stbl::metal::compute::ComputeError &err, bool parallel = false, bool next_prefill_tile = false);
+    // What the next layer's router says to the streams after this layer's attention, into the layer's `ahead`.
+    // They lack this layer's experts and the next layer's attention. The rest of the way is the real one: the
+    // norm and the mix of the next MoE site.
+    bool encode_ahead(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_exit(uint32_t layer, bool project_next, stbl::metal::compute::CommandBatch &batch,
                      stbl::metal::compute::ComputeError &err) const;
     bool encode_head(stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
@@ -396,6 +405,8 @@ private:
     // Gives up what a failed step holds and refuses further steps.
     void end_sequence(bool uncertain);
     void abandon_rows(uint64_t ticket);
+    // Hints the likely experts of `layer`, from the logits the batch of the layer before left behind.
+    bool prefetch_likely(uint32_t layer, uint32_t columns, DecodeTokenReport &report, std::string &why);
     // Makes a failed decoder's buffers safe to write again. Its sequence stays unusable.
     bool recover(std::string &error);
 
@@ -445,6 +456,8 @@ private:
     std::vector<ReadyExpertSlot> slots_;
     CommitHook hook_;
     RouteGuess guess_;
+    std::unique_ptr<ExpertGuess> likely_;  // with decode_guesses
+    std::vector<uint8_t> missing_;
     WaitFault wait_fault_;
     DeviceFault device_fault_;
     ForwardProfile *forward_profile_ = nullptr;  // borrowed by the diagnostic driver only

@@ -64,20 +64,31 @@ The decoder can project the next router on the current MoE input during initial 
 
 The decoder uses `Admission::kFreeOnly`. The cache checks for a full round of free slots while holding the same lock that reserves them. If the round cannot fit, the whole hint is skipped. A guess cannot displace a resident expert. The real router still runs at every layer and selects the experts and weights used for computation. An external route callback takes precedence. The test program rejects combining this option with `--oracle`.
 
-`prefetch` takes guesses for a later layer. A guess that already holds a slot is held, so the round's own reads cannot evict it. A guess that holds none is read at lower priority than any demand read, if a slot can be taken; otherwise it is skipped and counted. At most `prefetch_round` guesses are outstanding. Near the smallest capacity the cache accepts, guesses are also skipped while the reads of wasted ones still hold slots, so that the pinned routes keep theirs.
+`prefetch` takes guesses for a later layer. A guess that already holds a slot is held, so the round's own reads cannot evict it. A guess that holds none is read if a slot can be taken; otherwise it is skipped and counted. Its read starts only while no lookup waits for one, because both would share the drive. At most `prefetch_round` guesses are outstanding. Near the smallest capacity the cache accepts, guesses are also skipped while the reads of wasted ones still hold slots, so that the pinned routes keep theirs.
 
 The `acquire` of the guessed layer settles its guesses:
 
-- A routed guess counts as a prefetch hit. If its read is still queued or under way, the lookup joins it and the read moves ahead of every prefetch.
+- A routed guess counts as a prefetch hit. If its read is still queued or under way, the lookup joins it and the read moves ahead of every guess.
+- With a [protected segment](prefill.md#segmented-lru-in-decode), a routed guess stands where a miss would, behind the slots that were routed twice.
 - A guess that was read and not routed is wasted and becomes least recently used. If no reader has started it, its read is dropped and the slot is free at once. If the read is under way, the slot stays taken until the read lands and is then freed without binding, unless a lookup or a new guess asked for the key in the meantime. The cache counts such a read in `revived_reads`.
 
 `drop_prefetch` settles every outstanding guess as not routed.
+
+### Guesses in decode
+
+After the prompt the decoder reads up to six likely experts of the next layer while the GPU works on the present one, also in place of cached experts. `STBL_METAL_PREFETCH_DECODE` turns this on (`1`) or off (`0`). Unset, it is on for the 48 GiB M5 Pro with at least 1,024 slots. It stays off if every expert is resident or `STBL_METAL_PREFETCH_FILL=1` is set. The output is the same either way, because the real router still picks the experts of every layer.
+
+The next layer's router runs once more, on the streams as they are after this layer's attention, through the norm and the mix of the next MoE site. That input lacks this layer's experts and the next layer's attention. The present layer's own MoE input, which prefetch on fill uses, needs no norm and mix but ranks the experts less well.
+
+[ExpertGuess](../../stbl/models/qwen4_moe/metal/expert_guess.h) decides which of them are worth a read. It counts how often an expert without a slot was routed after all, by its distance from the eighth logit of its best column and by the number of forwards since the layer last routed it. An expert is read if that happened in at least a quarter of the cases, the likeliest first. The counts start empty with the model and follow the text.
+
+[Measurements](results.md#guesses-in-decode).
 
 ## Capacity
 
 A caller may keep two route sets pinned at once, so `pinned_routes` defaults to 2, and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `top_k` is the most keys one `acquire` takes. `ExpertStream` sets it to the model's top-k times the positions of a forward, 64 for the engine library's eight. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
 
-The Qwen4 Metal library needs at least 128 slots, 136 with the draft layer. Prefetch on fill adds eight to either minimum.
+The Qwen4 Metal library needs at least 128 slots, 136 with the draft layer. Prefetch on fill adds eight to either minimum, guesses in decode six.
 For [explicit limits](README.md#memory), the clients call `stbl_metal_open_with_limits`, which takes the same arguments as
 `stbl_open`. Older clients can set CUDA's server defaults even on a Mac, so the original entry point ignores those variables.
 Both entry points honor a positive fixed slot count.

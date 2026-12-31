@@ -407,7 +407,9 @@ void guards() {
     check(!PrefillRetention::target_slots(cfg, 0, width, false) && !PrefillRetention::target_slots(cfg, ranks, 0, true), "empty lease");
     cfg.prefetch_round = 1;
     check(!target_slots(false), "prefetch admitted");
-    cfg.prefetch_round = 0;
+    cfg.prefetch_after_prompt = true;
+    check(target_slots(false) == 12, "guesses in decode turned retention off");
+    cfg.prefetch_round = 0, cfg.prefetch_after_prompt = false;
     cfg.capacity = layers * experts;
     check(!target_slots(false), "all-resident cache admitted");
     cfg.capacity = layers * ranks + width - 1;

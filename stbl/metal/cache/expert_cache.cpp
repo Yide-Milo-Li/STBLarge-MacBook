@@ -28,6 +28,7 @@ struct Load {
     bool demand = false;     // a lookup waits for it: read before any prefetch
     bool started = false;    // a reader took it off its queue
     bool cancelled = false;  // a wasted prefetch being read: freed when the read lands, unless a lookup joined
+    bool reading = false;    // a reader is moving its bytes
     bool done = false;
     bool ok = false;
     std::string error;
@@ -98,6 +99,7 @@ struct ExpertCache::Impl {
     std::deque<std::shared_ptr<Load>> demand_q, prefetch_q;
     std::vector<Pending> pending;  // create() reserves a whole round, so recording a guess cannot throw
     uint32_t active = 0;  // loads a reader is working on
+    uint32_t demand_reads = 0;  // of them, those that a lookup waits for and whose bytes are still moving
     bool stop = false;
     CacheStats stats;
     std::vector<uint32_t> *eviction_log = nullptr;
@@ -147,7 +149,11 @@ struct ExpertCache::Impl {
         return true;
     }
 
-    bool work_queued() const { return !demand_q.empty() || !prefetch_q.empty(); }
+    // Whether a reader has something to start now. A guess would share the drive with a read that a
+    // lookup waits for, so it starts only when there is none.
+    bool work_queued() const {
+        return !demand_q.empty() || (!prefetch_q.empty() && !demand_reads);
+    }
 
     // Test the reader predicate under the lock. This includes promoted prefetches
     // and partial loads even if a later lookup failed.
@@ -235,6 +241,7 @@ struct ExpertCache::Impl {
             prefetch_q.erase(it);
         }
         load->demand = true;
+        if (load->reading) ++demand_reads;
     }
 
     // Returns a loading slot to the free list and ends its load with `why`.
@@ -405,6 +412,7 @@ void ExpertCache::Impl::reader(uint32_t index) {
     for (;;) {
         work_cv.wait(lock, [this] { return stop || work_queued(); });
         if (stop) return;
+        // work_queued() let this reader in, so an empty demand queue means that a guess may start.
         std::deque<std::shared_ptr<Load>> &queue = demand_q.empty() ? prefetch_q : demand_q;
         const std::shared_ptr<Load> load = queue.front();
         queue.pop_front();
@@ -419,8 +427,9 @@ void ExpertCache::Impl::reader(uint32_t index) {
             done_cv.notify_all();
             continue;
         }
-        load->started = true;
+        load->started = load->reading = true;
         ++active;
+        demand_reads += load->demand;
         uint8_t *const dst = buffer + static_cast<uint64_t>(load->slot) * cfg.slot_bytes;
         const SlotSource src = load->source;
         lock.unlock();
@@ -434,6 +443,8 @@ void ExpertCache::Impl::reader(uint32_t index) {
         });
 
         lock.lock();
+        load->reading = false;
+        if (load->demand && --demand_reads == 0 && !prefetch_q.empty()) work_cv.notify_all();
         stats.read_bytes += whole.got + extra.got;
         stats.read_ns += whole.ns + extra.ns;
         if (!whole.ok || !extra.ok) {
@@ -679,7 +690,9 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     for (uint32_t i = 0; i < count; ++i) {
         ++m.stats.lookups;
         if (slots[i].cached) {
-            m.policy->used(slots[i].slot);
+            // A guess that came true replaces a miss. It has not been routed twice yet.
+            if (slots[i].prefetched) m.policy->inserted(slots[i].slot);
+            else m.policy->used(slots[i].slot);
             ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
             if (keys[i].group == 1) ++m.stats.draft_hits;
             if (slots[i].prefetched && !slots[i].ready) ++m.stats.late_prefetch_hits;
@@ -812,7 +825,7 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
             ++m.stats.prefetch_skipped;
             continue;
         }
-        m.policy->inserted(s);
+        m.policy->guessed(s);
         m.table.hold(s, generation, ignored);
         m.start_load(keys[i], s, generation, src, false);
         m.pending.push_back({keys[i], m.index(keys[i]), s, generation, true});
@@ -863,6 +876,14 @@ uint32_t ExpertCache::protect_decode(bool enabled, bool adaptive) {
     std::lock_guard<std::mutex> lock(m.mu);
     const uint32_t n = enabled ? static_cast<uint32_t>(uint64_t{m.cfg.capacity} * 3 / 4) : 0;
     return m.policy->protect(n, adaptive);
+}
+
+void ExpertCache::missing(uint32_t group, uint32_t layer, std::vector<uint8_t> &out) const {
+    Impl &m = *impl_;
+    out.assign(m.cfg.experts, 0);
+    const uint64_t first = m.index({group, layer, 0});
+    std::lock_guard<std::mutex> lock(m.mu);
+    for (uint32_t e = 0; e < m.cfg.experts; ++e) out[e] = m.table.find(first + e) == kNoSlot;
 }
 
 uint32_t ExpertCache::free_slots() const {

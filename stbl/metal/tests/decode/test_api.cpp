@@ -453,7 +453,8 @@ int main(int argc, char **argv) try {
     const std::pair<const char *, const char *> malformed[] = {
         {"STBL_METAL_LAYER_PREFILL", "on"}, {"STBL_METAL_LAYER_PREFILL_BYTES", "64M"},
         {"STBL_METAL_PREFILL_PIPELINE", "2"}, {"STBL_METAL_PREFILL_RETAIN", "bad"},
-        {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"}};
+        {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"},
+        {"STBL_METAL_PREFETCH_DECODE", "x"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);
         const std::string kept = given ? given : "";
@@ -693,6 +694,27 @@ int main(int argc, char **argv) try {
         check(hits + misses == batched && (any_shape || pf[0] > 0), "missing lookups or fill reads");
         check(pf[1] + pf[2] + pf[3] <= pf[0] && la[0] == pf[0] && la[1] == pf[1] + pf[2] &&
               la[2] >= la[3] && la[3] == la[1], "inconsistent prefetch counters");
+    }
+
+    // Guesses in decode evict and read ahead. They must not show in the output.
+    for (const char *on : {"0", "1"}) {
+        setenv("STBL_METAL_PREFETCH_DECODE", on, 1);
+        Opened c(ckpt, ctx, slots);
+        unsetenv("STBL_METAL_PREFETCH_DECODE");
+        std::vector<float> guessed(all.size());
+        std::vector<int> tokens(ctx, -1);
+        uint64_t pf[4] = {};
+        for (int round = 0; round < 6; ++round) {
+            stbl_reset(c.m);
+            check(stbl_step_n(c.m, ids.data(), ctx - 3, guessed.data(), tokens.data()) == 0, "decode with guesses");
+            for (int pos = ctx - 3; pos < ctx; ++pos)
+                check((tokens[pos] = stbl_step(c.m, ids[pos], guessed.data() + size_t(pos) * vocab)) >= 0, "step with guesses");
+            check(tokens == nx && !memcmp(guessed.data(), all.data(), all.size() * sizeof(float)),
+                  "guesses changed logits or predictions");
+        }
+        stbl_prefetch(c.m, pf);
+        check(pf[1] + pf[2] + pf[3] <= pf[0] && (pf[0] > 0) == (*on == '1'), "inconsistent guess counters");
+        if (pf[0]) std::cout << "PASS guesses in decode, " << pf[0] << " reads, " << pf[1] + pf[2] << " right\n";
     }
 
     // At the first length eligible to skip unobserved projections, compare

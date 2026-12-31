@@ -26,7 +26,7 @@ COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     gated_residual_columns.cpp gdn_columns.cpp qsa_columns.cpp ple_columns.cpp mtp_decoder.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
-DECODER += $(addprefix $(MODEL)/,layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp)
+DECODER += $(addprefix $(MODEL)/,expert_guess.cpp layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp)
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
@@ -37,7 +37,11 @@ $(BUILD):
 $(BUILD)/test_shape: $(TEST)/test_shape.cpp $(COMMON) $(HEADERS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) $< $(COMMON) -o "$@"
 
-test-host: $(BUILD)/test_shape
+$(BUILD)/test_expert_guess: $(TEST)/test_expert_guess.cpp $(MODEL)/expert_guess.cpp $(MODEL)/expert_guess.h Makefile | $(BUILD)
+	$(CXX) $(FLAGS) $< $(MODEL)/expert_guess.cpp -o "$@"
+
+test-host: $(BUILD)/test_shape $(BUILD)/test_expert_guess
+	$(BUILD)/test_expert_guess
 	"$<" $(TEST)/fixture > $(BUILD)/inventory.txt
 	"$<" $(TEST)/fixture --mtp > $(BUILD)/mtp.txt
 

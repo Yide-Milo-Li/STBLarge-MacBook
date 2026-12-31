@@ -148,6 +148,7 @@ struct ExpertStreamConfig {
     uint32_t capacity = 0;        // enough for pinned unions and the prefetch round
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // 0 turns prefetch off
+    bool prefetch_after_prompt = false;
     uint32_t readers = 8;
     stbl::metal::compute::F11KBlockCheck block_check = stbl::metal::compute::F11KBlockCheck::kRecords;
     // F_NOCACHE and no read-ahead on macOS, the setting the drive was measured with.

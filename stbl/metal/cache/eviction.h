@@ -23,6 +23,8 @@ public:
     virtual uint32_t protect(uint32_t, bool = false) { return 0; }
     // The slot now holds an expert: most recent among unprotected slots.
     virtual void inserted(uint32_t slot) = 0;
+    // The same for a prefetch. No route missed it, so it does not count as a miss.
+    virtual void guessed(uint32_t slot) { inserted(slot); }
     // The slot's expert was routed.
     virtual void used(uint32_t slot) = 0;
     // The slot holds a prefetch that no route took: least recently used.

@@ -67,7 +67,7 @@ public:
     static uint32_t target_slots(const Config &cfg, uint32_t ranks, uint32_t width, bool pipeline) {
         const uint64_t live = uint64_t{width} * (pipeline ? 2 : 1);
         const uint64_t keys = uint64_t{cfg.layers} * cfg.experts;
-        if (!cfg.layers || !ranks || !width || keys > UINT32_MAX || cfg.prefetch_round ||
+        if (!cfg.layers || !ranks || !width || keys > UINT32_MAX || (cfg.prefetch_round && !cfg.prefetch_after_prompt) ||
             cfg.capacity >= keys || cfg.capacity <= live) return 0;
         const auto slots = static_cast<uint32_t>(cfg.capacity - live);
         return slots / cfg.layers >= ranks ? slots : 0;

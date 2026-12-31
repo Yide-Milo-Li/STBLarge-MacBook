@@ -486,6 +486,13 @@ void test_segmented_lru() {
     p->used(3);
     p->inserted(1);
     CHECK(order() == std::vector<uint32_t>({1, 3, 4, 0, 7, 5, 6, 2}));
+    // A guess takes the same place without lowering the limit.
+    p->guessed(2);
+    CHECK(order() == std::vector<uint32_t>({2, 1, 3, 4, 0, 7, 5, 6}));
+    p->used(4);
+    p->used(3);
+    p->guessed(1);
+    CHECK(order() == std::vector<uint32_t>({3, 4, 1, 2, 0, 7, 5, 6}));
     CHECK(std::string(p->name()) == "slru" && p->protect(0) == 0 && std::string(p->name()) == "lru");
 
     // Two independent queues catch stale links when a protected slot is
@@ -815,6 +822,30 @@ void test_free_only_prefetch() {
     CHECK(r.find(0, 0) == kNoSlot && r.find(0, 1) == kNoSlot);
     CHECK(r.cache->stats().evictions == 2 && r.cache->stats().prefetch_reads == 4);
     r.touch(0, {6, 7});
+}
+
+// With a protected segment a guess that comes true stands where a miss would, behind the slots routed twice.
+void test_guess_order() {
+    Rig r(1, 10);
+    r.must_make(config(6, 2, 1, 2, 2));
+    r.touch(0, {0, 1});
+    r.touch(0, {2, 3});
+    r.touch(0, {4, 5});
+    CHECK(r.cache->protect_decode(true) == 4);
+    r.touch(0, {0, 1});
+    std::vector<uint8_t> missing;
+    r.cache->missing(0, 0, missing);
+    CHECK(missing == std::vector<uint8_t>({0, 0, 0, 0, 0, 0, 1, 1, 1, 1}));
+    ExpertKey hints[] = {{0, 0, 6}, {0, 0, 7}};
+    std::string error;
+    CHECK(r.cache->prefetch(hints, 2, error));
+    r.cache->drain();
+    r.touch(0, {6, 8});  // 6 came true, 7 did not and goes first
+    CHECK(r.find(0, 7) == kNoSlot && r.find(0, 6) != kNoSlot && r.find(0, 8) != kNoSlot);
+    r.touch(0, {9, 3});
+    r.touch(0, {2, 7});
+    CHECK(r.find(0, 0) != kNoSlot && r.find(0, 1) != kNoSlot && r.find(0, 6) == kNoSlot);
+    CHECK(r.cache->stats().prefetch_hits == 1 && r.cache->stats().wasted_prefetches == 1);
 }
 
 void test_forward_leases() {
@@ -1188,6 +1219,74 @@ void test_demand_before_prefetch() {
     CHECK(st.prefetch_hits == 1 && st.wasted_prefetches == 2 && st.hits == 0 && st.demand_misses == 1 && st.cancelled_reads == 0);
     for (uint32_t e : {1u, 2u, 3u}) CHECK(r.cache->slot(r.find(1, e)).holds == 0);
     r.cache->release(l);
+}
+
+// A guess starts only once no lookup waits for bytes.
+void test_guesses_yield() {
+    Rig r(2, 8);
+    r.must_make(config(8, 2, 1, 3, 4));
+    std::string error;
+    const uint64_t a = r.store.key({0, 0, 5}), b = r.store.key({0, 0, 6}), p1 = r.store.key({0, 1, 1}), p2 = r.store.key({0, 1, 2});
+    r.store.gate(a), r.store.gate(b);
+    ExpertKey k[2] = {{0, 0, 5}, {0, 0, 6}};
+    RouteLease l;
+    CHECK(r.cache->acquire(k, 2, l, error) && r.prefetch(1, {1, 2}, error));
+    r.store.wait_entered(a), r.store.wait_entered(b);
+    r.store.open_gate(a);
+    CHECK(r.cache->wait(l, 20, error) == WaitResult::kTimedOut);
+    CHECK(r.store.read_order().size() == 2);  // two readers are free, and one lookup still waits
+    r.store.gate(p1);
+    r.store.open_gate(b);
+    CHECK(r.cache->wait(l, -1, error) == WaitResult::kReady);
+    r.cache->release(l);
+    // A guess under way that a lookup now waits for counts as well: the last guess stays queued behind it.
+    r.store.wait_entered(p1);
+    while (r.store.read_order().size() < 4) std::this_thread::yield();
+    CHECK(r.prefetch(1, {3}, error));
+    while (r.store.read_order().size() < 5) std::this_thread::yield();
+    ExpertKey late[1] = {{0, 1, 1}};
+    CHECK(r.cache->acquire(late, 1, l, error) && l.slots()[0].prefetched && !l.slots()[0].ready);
+    CHECK(r.prefetch(0, {1}, error));
+    CHECK(r.cache->wait(l, 20, error) == WaitResult::kTimedOut && r.store.read_order().size() == 5);
+    r.store.open_gate(p1);
+    CHECK(r.cache->wait(l, -1, error) == WaitResult::kReady && r.holds(l.slots()[0]));
+    r.cache->drain();
+    CHECK(r.store.read_order().size() == 6 && r.store.read_order().back() == r.store.key({0, 0, 1}));
+    CHECK(r.find(1, 2) != kNoSlot && r.binder.of(p2).size() == 2);
+    r.cache->release(l);
+}
+
+// Many short rounds of guesses, right, wrong and wanted again.
+void test_guess_storm() {
+    Rig r(4, 32);
+    r.must_make(config(24, 4, 2, 6, 6));
+    CHECK(r.cache->protect_decode(true, true) == 18);
+    std::mt19937 rng(7);
+    std::string error;
+    for (int i = 0; i < 6000; ++i) {
+        std::vector<uint32_t> experts, guesses;
+        const auto draw = [&](std::vector<uint32_t> &v, size_t n) {
+            while (v.size() < n) {
+                const uint32_t e = rng() % (rng() % 2 ? 6 : 32);
+                if (std::find(v.begin(), v.end(), e) == v.end()) v.push_back(e);
+            }
+        };
+        draw(experts, 1 + rng() % 4), draw(guesses, rng() % 7);
+        std::vector<ExpertKey> keys, next;
+        for (uint32_t e : experts) keys.push_back({0, uint32_t(i) % 4, e});
+        for (uint32_t e : guesses) next.push_back({0, uint32_t(i + 1) % 4, e});
+        RouteLease l;
+        CHECK(r.cache->acquire(keys.data(), static_cast<uint32_t>(keys.size()), l, error));
+        CHECK(r.cache->prefetch(next.data(), static_cast<uint32_t>(next.size()), error));
+        CHECK(r.cache->wait(l, 5000, error) == WaitResult::kReady);
+        for (const LeasedSlot &s : l.slots()) CHECK(r.holds(s));
+        r.cache->release(l);
+    }
+    r.cache->drop_prefetch();
+    r.cache->drain();
+    const auto st = r.cache->stats();
+    CHECK(st.failed_loads == 0 && r.binder.all_bytes_ok() && st.prefetch_hits > 100 && st.cancelled_reads > 100);
+    CHECK(st.prefetch_hits + st.wasted_prefetches == st.prefetch_reads);
 }
 
 void test_prefetch_cancel() {
@@ -1787,6 +1886,7 @@ int main(int argc, char **argv) {
     test_side_data();
     test_reader_wakeup();
     test_free_only_prefetch();
+    test_guess_order();
     test_manifest();
     test_forward_leases();
     test_acquire_refusals();
@@ -1796,6 +1896,8 @@ int main(int argc, char **argv) {
     test_generation_and_stale_pin();
     test_quarantine();
     test_demand_before_prefetch();
+    test_guesses_yield();
+    test_guess_storm();
     test_prefetch_cancel();
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();

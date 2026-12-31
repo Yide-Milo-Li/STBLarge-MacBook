@@ -104,7 +104,7 @@ model, enable `STBL_METAL_LAYER_PREFILL=1` and `STBL_METAL_PREFILL_RETAIN=1`, an
 `stbl_prefill` call starting at position zero. The library may split that call into several spans. Protection starts
 after retention succeeds.
 
-Prefetch during fill disables segmented LRU. A reset, successful state load or another
+Prefetch during fill disables segmented LRU, [guesses in decode](expert-cache.md#guesses-in-decode) do not. A reset, successful state load or another
 `stbl_prefill` call clears protection. With MTP off, appending at a nonzero position does not activate it. In
 particular, a server that loads a saved prefix or splits a prompt across calls can then reach decode with ordinary
 LRU. The query `stbl_metal_decode_protection_limit(model)` returns the maximum protected slot count, or zero when
