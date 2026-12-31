@@ -1201,7 +1201,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         report.lookup_us += us_since(start);
 
         start = Clock::now();
+        if (stalled) disp_.keep_warm(true);
         const cache::WaitResult waited = slots_cache.wait(lease_, config_.slot_wait_ms, why);
+        if (stalled) disp_.keep_warm(false);
         report.read_wait_us += us_since(start);
         if (waited != cache::WaitResult::kReady) {
             return fail(layer, "load", waited == cache::WaitResult::kTimedOut ? "timed out: " + why : why, error);

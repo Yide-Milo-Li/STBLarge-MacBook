@@ -250,6 +250,14 @@ public:
     // batches opened by another Dispatcher.
     bool wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err) const;
 
+    // Call keep_warm(true) right before the thread blocks on something other than the GPU, such as
+    // expert reads, and keep_warm(false) right after. In between, short submissions without results
+    // keep the GPU from powering down, which would delay the next batch. It cannot fail, and it ends
+    // by itself after 0.1 s. One switch for the whole Dispatcher: with several threads the last call
+    // counts. Does nothing before start_keep_warm(), which starts the thread that submits.
+    void start_keep_warm();
+    void keep_warm(bool on) const;
+
     // The plain kernels that the tests compare the faster ones with. The caller names their source.
     bool run_control_f11_decode(const DeviceBuffer &rebased_w,
                                 const DeviceBuffer &exc,

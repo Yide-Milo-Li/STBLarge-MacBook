@@ -8,6 +8,7 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -17,6 +18,8 @@ using StblMTLBuffer = id<MTLBuffer>;
 #include <vector>
 
 #include "core/f11_format.h"
+#include "metal/compute/host_clock.h"
+#include "metal/compute/keep_warm.h"
 #include "metal/compute/validate.h"
 
 namespace stbl::metal::compute {
@@ -271,10 +274,30 @@ bool wait_and_check_cmd(id<MTLCommandBuffer> cmd, const char *stage, ComputeErro
     return true;
 }
 
+bool option_on(const char *name) {
+    const char *value = std::getenv(name);
+    return value && !strcmp(value, "1");
+}
+
+// Where the time between submissions goes (STBL_METAL_WAIT_STATS=1), summed over wait() calls.
+struct WaitStats {
+    uint64_t submissions = 0;
+    double gpu = 0.0, commit_to_start = 0.0, end_to_cpu = 0.0;
+
+    void print() const {
+        const double n = submissions ? static_cast<double>(submissions) : 1.0;
+        fprintf(stderr, "[metal-wait] submissions %llu gpu_ms %.1f mean_us: gpu %.1f commit_to_start %.1f end_to_cpu %.1f\n",
+                static_cast<unsigned long long>(submissions), gpu * 1e3, gpu / n * 1e6, commit_to_start / n * 1e6,
+                end_to_cpu / n * 1e6);
+    }
+};
+
 struct DispatcherState {
     std::mutex mu;
     InFlightLedger ledger;
     uint64_t next_submission = 1;
+    WaitStats waits;
+    double last_gpu_end = 0.0;  // GPUEndTime of the last batch that a wait() saw complete
 };
 
 struct InFlightLease {
@@ -461,6 +484,7 @@ struct CommandBatch::Impl {
     uint32_t dispatches = 0;
     State state = State::kEncoding;
     std::chrono::steady_clock::time_point committed_at;
+    double commit_seconds = 0.0;  // the same moment on the clock of the GPU times
 
     void fail_encoding() {
         if (enc != nil) {
@@ -522,6 +546,18 @@ struct Dispatcher::Impl {
     id<MTLComputePipelineState> pso_combine = nil;
 
     std::shared_ptr<DispatcherState> state = std::make_shared<DispatcherState>();
+    const bool wait_stats = option_on("STBL_METAL_WAIT_STATS");
+    std::unique_ptr<KeepWarm> warm;  // after start_keep_warm()
+
+    ~Impl() {
+        if (warm) warm->stop();
+        if (!wait_stats) return;
+        state->waits.print();
+        if (!warm) return;
+        const KeepWarm::Stats s = warm->stats();
+        fprintf(stderr, "[metal-warm] spans %llu fillers %llu gpu_ms %.1f cpu_ms %.1f failed %d\n",
+                static_cast<unsigned long long>(s.spans), static_cast<unsigned long long>(s.fillers), s.gpu * 1e3, s.cpu * 1e3, s.failed);
+    }
 
     id<MTLComputePipelineState> pso_control_f11_decode = nil;
     id<MTLComputePipelineState> pso_control_gemv_bf16 = nil;
@@ -1732,6 +1768,7 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     b->enc = nil;
     b->state = CommandBatch::Impl::State::kInFlight;
     b->committed_at = std::chrono::steady_clock::now();
+    b->commit_seconds = host_seconds();
     [b->cmd commit];
     return true;
 }
@@ -1751,12 +1788,23 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     }
     [b->cmd waitUntilCompleted];
     const auto done_at = std::chrono::steady_clock::now();
+    const double done_seconds = host_seconds();
+    const bool succeeded = b->cmd.status == MTLCommandBufferStatusCompleted && b->cmd.error == nil;
     {
         std::lock_guard<std::mutex> lock(b->dispatcher_state->mu);
         b->dispatcher_state->ledger.release(b->submission);
+        if (succeeded) {
+            const double start = b->cmd.GPUStartTime, end = b->cmd.GPUEndTime;
+            WaitStats &w = b->dispatcher_state->waits;
+            ++w.submissions;
+            w.gpu += end - start;
+            w.commit_to_start += start - b->commit_seconds;
+            w.end_to_cpu += done_seconds - end;
+            b->dispatcher_state->last_gpu_end = std::max(b->dispatcher_state->last_gpu_end, end);
+        }
     }
     b->state = CommandBatch::Impl::State::kDone;
-    if (b->cmd.status != MTLCommandBufferStatusCompleted || b->cmd.error != nil) {
+    if (!succeeded) {
         return set_err(err, "command_batch",
                        b->cmd.error ? b->cmd.error.localizedDescription.UTF8String : "Metal command buffer failed");
     }
@@ -1764,6 +1812,26 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     timing.wall_seconds = std::chrono::duration<double>(done_at - b->committed_at).count();
     timing.gpu_seconds = b->cmd.GPUEndTime - b->cmd.GPUStartTime;
     return true;
+}
+
+void Dispatcher::start_keep_warm() {
+    if (impl_->warm) return;
+    try {
+        // On a queue of its own, so that an error of a filler cannot reach the engine's submissions.
+        impl_->warm = std::make_unique<KeepWarm>(impl_->device, [impl_->device newCommandQueue]);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[metal-warm] off: %s\n", e.what());
+    }
+}
+
+void Dispatcher::keep_warm(bool on) const {
+    if (!impl_->warm) return;
+    double last_end = 0.0;
+    if (on) {
+        std::lock_guard<std::mutex> lock(impl_->state->mu);
+        last_end = impl_->state->last_gpu_end;
+    }
+    impl_->warm->set(on, last_end);
 }
 
 bool Dispatcher::run_swiglu(const SwiGluView &view, const SwiGluBuffers &bufs, ComputeError &err) const {

@@ -347,6 +347,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     config.decode_guesses = guess ? kDecodeGuesses : 0;
     stream_config.prefetch_round = prefetch_on_fill ? s.top_k : config.decode_guesses;
     stream_config.prefetch_after_prompt = guess;
+    const bool warm = draft_option("STBL_METAL_KEEP_WARM", stream_weights);
     stream_config.sample_store = false;  // the staging has just verified the sample
     if (const char *place = getenv("STBL_METAL_SLOT_EXCEPTIONS"); place && *place)
         stream_config.exceptions = draft_option("STBL_METAL_SLOT_EXCEPTIONS", 1) ? ExceptionPlace::kSlots : ExceptionPlace::kList;
@@ -433,6 +434,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                             plan_buffers))
         throw std::runtime_error("the expert cache: " + why);
     const uint32_t capacity = m->stream->config().capacity;
+    if (warm && capacity < all) m->disp->start_keep_warm();
     plan.selected_slots = capacity;
     if (!limited) plan.resident_slots = capacity;
     if (config.tiered_kv()) {
