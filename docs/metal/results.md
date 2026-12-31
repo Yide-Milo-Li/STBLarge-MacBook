@@ -161,6 +161,66 @@ the Mac reported a raised thermal state.
 All runs of a text gave the same tokens, and none had compression, pageouts or swap activity. The default slot counts of the
 [README](README.md#memory) have not been measured with these changes.
 
+## Guesses in decode
+
+[Guesses in decode](expert-cache.md#guesses-in-decode) read likely experts of the next layer while the GPU works. Before them the
+decoder waited for expert reads during 30% to 40% of the decode time on the 48 GiB M5 Pro.
+
+Recorded routes and router logits of three texts, 2,048 generated tokens each, show how well the next layer's router ranks its
+experts on an earlier input. The replay runs the segmented LRU with 2,900 slots and four positions a round, reads at most what the drive
+manages in the GPU time of a layer, and counts the wait for the rest and for wasted reads:
+
+| Input of the next router | Wait saved, 1.4 ms a layer | Wait saved, 2.8 ms a layer |
+| --- | ---: | ---: |
+| This layer's MoE input | 4% to 12% | 8% to 15% |
+| The streams after this layer's attention | 12% to 24% | 20% to 31% |
+
+A layer takes about 1.4 ms of GPU time at 4K and 2.8 ms at 64K. The input after this layer's experts would rank better still, but
+leaves less time for the reads. The experts that the last occurrence of the same token used added about 2% and are not used.
+
+### Speed
+
+Each run is a fresh process with resident KV. 4K runs read 4,096 tokens and generate 1,024 as in
+[Segmented LRU with drafts](#segmented-lru-with-drafts), or 512 without drafts. 64K runs restore a saved session of 65,280 tokens, refill
+the cache from its keys and generate 256. "Awake" is the [next section](#a-gpu-that-stays-awake). All tok/s:
+
+| Input | Slots | Off | Guesses | Guesses and awake | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prose, 4K | 3,840 | 25.17, 25.18 | 27.28, 27.74 | 28.42, 28.43 | +12.9% |
+| Code, 4K | 3,840 | 25.11, 25.42 | 28.35, 28.34 | 29.79, 29.62 | +17.6% |
+| Prose, 4K, no drafts | 3,100 | 18.91, 18.89 | 20.46, 20.56 | 20.74, 20.73 | +9.7% |
+| Prose, 4K | 3,100 | 22.12, 22.20 | 25.11 | 26.30, 26.27 | +18.6% |
+| Code, 4K | 3,100 | 21.13, 20.67 | 24.14, 24.37 | 25.67, 24.61 | +20.3% |
+| 64K | 2,943 | 21.51 | 24.62, 24.10 | 26.21 | +21.8% |
+
+In the last three rows "off" is the commit before the guesses (`87373e77`) and the last column is the finished code with its default
+settings, side by side. The column between them is from other sessions. The 64K values are means of four runs, 21.49 to 21.56 and 25.99 to
+26.42.
+
+With 3,840 slots and guesses the misses of the main layers fell from 23,971 to 14,033 for prose and from 30,415 to 18,223 for code.
+The experts read grew from 111 to 165 GB and from 140 to 219 GB. Up to eight guesses instead of six read more without being faster.
+
+The first version read guesses beside the reads that a layer waits for. It avoided 37% of the misses for code but only 14% of the wait,
+and gained 5%. Since guesses start only on an idle drive, they gain 13% to 15% with 3,100 slots. Reading a guess in pieces of 1 MiB, to
+stop once it proved wrong, gained 1.4% to 3% at 4K and nothing at 64K, and is not in the engine.
+
+### A GPU that stays awake
+
+A batch usually starts about 80 µs after its commit. Once the GPU of the M5 Pro had no work for more than about 1.5 ms, it takes 490 to
+730 µs. A layer that waits for expert reads often gets there. With `STBL_METAL_KEEP_WARM` a thread submits a filler of about 2 µs each
+time the GPU had no work for 100 µs, but only during such a wait. In a benchmark with batches of 1 ms, 300 for each line:
+
+| CPU wait between batches | Commit to start, µs | With fillers, µs | GPU time of the batch, µs | With fillers, µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.77 ms | 77 | 75 | 1,037 | 1,004 |
+| 1.5 ms | 491 | 64 | 1,102 | 1,004 |
+| 3.0 ms | 726 | 75 | 1,181 | 1,003 |
+
+At 64K the mean time from commit to start fell from 263 to 147 µs with guesses. The fillers took 0.2% to 0.4% of the GPU time and their
+thread 1% to 3% of one core. Alone, without guesses, they gained 6.0% for prose and 7.2% for code with 3,100 slots.
+
+All runs of a text gave the same tokens, and none had compression, pageouts or swap activity.
+
 ## Memory
 
 Each run fills its context, one mode after the other. A run passes if macOS swaps nothing and compresses nothing after the first 60
