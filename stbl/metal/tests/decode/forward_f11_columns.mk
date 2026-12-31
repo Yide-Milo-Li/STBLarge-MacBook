@@ -1,8 +1,9 @@
 F11_COLUMNS_KERNEL := ../compute/kernels_f11_columns.metal
 F11_COLUMNS_DEPS := ../compute/dispatcher.mm $(HEADERS) Makefile $(TEST)/forward_f11_columns.mk $(F11_COLUMNS_KERNEL)
 
-$(BUILD)/test_f11_column_views: $(TEST)/test_f11_column_views.cpp $(COMMON) $(F11_COLUMNS_DEPS) ../compute/kernels.metal | $(BUILD)
-	$(CXX) $(FLAGS) -fobjc-arc $< $(COMMON) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+F11_VIEWS := $(COMMON) $(MODEL)/packed_head.cpp ../compute/reference.cpp
+$(BUILD)/test_f11_column_views: $(TEST)/test_f11_column_views.cpp $(F11_VIEWS) $(F11_COLUMNS_DEPS) ../compute/kernels.metal | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc $< $(F11_VIEWS) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
 
 $(BUILD)/test_forward_f11_columns: $(TEST)/test_forward_f11_columns.cpp $(DECODER) $(F11_COLUMNS_DEPS) $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
 	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"

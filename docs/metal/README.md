@@ -51,7 +51,8 @@ make -C stbl/metal/weights verify CKPT="$CKPT" MODE=full JSON="$PWD/f11-full.jso
 ```
 
 Check `passed` and the coverage counts. The report's `store_bytes.expert.binary_total` includes the layers, index and
-exception list. Resident matrices expand to BF16 on load. The router and shared expert reuse the verified copies.
+exception list. Resident matrices expand to BF16 on load, where the kernels for several positions are faster. The
+[output head](results.md#output-head-in-f11) is packed again on the M5 Pro. The router and shared expert reuse the verified copies.
 
 On the pinned checkpoint, the two stores represent 69.61 GB of BF16 data in 49.43 GB, a 28.99% reduction.
 A full comparison on an M5 Pro matched all 20,992 expert blocks and 564 resident matrices word for word,
@@ -134,6 +135,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
 | `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
 | `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |
+| `STBL_METAL_F11_HEAD` * | Keeps the [output head](results.md#output-head-in-f11) in F11. Needs the one above |
 
 ## What this engine does not have
 

@@ -639,7 +639,10 @@ int main(int argc, char **argv) try {
         char cap[64];
         snprintf(cap, sizeof cap, "%.17g", budget[4] * (slots + 0.5) / (1ULL << 30));
         setenv("STBL_CACHE_MAX_GIB", cap, 1);
+        // Model A packed the output head if this device has the kernels. The logits below must not depend on it.
+        setenv("STBL_METAL_F11_HEAD", "0", 1);
         Opened b(ckpt, ctx, 0, true);
+        unsetenv("STBL_METAL_F11_HEAD");
         unsetenv("STBL_CACHE_MAX_GIB");
         unsetenv("STBL_CACHE_RESERVE_GIB");
         unsetenv("STBL_CACHE_HEADROOM_GIB");

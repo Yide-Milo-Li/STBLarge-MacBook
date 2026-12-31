@@ -88,9 +88,9 @@ time, every prompt from an empty cache:
   without it. `make -C stbl/metal/engine bench-bf16-tiles` measures that for every shape. The limits in `selects_bf16_tiles` come from it.
   The table is from a session that still ran three more shapes as separate dispatches from width five, up to 0.7 ms a forward.
 
-## F11 columns and exceptions
+## F11 columns, output head and exceptions
 
-Two changes that leave every bit of the output as it was. All numbers are from the 48 GiB M5 Pro.
+Three changes that leave every bit of the output as it was. All numbers are from the 48 GiB M5 Pro.
 
 ### F11 for five to eight positions
 
@@ -111,11 +111,47 @@ table therefore understates the gain.
 Layer-wise prefill of 4,096 tokens fell from 45.4 and 45.1 s to 38.6 and 38.5 s for prose, and from 46.7 and 46.3 s to 40.3 and
 40.2 s for code. Decode did not change by more than the spread between runs.
 
+### Output head in F11
+
+`lm_head` is packed when the model opens. That saves about 0.3 GB, which is 67 to 69 expert slots. It uses the kernels of the routed
+experts, which are faster than the BF16 ones up to four positions:
+
+| Positions | 1 | 2 | 3 | 4 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16, ms | 3.37 | 4.17 | 4.18 | 4.20 | 3.44 | 3.50 |
+| F11, ms | 2.63 | 2.86 | 3.27 | 3.81 | 3.96 | 4.57 |
+
+The other resident matrices stay in BF16. In F11 they would take 45% to 48% more GPU time at six and eight positions, and 84% more
+at one.
+
 ### Exceptions with the slots
 
 One list of the [exceptions](expert-cache.md#exceptions) of all experts takes 935 MB. Keeping them with the slots buys 131 to 133
 more slots at 2,900. Each load then has a second, small read. Done after the slot's read, it cost more than the extra slots saved, so
 the reader now does both at once and checks all parts at once.
+
+### Together
+
+The [segmented LRU](#segmented-lru-with-drafts) texts and settings: 4,096 tokens, then 1,024 generated with adaptive drafts, resident
+KV, a peak footprint of 17.85 to 17.87 GiB in every run. Each run is a fresh process. The test build also split large reads, which made no
+stable difference and is not in the engine.
+
+| Text | `06dd9fb2`, 2,900 slots, tok/s | Test build, 3,100 slots, tok/s | Change | Main expert misses | Expert wait s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prose | 20.75, 20.61 | 22.09, 21.83 | +6.2% | 40,109 → 35,680 | 17.07 → 15.32 |
+| Code | 19.57, 19.38 | 21.64, 21.32 | +10.3% | 55,859 → 47,057 | 21.67 → 18.79 |
+
+The engine as committed, prose only, one run each:
+
+| Configuration | Slots | Prefill s | Decode, tok/s | Main expert misses | Read, GB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `06dd9fb2` | 2,900 | 45.4 | 20.83 | 39,872 | 180.5 |
+| F11 columns and parallel loads | 2,900 | 38.5 | 21.08 | 39,969 | 180.9 |
+| Also the F11 output head | 2,969 | 38.3 | 21.49 | 38,415 | 173.9 |
+| Also exceptions with the slots, the defaults | 3,100 | 38.5 | 22.15 | 35,596 | 164.9 |
+
+All runs of a text gave the same tokens, and none had compression, pageouts or swap activity. The separate gains for code, a filled
+context of 65,536 positions and the default slot counts of the [README](README.md#memory) have not been measured with these changes.
 
 ## Memory
 

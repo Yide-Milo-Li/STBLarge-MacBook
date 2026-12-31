@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
+#include "models/qwen4_moe/metal/packed_head.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -68,6 +69,7 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
     configure_mtp_layer(parent.shape(), config.drafts, s, m.config_);
     m.layers_ = static_cast<uint32_t>(s.qsa.size());
     m.head_ = parent.head_;
+    m.weights_.head = parent.weights_.head;
     m.routes_.resize(1);
     m.qsa_entries_.resize(1);
     m.routers_.resize(1);
@@ -267,9 +269,11 @@ reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
         throw std::runtime_error("MTP slots: " + why);
     }
     const auto encode = [&](CommandBatch &b, ComputeError &err) {
+        const auto x = m.at(m.layout_.final_site.x);
+        const DeviceSpan y{&m.logits_, 0};
         return m.encode_routed(0, b, err) && m.encode_head(b, err, false) &&
-               encode_projection(m.disp_, b, rows, m.shape().hidden, m.head_,
-                                 m.at(m.layout_.final_site.x), {&m.logits_, 0}, err);
+               (m.weights_.head ? m.weights_.head->encode(m.disp_, b, rows, 1, x, y, err)
+                                : encode_projection(m.disp_, b, rows, m.shape().hidden, m.head_, x, y, err));
     };
     DecodeTokenReport report;
     if (!m.submit(1, 0, true, encode, report, why) || !m.release_routes(why))

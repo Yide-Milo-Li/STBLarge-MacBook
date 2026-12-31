@@ -2,15 +2,19 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_exp/ngram_hash.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
+class PackedHead;
+
 struct DecodeWeights {
     ModelShape shape;
     std::map<std::string, stbl::metal::compute::DeviceBuffer> resident;
+    std::shared_ptr<const PackedHead> head;  // replaces lm_head.weight in `resident` once packed
     // File IDs refer to the open WeightStore. Shards are in numeric order.
     stbl::metal::weights::ByteRange embedding;
     std::vector<stbl::metal::weights::ByteRange> ngrams;

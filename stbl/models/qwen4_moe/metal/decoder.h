@@ -321,6 +321,8 @@ public:
     // A staged tensor by its checkpoint name, null when the decoder holds none of that name
     // (the router and the shared expert are staged per layer: router(), shared()).
     const stbl::metal::compute::DeviceBuffer *tensor(const std::string &name) const;
+    // Null while lm_head.weight is a tensor of its own.
+    const PackedHead *packed_head() const { return weights_.head.get(); }
     const ReadyRouter &router(uint32_t layer) const { return routers_[layer]; }
     const ReadySharedExpert &shared(uint32_t layer) const { return shareds_[layer]; }
     const stbl::metal::compute::DeviceBuffer &moe_residents() const { return residents_; }

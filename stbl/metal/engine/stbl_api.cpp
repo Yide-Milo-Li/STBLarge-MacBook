@@ -65,6 +65,7 @@
 #include "models/qwen4_moe/metal/draft_config.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
+#include "models/qwen4_moe/metal/packed_head.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 
 namespace {
@@ -136,6 +137,7 @@ const std::string installed_dir = library_dir();
 VerifyPrice measure_price(stbl_model *m) {
     const auto &s = m->decoder->shape();
     const auto *head = m->decoder->tensor("lm_head.weight");
+    const auto *packed = m->decoder->packed_head();
     DeviceBuffer x, y;
     ComputeError err;
     if (!m->disp->alloc_shared(s.hidden * 2ull, x, err) || !m->disp->alloc_shared(s.vocab * 2ull, y, err))
@@ -145,12 +147,14 @@ VerifyPrice measure_price(stbl_model *m) {
     for (int run = 0; run < 2; ++run) {
         CommandBatch b;
         if (!m->disp->begin_batch(b, err) ||
-            !encode_projection_columns(*m->disp, b, {s.vocab, s.hidden, {head, 0}, {&x, 0}, {&y, 0}, {}}, 1, err) ||
+            !(packed ? packed->encode(*m->disp, b, s.vocab, 1, {&x, 0}, {&y, 0}, err)
+                     : encode_projection_columns(*m->disp, b, {s.vocab, s.hidden, {head, 0}, {&x, 0}, {&y, 0}, {}}, 1, err)) ||
             !m->disp->commit(b, err) || !m->disp->wait(b, t, err)) throw std::runtime_error("MTP prior: " + err.format());
     }
     const double seconds = t.gpu_seconds > 0 ? t.gpu_seconds : t.wall_seconds;
     const auto rows = draft_option("STBL_QW_DRAFT_ROWS", 1) ? reference::draft_rows(s, {}) : s.vocab;
-    return draft_bytes(s, m->stream->catalog().slot_bytes(), rows).price(head->bytes() / seconds);
+    const uint64_t bytes = packed ? packed->bytes() : head->bytes();
+    return draft_bytes(s, m->stream->catalog().slot_bytes(), rows, bytes).price(bytes / seconds);
 }
 
 uint64_t available_memory(bool fixture) {
@@ -303,6 +307,10 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     } else if (!stage_decode_weights(*m->disp, *m->store, staged, err)) {
         throw std::runtime_error("staging the weights: " + err.format());
     }
+    // Pack before the memory for the expert cache is counted, so that it gets what this frees.
+    const bool grouped = !m->disp->library_sha256(Dispatcher::kF11ColumnsLibrary).empty();
+    if (draft_option("STBL_METAL_F11_HEAD", grouped) && !pack_head(*m->disp, staged, err))
+        throw std::runtime_error("packing lm_head: " + err.format());
     const ModelShape &s = staged.shape;
     m->ctx = ctx;
     m->vocab = static_cast<int>(s.vocab);

@@ -1,15 +1,19 @@
 // Exercise every group width even when a checkpoint's routes rarely repeat.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "metal/compute/benchmark_lock.h"
 #include "metal/compute/dispatcher.h"
+#include "metal/compute/reference.h"
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/packed_head.h"
 #include "routed_fixtures.h"
 
 using namespace stbl::metal::compute;
@@ -145,6 +149,51 @@ void check(Dispatcher &d, ExceptionBindingMode mode) {
     }
 }
 
+// The output head in blocks: every prefix of whole blocks at every width, against the host reference.
+void check_head(Dispatcher &d) {
+    using stbl::models::qwen4_moe::metal::PackedHead;
+    constexpr uint32_t rows = 2 * 1024 + 516, k = 512, step = 1024, width = 8;
+    std::vector<uint16_t> dense(size_t{rows} * k);
+    for (size_t i = 0; i < dense.size(); ++i) dense[i] = fixtures::routed_weight(fixtures::mix64(i + 7), 0.19);
+    uint16_t maximum = 0;
+    for (const uint16_t w : dense) maximum = std::max<uint16_t>(maximum, w & 0x7fff);
+    ComputeError err;
+    std::shared_ptr<const PackedHead> head;
+    if (!PackedHead::pack(d, dense.data(), rows, k, step, head, err)) throw std::runtime_error(err.format());
+    require(head->maximum() == maximum && head->bytes() < dense.size() * 2, "packed head size or maximum");
+    std::shared_ptr<const PackedHead> none;
+    require(!PackedHead::pack(d, dense.data(), rows - 2, k, step, none, err) && !none && err.field == "head", "packed a partial group");
+
+    constexpr uint64_t guard = 16;
+    DeviceBuffer x, y;
+    if (!d.alloc_shared(guard + width * k * 2, x, err) || !d.alloc_shared(2 * guard + uint64_t{width} * rows * 2, y, err))
+        throw std::runtime_error(err.format());
+    auto *in = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(x.contents()) + guard);
+    for (unsigned i = 0; i < width * k; ++i) in[i] = fixtures::routed_weight(fixtures::mix64(1234 + i), 0.03);
+    std::vector<uint16_t> want(size_t{width} * rows);
+    std::vector<float> sums(rows);
+    for (unsigned c = 0; c < width; ++c) gemv_bf16_ref(dense.data(), rows, k, in + c * k, sums.data(), want.data() + size_t{c} * rows);
+    for (const uint32_t prefix : {step, 2 * step, rows}) {
+        for (unsigned n = 1; n <= width; ++n) {
+            std::memset(y.contents(), 0xa5, y.bytes());
+            CommandBatch batch;
+            GemvTiming timing;
+            if (!d.begin_batch(batch, err) || !head->encode(d, batch, prefix, n, {&x, guard}, {&y, guard}, err) ||
+                !d.commit(batch, err) || !d.wait(batch, timing, err)) throw std::runtime_error(err.format());
+            const auto *out = static_cast<const uint8_t *>(y.contents());
+            const std::string label = "head prefix " + std::to_string(prefix) + " width " + std::to_string(n);
+            for (unsigned c = 0; c < n; ++c)
+                require(!std::memcmp(out + guard + uint64_t{c} * prefix * 2, want.data() + size_t{c} * rows, prefix * 2), label);
+            const auto intact = [](uint8_t b) { return b == 0xa5; };
+            require(std::all_of(out, out + guard, intact) && std::all_of(out + guard + uint64_t{n} * prefix * 2, out + y.bytes(), intact),
+                    label + " bounds");
+        }
+    }
+    CommandBatch batch;
+    if (!d.begin_batch(batch, err)) throw std::runtime_error(err.format());
+    require(!head->encode(d, batch, step + 4, 1, {&x, guard}, {&y, guard}, err) && err.field == "head", "a prefix inside a block");
+}
+
 // A valid source that lost its entry must fail the load. Once accepted, only a forward with a
 // repeated expert would notice, and the name could not be loaded again.
 void check_entry(Dispatcher &d, const std::string &shader, const std::string &scratch) {
@@ -177,7 +226,8 @@ int main(int argc, char **argv) try {
     if (!d->load_library(Dispatcher::kF11ColumnsLibrary, argv[2], err)) throw std::runtime_error(err.format());
     check(*d, ExceptionBindingMode::kGlobalList);
     check(*d, ExceptionBindingMode::kBoundedWindow);
-    std::cout << "PASS F11 columns 2..8, BF16/FP32, sparse offsets, both exception modes, binding guards and the entry\n";
+    check_head(*d);
+    std::cout << "PASS F11 columns 2..8, BF16/FP32, sparse offsets, both exception modes, binding guards, the entry and the output head\n";
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FAIL " << e.what() << '\n';

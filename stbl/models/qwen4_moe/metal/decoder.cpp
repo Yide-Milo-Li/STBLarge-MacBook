@@ -18,6 +18,7 @@
 #include "models/qwen4_moe/metal/ple_columns.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
+#include "models/qwen4_moe/metal/packed_head.h"
 
 namespace stbl::models::qwen4_moe::metal {
 
@@ -168,6 +169,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
     if (!r->bind_weights(error) || !r->lay_out(error)) return false;
     r->weight_bytes_ = r->residents_.bytes();
     for (const auto &entry : r->weights_.resident) r->weight_bytes_ += entry.second.bytes();
+    if (r->weights_.head) r->weight_bytes_ += r->weights_.head->bytes();
 
     if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr)) {
         // The extra storage is optional and lies at the end of the buffer.
@@ -265,7 +267,7 @@ bool Qwen4Decoder::bind_weights(std::string &error, bool mtp) {
         return w;
     };
     const std::string root = mtp ? "mtp." : "model.language_model.";
-    if (!mtp) head_ = get("lm_head.weight", uint64_t{s.vocab} * d);
+    if (!mtp && !weights_.head) head_ = get("lm_head.weight", uint64_t{s.vocab} * d);
     mixer_ = site(root + "hyper_connection_mixer.", false);
     layer_weights_.resize(layers_);
     for (uint32_t i = 0; i < layers_ && ok; ++i) {
@@ -837,6 +839,7 @@ bool Qwen4Decoder::project_head(CommandBatch &batch, ComputeError &err) const {
     STBL_PREFILL_OBSERVE(trace->mark(batch, "vocabulary"));
     const auto &s = shape();
     const auto x = at(layout_.final_site.x);
+    if (weights_.head) return weights_.head->encode(disp_, batch, s.vocab, std::max(columns_, 1u), x, {&logits_, 0}, err);
     if (columns_) return encode_projection_columns(disp_, batch, {s.vocab, s.hidden, head_, x, {&logits_, 0}, {}}, columns_, err);
     return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
 }
@@ -943,11 +946,12 @@ bool Qwen4Decoder::PromptPrefix::forward(const int64_t *tokens, uint32_t count, 
 // operands below 2^32 imply a sum of magnitudes below 2^75. Even allowing
 // a factor of two for all FP32 rounding leaves ample BF16 exponent range.
 // An outlier, infinity or NaN must take the usual projection and logit scan.
+constexpr uint16_t kBoundedWord = 0x4f80;  // 2^32
 static bool bounded_bf16(const DeviceSpan &span, size_t words) {
     auto *p = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(span.buffer->contents()) + span.offset_bytes);
     uint16_t maximum = 0;
     for (size_t i = 0; i < words; ++i) maximum = std::max(maximum, static_cast<uint16_t>(p[i] & 0x7fffu));
-    return maximum < 0x4f80u;  // 2^32
+    return maximum < kBoundedWord;
 }
 
 bool Qwen4Decoder::bounded_head() const {
@@ -964,7 +968,7 @@ bool Qwen4Decoder::bounded_head() const {
            settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
            settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
            !settings.fast_math_enabled && settings.kernel_sha256 == measured &&
-           bounded_bf16(head_, size_t{s.hidden} * s.vocab);
+           (weights_.head ? weights_.head->maximum() < kBoundedWord : bounded_bf16(head_, size_t{s.hidden} * s.vocab));
 }
 
 bool Qwen4Decoder::bounded_head_input(uint32_t count) const {
