@@ -148,6 +148,27 @@ Short contexts can favor resident K/V. In a separate test with 4,096 input IDs, 
 context, 2,304 slots and drafts off, median decode speed was 11.09 tok/s resident and 10.49 tok/s with
 2,048 hot positions. Each median covers four fresh processes in two balanced sessions. All outputs matched.
 
+### Resident or windowed KV at 64K
+
+Twelve runs of a test build on the 48 GiB M5 Pro compared two ways to spend the same memory at a context of 65,536: every KV
+row in memory with 2,739 expert slots, or a 32,768-position window with 2,900. Each process restored the same
+65,280-position session, refilled the expert cache from its saved keys and decoded 256 tokens with drafts on.
+The adaptive runs let the draft rule choose the depth, in balanced order. The fixed runs drafted seven tokens
+every round, so all four had one schedule. Every run produced the output of the
+[64K fill](tiered-kv.md#repeat-the-64k-fill). None had compression, pageouts or swap activity.
+
+| KV | Decode eviction | Adaptive depth, tok/s | Fixed depth, tok/s | Main expert misses | Expert wait s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Resident | LRU | 18.45, 18.54 | 19.27 | 14,175 to 14,441 | 5.13 to 5.24 |
+| Resident | [Segmented LRU](prefill.md#segmented-lru-in-decode) | 20.50, 20.23 | 20.00 | 11,190 to 13,117 | 4.19 to 4.71 |
+| 32,768 | LRU | 17.71, 17.90 | 18.46 | 13,059 to 13,834 | 4.85 to 4.94 |
+| 32,768 | Segmented LRU | 20.07, 19.69 | 19.93 | 9,354 to 10,836 | 3.67 to 3.99 |
+
+The 161 extra slots saved 0.2 to 0.7 seconds of expert waits. Selection, gathers and encoding for the cold rows
+cost 0.8 to 0.9 seconds, so resident KV was faster in all six pairs, by 0.3% to 4.4%. If the savings grow in
+proportion to the slots, a window pays for itself at about 8% more slots with segmented LRU and 17% with LRU.
+`--kv-policy auto` asks for one eighth. Other slot counts and machines were not measured.
+
 ### Restoring a saved session
 
 An engine with 768 expert slots, drafts off and 32,768 hot positions saved the same 65,280-position prefix

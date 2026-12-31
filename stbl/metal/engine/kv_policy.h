@@ -77,15 +77,15 @@ inline void choose_kv_window(KvPlan &plan, uint32_t context, const cache::CacheC
     plan.resident_pending = resident;
     plan.resident_slots = fit(resident);
     if (plan.policy == KvPolicy::Auto && plan.hot) {
-        // Moving to disk should buy at least one token's expert fanout, unless only
-        // the smaller layout reaches the minimum required to run the model.
-        const auto worth_shrinking = [&](uint32_t old_slots, uint32_t new_slots) {
-            return new_slots > old_slots && (old_slots < cache.minimum_slots() || new_slots - old_slots >= route);
-        };
+        // A smaller layout must buy at least `least` slots, unless only that layout
+        // reaches the minimum required to run the model.
         const auto minimum = cache.minimum_slots();
+        const auto worth_shrinking = [&](uint32_t old_slots, uint32_t new_slots, uint32_t least) {
+            return new_slots > old_slots && (old_slots < minimum || new_slots - old_slots >= least);
+        };
         if (context > 131072 || fit(selected) < minimum) {
             const auto small = price(kSmallWindow);
-            if (worth_shrinking(fit(selected), fit(small))) {
+            if (worth_shrinking(fit(selected), fit(small), route)) {
                 plan.hot = kSmallWindow;
                 selected = small;
             }
@@ -105,7 +105,9 @@ inline void choose_kv_window(KvPlan &plan, uint32_t context, const cache::CacheC
                 selected = middle;
             }
         }
-        if (!worth_shrinking(plan.resident_slots, fit(selected))) {
+        // Any window adds host selection and cold reads to every forward. At 64K on the M5 Pro
+        // 6% more slots did not earn that back (docs/metal/results.md), so ask for an eighth.
+        if (!worth_shrinking(plan.resident_slots, fit(selected), std::max(route, plan.resident_slots / 8))) {
             plan.hot = 0;
             selected = resident;
         }

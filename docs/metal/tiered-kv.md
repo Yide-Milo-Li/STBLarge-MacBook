@@ -42,15 +42,16 @@ The startup line reports the actual slot count and how many would fit with
 resident KV under the same limits. This comparison is an estimate, not a
 second model load.
 
-With automatic slots, the engine keeps KV resident when the cache already
-reaches its ceiling or the extra slots would cover less than one token's
-routed experts (eight on Qwen4-35B-A3B). Above 131,072 positions the planner
-can choose 16,384 hot positions if that buys another such group of slots.
+With automatic slots, the engine keeps KV resident unless a window buys at
+least an eighth more expert slots. Host selection and cold reads slow every
+forward, and [6% more slots did not make up for them](results.md#resident-or-windowed-kv-at-64k).
+Above 131,072 positions the planner can choose 16,384 hot positions if that
+buys one more token's routed experts (eight on Qwen4-35B-A3B).
 It also tries the smaller window when the larger one would miss the minimum
 slot count. If 24,576 hot positions fit the same expert pool as 16,384,
 the planner keeps the larger window. It tries 8,192 only when resident KV
 and both the 32K and 16K windows fall short of the minimum. Meeting this
-minimum takes priority over the eight-slot threshold.
+minimum takes priority over both thresholds.
 If scratch space is unavailable, auto can fall back to a resident layout
 that fits the budget.
 

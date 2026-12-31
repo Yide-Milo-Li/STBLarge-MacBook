@@ -79,7 +79,7 @@ static void test_kv_policy() {
     };
     b.headroom = 5ull << 30;
     b.host_reserve = 2ull << 30;
-    b.available = b.headroom + b.host_reserve + resident + 3328 * cc.slot_bytes;
+    b.available = b.headroom + b.host_reserve + resident + 1280 * cc.slot_bytes;
     const auto decide = [&](uint32_t ctx, uint64_t device_cap = UINT64_MAX) {
         auto p = kv_plan("auto", "", ctx);
         engine::choose_kv_window(p, ctx, cc, device_cap, b, resident, tiered, 8, price);
@@ -87,25 +87,31 @@ static void test_kv_policy() {
         return p;
     };
     auto p = decide(65536);
-    assert(p.hot == 32768 && p.resident_slots == 3328 && p.selected_slots == 3488 && p.extra_slots() == 160);
+    assert(p.hot == 32768 && p.resident_slots == 1280 && p.selected_slots == 1440 && p.extra_slots() == 160);
     assert(b.pending == tiered && decide(131072).hot == 32768 && decide(131073).hot == 16384);
-    b.cache_max = 3300 * cc.slot_bytes;
+    // Leaving memory takes an eighth more slots: 160 of them pay at 1,287 resident slots, not at 1,288.
+    b.available += 7 * cc.slot_bytes;
+    assert(decide(65536).hot == 32768 && decide(65536).extra_slots() == 160);
+    b.available += cc.slot_bytes;
+    assert(!decide(65536).hot && b.pending == resident && decide(65536).selected_slots == 1288);
+    b.available -= 8 * cc.slot_bytes;
+    b.cache_max = 1270 * cc.slot_bytes;
     assert(!decide(262144).hot && !decide(65536).extra_slots());
-    b.cache_max = 3335 * cc.slot_bytes;
+    b.cache_max = 1439 * cc.slot_bytes;
     assert(!decide(65536).hot);
-    b.cache_max = 3336 * cc.slot_bytes;
-    assert(decide(65536).hot == 32768 && decide(65536).extra_slots() == 8);
+    b.cache_max = 1440 * cc.slot_bytes;
+    assert(decide(65536).hot == 32768 && decide(65536).extra_slots() == 160);
     b.cache_max = 0;
-    assert(!decide(65536, 3328 * cc.slot_bytes).extra_slots());
+    assert(!decide(65536, 1280 * cc.slot_bytes).extra_slots());
     // A constrained expert pool can keep 8K more recent rows without losing a slot.
-    const auto cap = 3500 * cc.slot_bytes;
+    const auto cap = 1470 * cc.slot_bytes;
     for (bool user : {true, false}) {
         b.cache_max = user ? cap : 0;
         p = decide(262144, user ? UINT64_MAX : cap);
-        assert(p.hot == 24576 && p.selected_slots == 3500 && b.pending == price(24576));
+        assert(p.hot == 24576 && p.selected_slots == 1470 && b.pending == price(24576));
     }
     b.cache_max = 0;
-    b.available = b.headroom + b.host_reserve + 3500 * cc.slot_bytes + price(24576);
+    b.available = b.headroom + b.host_reserve + 1470 * cc.slot_bytes + price(24576);
     b.cache_max = cap;
     assert(decide(262144).hot == 24576);
     --b.available;
