@@ -19,12 +19,17 @@ from array import array
 
 import numpy as np
 
+import switches
+
 FORMAT = "stblarge-chat 1"
 NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # no path separator, no leading dot
 SHA_RX = re.compile(r"[0-9a-f]{64}")
-# Storage, expert cache headroom and diagnostics do not affect state. Metal serializes the same logical keys
-# and values for every hot window and trace range.
+# engine switches that do not change what a saved state holds: where the engine's files go and how much memory the expert cache
+# leaves (serve sets them itself; STBL_VISION and its earlier names: a vision tower's room), and the users' names of switches
+# that are there under the engine's (switches.py); every other STBL_* variable is part of a state's fingerprint.
+# Metal serializes the same logical keys and values for every KV policy, hot window and trace range.
 NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL",
+             "STBL_VISION", *switches.VISION_1, *switches.USERS,
              "STBL_METAL_KV_POLICY", "STBL_METAL_KV_HOT", "STBL_METAL_KV_DIR", "STBL_METAL_KV_TRACE",
              "STBL_METAL_KV_TRACE_BEGIN", "STBL_METAL_KV_TRACE_END")
 

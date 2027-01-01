@@ -32,7 +32,7 @@ K_STAGE = K_PIECE + 2 * K_ALIGN + K_PIECE // 16 + 2 * K_ALIGN
 URING_SETUP, CAP_IPC_LOCK = 425, 14  # io_uring_setup's system call number (every architecture); capability(7)
 MIN_CC = (9, 0)  # stbl/Makefile:3-4: the kernels need sm_90 or later
 MIN_VK = (1, 3)  # stbl/vk/Makefile: shaders target vulkan1.3
-TURBO_BASE_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
+BASE_HEADROOM_GIB, HOST_PER_POS, CTX = 4.0, 4096, 32768  # core/engine_types.h:44; cli.py: --ctx's default
 
 
 def atoi(s):
@@ -336,7 +336,7 @@ class Doctor:
             return self.add("note", "memory", "/proc/meminfo has no MemAvailable")
         tot, av = kv.get("MemTotal", 0), kv["MemAvailable"]
         swap = kv.get("SwapTotal", 0) - kv.get("SwapFree", 0)
-        head = (TURBO_BASE_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
+        head = (BASE_HEADROOM_GIB + CTX * HOST_PER_POS / 2**30) * 2**30
         now = (f"{gib(av)} available of {gib(tot)}; swap {gib(swap)} used of {gib(kv.get('SwapTotal', 0))}. The expert cache takes "
                f"what is left once the resident weights are loaded, less {gib(head)} (--ctx {CTX})")
         if av <= head:
@@ -397,9 +397,10 @@ class Doctor:
         try:
             import tomllib
             with open(os.path.join(root, "pyproject.toml"), "rb") as f:
-                dev = tomllib.load(f)["project"]["optional-dependencies"]["dev"]
+                groups = tomllib.load(f)["project"]["optional-dependencies"]
         except (ImportError, OSError, ValueError, KeyError):
-            dev = []
+            groups = {}
+        dev = groups.get("dev", [])
         bad, old, have = [], [], []
         for r in reqs:
             name, _, low = r.partition(">=")
@@ -419,6 +420,14 @@ class Doctor:
             self.add("note", "python packages", "older than tested: " + ", ".join(old), f"{pip} -r {os.path.join(root, 'requirements.txt')}")
         else:
             self.add("ok", "python packages", f"Python {'.'.join(map(str, v))}; " + ", ".join(have))
+        new = {}  # the image libraries (the *-images groups) past the version the images were checked with
+        for r in sorted({r for g, rs in groups.items() if g.endswith("-images") for r in rs}):
+            name, top = re.split(r"[<>=!~ ]", r)[0], re.search(r"<([0-9.]+)", r)
+            got = self.h.package(name)
+            if got and top and _ver(got) >= _ver(top[1]):
+                new[r] = f"{name} {got} (checked below {top[1]})"
+        if new:
+            self.add("note", "image libraries", "newer than checked: " + ", ".join(new.values()), f"{pip} " + " ".join(f"'{r}'" for r in new), "pyproject.toml")
         miss = [r for r in dev if self.h.package(re.split(r"[<>=!~ ]", r)[0]) is None]
         if miss:
             self.add("note", "optional packages", "not installed: " + ", ".join(re.split(r"[<>=!~ ]", r)[0] for r in miss)

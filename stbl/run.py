@@ -5,8 +5,8 @@ usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--ex
                   [--model DIR] [--kv-policy resident|tiered|auto]
 The engine, the official tokenizer and the model's chat format (model_registry.py: stbl/models/<model_type>/) read the
 checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/models/DeepSeek-V4.1-Flash-1214). The
-prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
-mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
+prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the draft head (DeepSeek-V4.1: DSpark, the checkpoint's
+mtp.* layers; STBL_DRAFT=0: without it all the same): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
@@ -33,13 +33,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import model_registry  # noqa: E402
 import backends  # noqa: E402
+import switches  # noqa: E402
 
 CKPT = model_registry.default_dir()
 # Memory left to other programs (--reserve GIB, default 0): the expert cache takes all the memory it can, less the engine's
-# own headroom (STBL_CACHE_HEADROOM_GIB, by default 4 GiB plus 4 KiB per position of ctx: kTurboBaseGiB, kHostPerPos in
-# core/engine_types.h) and less --reserve GiB more. Same output either way. --mode is the older form: turbo = --reserve 0;
-# agent (15 GiB left free in all, serve.py's default) = --reserve 11 GiB less 4 KiB per position of ctx (agent_reserve).
-TURBO_BASE_GIB, HOST_PER_POS = 4.0, 4096  # = kTurboBaseGiB, kHostPerPos
+# own headroom (STBL_CACHE_HEADROOM_GIB, by default 4 GiB plus 4 KiB per position of ctx: the defaults in
+# core/engine_types.h) and less --reserve (or STBL_GLOBAL_RESERVE_GIB) GiB more. Same output either way. serve.py's default leaves 15 GiB free in all.
+BASE_HEADROOM_GIB, HOST_PER_POS = 4.0, 4096  # core/engine_types.h
 MAX_POS = 8  # = kMaxPos (core/engine_types.h): the positions of the widest forward, a round's token, drafts and leaf
 
 
@@ -184,6 +184,7 @@ class Tok:
     generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
     ckpt = None  # the last one's checkpoint directory: the process's model, for VerifyCost's line
+    plain = None  # encode_plain's tokenizer, made at its first call
 
     def __init__(self, ckpt):
         Tok.ckpt = ckpt
@@ -212,6 +213,14 @@ class Tok:
     def encode(self, text, add_special_tokens=True):
         return self.t.encode(text, add_special_tokens=add_special_tokens).ids
 
+    def encode_plain(self, text):
+        """text's ids with a special token's name in it written out as text (DeepSeek's encoding.tokenize_prompt does the same)."""
+        if self.plain is None:
+            d = json.loads(self.t.to_str())
+            d["added_tokens"] = []
+            self.plain = type(self.t).from_str(json.dumps(d, ensure_ascii=False))
+        return self.plain.encode(text, add_special_tokens=False).ids
+
     def decode(self, ids):
         return self.t.decode(ids, skip_special_tokens=False)
 
@@ -221,12 +230,7 @@ class Tok:
 
 def own_headroom(ctx):
     """The engine's default headroom at ctx, in GiB, as core/engine_load.cu computes it."""
-    return TURBO_BASE_GIB + ctx * HOST_PER_POS / 2**30
-
-
-def agent_reserve(ctx):
-    """--mode agent's --reserve at ctx: the 15 GiB it left free (STBL_CACHE_HEADROOM_GIB=15) less the engine's own headroom."""
-    return 15 - own_headroom(ctx)
+    return BASE_HEADROOM_GIB + ctx * HOST_PER_POS / 2**30
 
 
 def reserve_arg(s):
@@ -240,15 +244,15 @@ def reserve_arg(s):
     return v
 
 
-def apply_reserve(reserve, mode, ctx, default="turbo"):
+def apply_reserve(reserve, ctx, free=None):
     """Sets the engine's headroom for --reserve (before stbl_open): STBL_CACHE_HEADROOM_GIB = the headroom it has (that
-    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None: --mode's (else `default`'s) value, with a line
-    on stderr when --mode was given; agent adds nothing to a headroom already in the environment, as it did. Returns it."""
+    variable, else the default at ctx) + reserve; 0 sets nothing. reserve None (--reserve not given): STBL_GLOBAL_RESERVE_GIB;
+    without it 0, or with `free` what leaves that many GiB free in all (nothing added to a headroom already in the environment).
+    Returns it."""
+    if reserve is None and os.environ.get("STBL_GLOBAL_RESERVE_GIB"):
+        reserve = float(os.environ["STBL_GLOBAL_RESERVE_GIB"])  # (switches.apply has checked it)
     if reserve is None:
-        m = mode or default
-        reserve = agent_reserve(ctx) if m == "agent" and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
-        if mode:
-            print(f"stbl: --mode {mode} is the older form of --reserve {reserve:.17g} (at ctx {ctx})", file=sys.stderr, flush=True)
+        reserve = free - own_headroom(ctx) if free is not None and "STBL_CACHE_HEADROOM_GIB" not in os.environ else 0.0
     if reserve:
         hr = os.environ.get("STBL_CACHE_HEADROOM_GIB")
         os.environ["STBL_CACHE_HEADROOM_GIB"] = repr((float(hr) if hr else own_headroom(ctx)) + reserve)
@@ -457,7 +461,7 @@ def first_run(lib, m, tok, ckpt, load):
 
 
 def use_draft(ckpt):
-    """Before stbl_open: whether ckpt's draft head is loaded. STBL_DSPARK says so (unset: yes); a checkpoint without a draft head the
+    """Before stbl_open: whether ckpt's draft head is loaded. STBL_DRAFT says so (switches.py; unset: yes); a checkpoint without a draft head the
     engine takes (model_registry.no_draft) turns it off, with a line that says why, and decodes one token at a time."""
     if os.environ.setdefault("STBL_DSPARK", "1") in ("", "0"):
         return False
@@ -503,7 +507,8 @@ def before_stop(d, n_d, stop):
 def main():
     noswap()  # before anything else runs
     raise_memlock()  # before the engine library opens
-    ap = argparse.ArgumentParser()
+    switches.apply()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("out")
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--system", default="")
@@ -516,10 +521,8 @@ def main():
     ap.add_argument("--spec", action="store_true")
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=reserve_arg, metavar="GIB",
-                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    ap.add_argument("--reserve", type=reserve_arg, metavar="GIB",
+                    help="GiB of memory left to other programs beyond the engine's own headroom (default STBL_GLOBAL_RESERVE_GIB, else 0: the largest expert cache)")
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
@@ -568,8 +571,8 @@ def main():
     backends.apply_kv_policy(path, a.kv_policy)
     lib = ctypes.CDLL(path)
     backends.metal_kv(path, lib)
-    entry = backends.open_entry(path, None, lib, a.reserve, a.mode, ctx=a.ctx, experts=a.experts)
-    apply_reserve(a.reserve, a.mode, a.ctx)
+    entry = backends.open_entry(path, None, lib, a.reserve, ctx=a.ctx, experts=a.experts)
+    apply_reserve(a.reserve, a.ctx)
     open_model = getattr(lib, entry)
     open_model.restype = ctypes.c_void_p
     open_model.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
@@ -611,7 +614,7 @@ def main():
         t0 = time.time()
         m = open_model(CKPT.encode(), a.ctx, a.experts, err, 512)
         if not m:
-            sys.exit(f"stbl: {err.value.decode()}")
+            sys.exit(f"stbl: {switches.told(err.value.decode())}")
         print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
         return m
     m = load()

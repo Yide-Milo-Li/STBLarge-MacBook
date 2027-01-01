@@ -104,6 +104,10 @@ def mode_of(thinking_mode):
 
 
 class Chat:
+    # a prompt whose middle is to be written: the start token and a marker, the text before, a marker, the text after, a marker.
+    # DeepSeek's API gives fill-in-the-middle on this model; the order is that of its published DeepSeek-Coder-V2 prompts
+    infill = ("<｜begin▁of▁sentence｜>", "<｜fim▁begin｜>", "<｜fim▁hole｜>", "<｜fim▁end｜>")
+
     def __init__(self, ckpt):
         sys.path.insert(0, os.path.join(ckpt, "encoding"))
         import encoding
@@ -125,8 +129,8 @@ class Chat:
             self._fast = types.SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.path.join(self.ckpt, "tokenizer.json")))
         return self.E.tokenize_prompt(prompt, self._fast)
 
-    def _encode_ids(self, msgs, thinking_mode="chat"):
-        return self.prompt_ids(self.encode(msgs, thinking_mode))
+    def _encode_ids(self, msgs, thinking_mode="chat", new_turn=False):
+        return self.prompt_ids(self.encode(msgs, thinking_mode, new_turn))
 
     def _history_ids(self, msgs, thinking_mode="chat"):
         """history()'s ids: the prompt's ids without the template markers history() cuts off its text, each one id (the text
@@ -172,10 +176,15 @@ class Chat:
 
     held_tools = staticmethod(held_tools)
 
-    def encode(self, msgs, thinking_mode="chat"):
+    def encode(self, msgs, thinking_mode="chat", new_turn=False):
+        """new_turn: the model answers after a last assistant message too (the encoder opens no turn there)."""
         mode, eff = self._mode(thinking_mode)
         msgs = [{**m, "tools": [_tool(t) for t in m["tools"]]} if m.get("tools") else m for m in _normalize_media(msgs)]
-        return self.E.encode_messages(msgs, thinking_mode=mode, **({"reasoning_effort": eff} if eff is not None else {}))
+        E, p = self.E, self.E.encode_messages(msgs, thinking_mode=mode, **({"reasoning_effort": eff} if eff is not None else {}))
+        if new_turn and msgs[-1].get("role") == "assistant":
+            mark = getattr(E, "_special", str)  # a control token, for an encoder that tells them from text
+            p = p + mark(E.ASSISTANT_SP_TOKEN) + mark(E.thinking_start_token if mode == "thinking" else E.thinking_end_token)
+        return p
 
     def history(self, msgs, thinking_mode="chat"):
         """The text every later prompt of the conversation starts with: the prompt for msgs without its generation prompt (the

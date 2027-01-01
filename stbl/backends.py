@@ -620,7 +620,7 @@ def active_limit(name, amount):
     return name == "STBL_CACHE_HEADROOM_GIB" or amount > 0
 
 
-def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0, session_budget=None):
+def open_entry(lib, backend, engine, reserve=None, *, ctx, experts=0, session_budget=None):
     """Choose before run and serve set their own headroom and session defaults. Metal's original stbl_open ignores
     those variables. Explicit limits and auto KV above the resident threshold request automatic sizing."""
     if row_of(lib, backend) is not METAL:
@@ -646,7 +646,10 @@ def open_entry(lib, backend, engine, reserve=None, mode=None, *, ctx, experts=0,
 
     if session_budget is not None:
         gib("--session-budget-gib", session_budget)
-    requested = gib("--reserve", reserve or 0) > 0 or mode == "agent"
+    name = "--reserve"
+    if reserve is None and os.environ.get("STBL_GLOBAL_RESERVE_GIB"):  # run.apply_reserve takes it too
+        name, reserve = "STBL_GLOBAL_RESERVE_GIB", os.environ["STBL_GLOBAL_RESERVE_GIB"]
+    requested = gib(name, reserve or 0) > 0
     for name in CACHE_LIMIT_VARS:
         value = os.environ.get(name)
         if value and active_limit(name, gib(name, value)):

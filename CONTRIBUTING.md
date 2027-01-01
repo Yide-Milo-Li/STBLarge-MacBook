@@ -96,12 +96,19 @@ Run checks 1 to 3 on `main` and on your branch, on the same machine, one after t
 
 ### Tests
 
-These need no GPU, no weights, and no download. Run them from the top of the repository.
+These need no GPU, no weights, and no download. Run them from the top of the repository. One command runs all 22 of them:
+
+```bash
+python3 stbl/test_all.py
+```
+
+Or run them individually:
 
 ```bash
 python3 stbl/test_testdata.py
 python3 stbl/test_cli_args.py
 python3 stbl/test_cli_errors.py
+python3 stbl/test_switches.py
 python3 stbl/test_qwen_base.py --cpu
 python3 stbl/test_qwen_chat.py
 python3 stbl/test_constraints.py

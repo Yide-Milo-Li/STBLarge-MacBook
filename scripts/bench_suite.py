@@ -250,7 +250,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
 
     lib = ctypes.CDLL(lib_path)
     backends.metal_kv(lib_path, lib)
-    open_model = getattr(lib, backends.open_entry(lib_path, None, lib, ctx=ctx))
+    open_model = getattr(lib, backends.open_entry(lib_path, None, lib, 0, ctx=ctx))
     open_model.restype = ctypes.c_void_p
     open_model.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.stbl_vocab.argtypes = [ctypes.c_void_p]

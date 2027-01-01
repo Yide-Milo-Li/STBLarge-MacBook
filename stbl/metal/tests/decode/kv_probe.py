@@ -295,7 +295,7 @@ def probe(a, prompt):
         open_model = getattr(lib, "stbl_metal_open_with_limits", None)
         require(open_model is not None, "this library has no Metal cache limits")
         open_model.argtypes, open_model.restype = lib.stbl_open.argtypes, lib.stbl_open.restype
-        apply_reserve(a.reserve, None, a.context)
+        apply_reserve(a.reserve, a.context)
     ptr, size, num = ct.c_void_p, ct.c_size_t, ct.c_int
     if hasattr(lib, "stbl_metal_kv_stats"):
         lib.stbl_metal_kv_stats.argtypes, lib.stbl_metal_kv_stats.restype = [ptr, ptr, size], num

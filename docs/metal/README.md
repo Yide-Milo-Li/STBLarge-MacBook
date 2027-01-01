@@ -101,13 +101,13 @@ the copies come on top. Without drafts there are no copies.
 The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
 will keep that much memory free. Other applications and temporary allocations can still cause swapping.
 
-- `--reserve 0` and `--mode turbo` keep the default slots unless another limit is set. Explicit `--mode agent` targets
-  15 GiB including the engine's headroom, as on CUDA, unless a headroom was supplied.
+- `--reserve 0` keeps the default slots unless another limit is set. `STBL_GLOBAL_RESERVE_GIB` is the reserve of a command
+  without `--reserve`.
 - `serve --headroom GIB` replaces the engine's own headroom. `--reserve` adds to it. A positive `--cache-max-gib GIB`
-  also caps the slot buffer. When only a cap is supplied, `serve` uses its usual agent headroom.
+  also caps the slot buffer. When only a cap is supplied, `serve` leaves 15 GiB free, as on CUDA.
 - The corresponding variables are `STBL_CACHE_HEADROOM_GIB` and `STBL_CACHE_MAX_GIB`. With limits active,
   interactive chat and the server also budget 2 GiB for sessions by default (`serve --session-budget-gib`).
-  `STBL_CACHE_RESERVE_GIB` overrides that session allowance. Use finite, nonnegative values for all budgets,
+  `STBL_ENGINE_RESERVE_GIB` overrides that session allowance. Use finite, nonnegative values for all budgets,
   including `--session-budget-gib` when no other limit is set.
 - In `stblarge run`, `stblarge serve` and `stbl/run.py`, a positive `--experts N` fixes the slot count and takes
   precedence over automatic limits. Zero leaves sizing automatic. Each 256 slots cost 1,096 MiB.

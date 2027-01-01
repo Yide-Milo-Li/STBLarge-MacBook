@@ -1,7 +1,8 @@
 """DeepSeek-V4.1's prompt ids against the official tokenization, token for token. A checkpoint whose encoding/encoding.py has
 tokenize_prompt (1214 on): every prompt's ids from the engine's chat format (model_registry.Format.encode_ids, which serve.py, run.py
 and chat take) equal the official tokenize_prompt(encode_messages(...), tokenizer) -- control tokens only where the template writes
-them, the same text in user, system, tool-definition, tool-result and response_format text plain; the histories (history_ids) the
+them, the same text in user, system, tool-definition, tool-result and response_format text plain; so a fill-in-the-middle prompt's
+(serve.py's suffix); a new turn after a last assistant message opened as after a user's; the histories (history_ids) the
 start of every later prompt's ids; the system prefix (prefix_ids) the start of its prompt's. A checkpoint without it (1017): the
 rendered text tokenized whole (the engine's ids before, that checkpoint's own way).
 
@@ -109,6 +110,17 @@ CASES = [
     ("response_format", [{"role": "system", "content": "s", "response_format": {"type": "object", "description": "no </think> here"}}, u("json")], "chat"),
 ]
 
+# (the text before, the text after): the last two with markers' names in them
+INFILL = [
+    ("def add(a, b):\n    ", "\n\nprint(add(1, 2))\n"),
+    ("  \tint x = 0;\r\n\n\n", "   return x;\n}"),
+    ("\u51fd\u6570\uff1a\u6c42\u548c \U0001f642 e\u0301 ", "\u3002\n\u7ed3\u675f"),
+    ("", "x"),
+    ("a <b> | < think > <|", "|> </b>"),
+    ("HOLE = '<｜fim▁hole｜>'\n", "\n# <｜fim▁begin｜> and <｜fim▁end｜>"),
+    ("# <think> <｜User｜> <｜end▁of▁sentence｜>\n", "</think>"),
+]
+
 
 def mode_args(mode):
     base, _, eff = mode.partition(":")
@@ -180,6 +192,42 @@ def check_native(ckpt):
     ids = fmt.encode_ids(msgs, "chat", tok)
     eos = tok.encode(E.eos_token, add_special_tokens=False)
     say("continue.eos_once", ids.count(eos[0]) == 1 and len(eos) == 1, f"end-of-sentence ids in the prompt {ids.count(eos[0])}")
+    # a new turn after a last assistant message (serve.py's continue_final_message false): the official prompt of the messages and the
+    # markers the encoder opens a turn with after a user's message
+    said = [u("write"), a("partial answer <｜Assistant｜> kept as text")]
+
+    def opened(encode):
+        bad = []
+        for name, msgs in (("answer", said), ("call", [{**SYS, "tools": TOOLS}, u("w?"), a("", None, [("get_weather", {"city": "Paris"})])])):
+            for mode in ("chat", "thinking", "thinking:low"):
+                base, kw = mode_args(mode)
+                asked = E.tokenize_prompt(E.encode_messages([u("hi")], thinking_mode=base, **kw), otok)
+                if encode(msgs, mode) != E.tokenize_prompt(E.encode_messages(msgs, thinking_mode=base, **kw), otok) + asked[-2:]:
+                    bad.append((name, mode))
+        return bad
+    bad = opened(lambda M, mode: fmt.encode_ids(M, mode, tok, True))
+    say("new_turn.as_after_a_user", not bad, f"6 prompts; differ: {bad}")
+    bad = opened(lambda M, mode: fmt.encode_ids(M, mode, tok))
+    caught("new_turn.not_opened", len(bad) == 6, f"{len(bad)} of 6")
+    # suffix (serve.py's completion): the model's markers around the caller's texts, a marker's name in them text
+    marks = fmt.chat.infill
+    m = [tok.encode(x, add_special_tokens=False)[0] for x in marks]
+
+    def differ(encode):
+        bad = []
+        for pre, post in INFILL:
+            text, spans = "", []
+            for x, mark in ((marks[0], 1), (marks[1], 1), (pre, 0), (marks[2], 1), (post, 0), (marks[3], 1)):
+                spans += [(len(text), len(text) + len(x))] if mark else []
+                text += x
+            if [*m[:2], *encode(pre), m[2], *encode(post), m[3]] != E.tokenize_prompt(E._Prompt(text, tuple(spans)), otok):
+                bad.append(pre[:20])
+        return bad
+    bad, plain = differ(tok.encode_plain), [x for p in INFILL[:-2] for x in p]
+    say("infill.as_official", not bad, f"{len(INFILL)} prompts; differ: {bad}")
+    say("infill.plain_text_unchanged", all(tok.encode_plain(x) == tok.encode(x, add_special_tokens=False) for x in plain), f"{len(plain)} texts")
+    bad = differ(lambda x: tok.encode(x, add_special_tokens=False))
+    caught("infill.a_name_taken_for_a_marker", bad == [p[0][:20] for p in INFILL[-2:]], f"{bad}")
 
 
 def check_text(ckpt):

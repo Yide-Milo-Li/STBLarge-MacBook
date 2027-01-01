@@ -18,6 +18,7 @@ Exit status 0 only when every check passes and every counter-example is caught.
 import argparse
 import contextlib
 import ctypes
+import itertools
 import json
 import os
 import socket
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -591,7 +593,7 @@ def m_chunk_logits(stack, eng):
         with s.cv:
             queued = job in s.jobs
             left = n - job.off
-            c = min(s.chunk, left) if queued and s.others_busy(job.lane) else left
+            c = min(s.chunk, left) if queued and s.others_running(job.lane) else left
         part = (ctypes.c_int * c).from_address(ctypes.addressof(arr) + 4 * job.off)
         last = job.off + c == n
         s.events.append(("prefill", job.lane.slot if job.lane else None, c))
@@ -615,6 +617,27 @@ def m_atomic(stack, eng):
         with s.cv:
             s.round = None
     setattr_ctx(stack, s, "run_single", run_single)
+
+
+def hold_reads(stack, eng):
+    """What a request reads after its forward (its picks) held until another request's forward has run, or 20 ms: a round that is not
+    atomic is broken into every time, one that is waits the 20 ms."""
+    s, real, cv = eng.sched, eng.sched.call, threading.Condition()
+    done, mine = [None], {}  # the lanes of the forwards so far; a lane -> their number at its own last one
+
+    def call(lane, name, fn, args):
+        if name in ("stbl_sample_gpu", "stbl_top1", "stbl_logit_at") and lane in mine:
+            with cv:
+                n = mine.pop(lane)
+                cv.wait_for(lambda: any(x is not lane for x in done[n:]), 0.02)
+        r = real(lane, name, fn, args)
+        if name == "stbl_step_n":
+            with cv:
+                done.append(lane)
+                mine[lane] = len(done)
+                cv.notify_all()
+        return r
+    setattr_ctx(stack, s, "call", call)
 
 
 def nodraft(ckpt, patch=None):
@@ -645,13 +668,20 @@ def nodraft(ckpt, patch=None):
     return compare(res, reference(ckpt, reqs, True)), eng.events
 
 
+def m_no_round(stack, eng):
+    """A round without a draft head that opens no round (another request's forward between its step and its reads)."""
+    hold_reads(stack, eng)
+    setattr_ctx(stack, eng, "round_start", lambda: 0)
+
+
 def check_nodraft(ckpt):
     bad, ev = nodraft(ckpt)
     singles, batches = sum(1 for e in ev if e[0] == "single"), sum(1 for e in ev if e[0] == "batch")
     say("conc.nodraft.same_as_alone", not bad and singles > 0 and not batches,
         f"no draft head: requests that differ from alone {bad[:6]}; single rounds {singles}, batched {batches}")
-    # counter-example: a round without a draft head that opens no round (another request's forward between its step and its reads)
-    bad, _ = nodraft(ckpt, lambda stack, eng: setattr_ctx(stack, eng, "round_start", lambda: 0))
+    bad, _ = nodraft(ckpt, hold_reads)
+    say("conc.nodraft.reads_held", not bad, f"each request's reads held after its forward: requests that differ from alone {bad[:6]}")
+    bad, _ = nodraft(ckpt, m_no_round)
     caught("conc.nodraft.no_round", bool(bad), f"{len(bad)} requests differ from alone, e.g. {bad[:4]}")
 
 
@@ -1755,6 +1785,664 @@ def check_time_parts(ckpt):
     caught("conc.time_parts_with_the_wait", b >= 0.3, f"setup {b} s")
 
 
+def short_first(ckpt, patch=None):
+    """One request decodes, a long prompt is being read (its third chunk), then two short ones arrive: the short ones have their
+    first tokens before the long one, and each of the four gives what it gives alone. (ok, detail)."""
+    import serve
+    text = " ".join(f"line {i}: the keeper logs the weather at dawn." for i in range(200))  # about 9,600 tokens (one per character)
+    ask = lambda t, n: {"messages": [{"role": "user", "content": t}], "max_tokens": n, "temperature": 0, "stream": True}  # noqa: E731
+    reqs = {"decoding": ask("a long answer", 400), "long": ask(text, 8), "short0": ask("a question", 8), "short1": ask("another one", 8)}
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    keep_log, serve.log = serve.log, lambda m: None
+    stack = contextlib.ExitStack()
+    try:
+        ref = {k: ts.make_engine(ckpt, model=model, ctx=16384).chat(r, k, None, True, lambda: True)[0] for k, r in reqs.items()}
+        eng = make_conc(ckpt, 4, model=model, ctx=16384)
+        eng.fake.step_delay, eng.fake.prefill_delay = 0.004, 0.01
+        if patch:
+            patch(stack, eng)
+        first, got = [], {}
+
+        def go(k):
+            with eng.exclusive():
+                got[k] = eng.chat(reqs[k], k, lambda out: k in first or first.append(k), True, lambda: True)[0]
+
+        def until(f):
+            end = time.time() + 10
+            while not f() and time.time() < end:
+                time.sleep(0.001)
+        chunks = lambda: sum(1 for e in list(eng.events) if e[0] == "prefill" and e[2] == eng.sched.chunk)  # noqa: E731
+        th = {k: threading.Thread(target=go, args=(k,), daemon=True) for k in reqs}
+        th["decoding"].start()
+        until(lambda: first)
+        th["long"].start()
+        until(lambda: chunks() >= 3)
+        at = chunks()
+        th["short0"].start()
+        th["short1"].start()
+        for t in th.values():
+            t.join(TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        return False, f"raised {e!r}"[:300]
+    finally:
+        stack.close()
+        serve.log = keep_log
+    same = [k for k in reqs if got.get(k) != ref[k]]
+    ok = not same and at < 10 and first[0] == "decoding" and first[-1:] == ["long"] and len(first) == 4
+    return ok, f"first tokens in the order {first} (the short ones came at the long prompt's chunk {at}); differ from alone: {same}"
+
+
+def long_goes_on(ckpt, patch=None):
+    """A long prompt while short ones never stop coming (two always waiting): it is read to its end, no more than PASSES chunks of
+    theirs before each of its own; their tokens and its own reach the engine whole. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 4, ctx=16384)
+    eng.fake.prefill_delay = 0.002
+    stack, s, n, passes = contextlib.ExitStack(), eng.sched, 5000, serve_conc.PASSES
+    if patch:
+        patch(stack, eng)
+    lanes, done = [serve_conc.Lane(k, time.time()) for k in range(4)], threading.Event()
+    for k, x in enumerate(lanes):
+        x.slot = k
+        s.join(x)
+
+    def feed(lane, ids):
+        arr = (ctypes.c_int * len(ids))(*ids)
+        return s.call(lane, "stbl_prefill", eng._raw.stbl_prefill, (eng.m, arr, len(ids), None))
+
+    def shorts(lane):
+        end = time.time() + 3
+        while not done.is_set() and time.time() < end:
+            feed(lane, [1, 2, 3])
+    ids = [5 + i % 50 for i in range(n)]
+    try:
+        th = [threading.Thread(target=shorts, args=(x,), daemon=True) for x in lanes[1:]]
+        for t in th:
+            t.start()
+        t0 = time.time()
+        feed(lanes[0], ids)
+        took = time.time() - t0
+        done.set()
+        for t in th:
+            t.join(TIMEOUT)
+    finally:
+        stack.close()
+    ev = [e for e in eng.events if e[0] == "prefill"]
+    at = [i for i, e in enumerate(ev) if e[1] == 0]
+    most = max((b - a - 1 for a, b in zip(at, at[1:])), default=0)
+    whole = eng.fake.slots[0]["seq"] == ids and all(eng.fake.slots[k]["seq"] == [1, 2, 3] * (len(eng.fake.slots[k]["seq"]) // 3) for k in (1, 2, 3))
+    ok = took < 2 and whole and len(at) == -(-n // s.chunk) and 1 <= most <= passes
+    return ok, f"{n} tokens in {len(at)} chunks, at most {most} chunks of others between two of them ({len(ev) - len(at)} in all); sequences whole {whole}"
+
+
+def until(f, most=10):
+    """Whether f() came true within `most` seconds."""
+    end = time.monotonic() + most
+    while not f():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def chunk_rule(ckpt, patch=None):
+    """2,000 tokens by the only request: one call. With another request reading its prompt that has no call waiting (its next one is
+    about to come): in chunks, so that its call is not behind all of them. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 2, ctx=16384)
+    stack, s, sizes = contextlib.ExitStack(), eng.sched, []
+    if patch:
+        patch(stack, eng)
+    try:
+        lanes = [serve_conc.Lane(k, time.time()) for k in range(2)]
+        for k, x in enumerate(lanes):
+            x.slot = k
+            s.join(x)
+            del eng.events[:]
+            arr = (ctypes.c_int * 2000)(*[5 + i % 50 for i in range(2000)])
+            s.call(x, "stbl_prefill", eng._raw.stbl_prefill, (eng.m, arr, 2000, None))
+            sizes.append([e[2] for e in eng.events if e[0] == "prefill"])
+    finally:
+        stack.close()
+    return sizes == [[2000], [512, 512, 512, 464]], f"alone {sizes[0]}, beside another request {sizes[1]}"
+
+
+def between_calls(ckpt, patch=None):
+    """A long prompt is being read; another request makes four calls a moment apart, as one that reads its prompt does: no chunk of the
+    long prompt runs between them. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 2, ctx=16384)
+    eng.fake.prefill_delay = 0.01
+    stack, s = contextlib.ExitStack(), eng.sched
+    setattr_ctx(stack, serve_conc, "GAP_S", 1.0)  # (long enough for any machine)
+    if patch:
+        patch(stack, eng)
+    lanes = [serve_conc.Lane(k, time.time()) for k in range(2)]
+    try:
+        for k, x in enumerate(lanes):
+            x.slot = k
+            s.join(x)
+        lanes[0].t_called = lanes[1].t_called = 0.0
+        arr = (ctypes.c_int * 8000)(*[5 + i % 50 for i in range(8000)])
+        t = threading.Thread(target=s.call, args=(lanes[0], "stbl_prefill", eng._raw.stbl_prefill, (eng.m, arr, 8000, None)), daemon=True)
+        t.start()
+        until(lambda: len(eng.events) >= 3)
+        for _ in range(4):
+            s.call(lanes[1], "stbl_state_size", eng._raw.stbl_state_size, (eng.m,))
+            time.sleep(0.003)
+        s.release(lanes[1])
+        t.join(TIMEOUT)
+    finally:
+        stack.close()
+    ev = [e[1] if e[0] == "call" else e[0] for e in eng.events if e[0] == "prefill" or e[1] == "stbl_state_size"]
+    at = [i for i, e in enumerate(ev) if e == "stbl_state_size"]
+    ok = len(at) == 4 and at[-1] - at[0] == 3 and eng.fake.slots[0]["seq"] == list(arr)
+    return ok, f"{at[-1] - at[0] - 3 if at else None} chunks between the four calls"
+
+
+def ends_unread(ckpt, patch=None, answered=False):
+    """A long prompt is being read; six clients send request after request that makes one call (a state saved) and ends, so that one
+    always waits: a chunk of the long prompt goes every PASSES of them. answered: they have written an answer too, their prompts all in
+    the cache. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 2, ctx=16384)
+    stack, s, at, over, no = contextlib.ExitStack(), eng.sched, [], threading.Event(), itertools.count(1)
+    if patch:
+        patch(stack, eng)
+    arr = (ctypes.c_int * 3000)(*[5 + i % 50 for i in range(3000)])
+
+    def save(m):
+        time.sleep(0.005)
+        return 0
+
+    def saves():
+        while not over.is_set():
+            x = serve_conc.Lane(next(no), time.time())
+            x.reading = not answered
+            s.join(x)
+            s.call(x, "stbl_state_save", save, (eng.m,))
+            s.release(x)
+    long = serve_conc.Lane(0, time.time())
+    long.slot = 0
+    s.join(long)
+    th = [threading.Thread(target=saves, daemon=True) for _ in range(6)]
+    lt = threading.Thread(target=s.call, daemon=True, args=(long, "stbl_prefill", eng._raw.stbl_prefill, (eng.m, arr, 3000, None)))
+    try:
+        for t in th:
+            t.start()
+        ok = until(lambda: len(eng.events) > 6)
+        n0 = len(eng.events)
+        lt.start()
+        lt.join(3)
+        at = ["L" if e[0] == "prefill" else "s" for e in list(eng.events)[n0:] if e[0] == "prefill" or e[1] == "stbl_state_save"]
+        over.set()
+        for t in [*th, lt]:
+            t.join(TIMEOUT)
+    finally:
+        over.set()
+        stack.close()
+    seq = "".join(at)
+    most = max(len(x) for x in seq[:seq.rfind("L") + 1].split("L")) if "L" in seq else len(seq)
+    return ok and seq.count("L") == 6 and most <= serve_conc.PASSES + 3, f"{seq.count('L')} of 6 chunks, at most {most} calls before one"
+
+
+def ends_answered(ckpt, patch=None):
+    return ends_unread(ckpt, patch, answered=True)
+
+
+def calls_together(ckpt, patch=None):
+    """One request decodes, a prompt is being read, and three others, one after the other, make ten calls each, a moment apart, as
+    one that reads its prompt does: no round runs between the calls of one. (ok, detail)."""
+    import serve_conc
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    eng = make_conc(ckpt, 3, model=model, ctx=16384)
+    eng.fake.step_delay, eng.fake.prefill_delay = 0.004, 0.06
+    stack, at, n, arr = contextlib.ExitStack(), [], [], (ctypes.c_int * 12000)(*[5 + i % 50 for i in range(12000)])
+    setattr_ctx(stack, serve_conc, "GAP_S", 0.2)  # (long enough for any machine, and past it between two of the three)
+    setattr_ctx(stack, serve_conc, "BRIEF_S", 0.1)
+    if patch:
+        patch(stack, eng)
+
+    def write():
+        with eng.exclusive():
+            eng.chat({"messages": [{"role": "user", "content": "write"}], "max_tokens": 4000, "temperature": 0}, "writer", at.append, True, lambda: not n or n[-1] != "end")
+
+    def read():
+        with eng.exclusive():
+            eng.switch_to(eng.session("long", True))
+            eng.lib.stbl_prefill(eng.m, arr, 12000, None)
+    th = [threading.Thread(target=write, daemon=True), threading.Thread(target=read, daemon=True)]
+    try:
+        th[0].start()
+        ok = until(lambda: len(at) > 5)
+        th[1].start()
+        for k in range(3):
+            i = len(eng.events)
+            ok = ok and until(lambda: any(e[0] == "prefill" for e in list(eng.events)[i:]))
+            with eng.exclusive():
+                eng.switch_to(eng.session(f"s{k}", True))
+                for _ in range(10):
+                    eng.lib.stbl_state_size(eng.m)
+            ev = [e[1] if e[0] == "call" else e[0] for e in list(eng.events)[i:]]
+            a = [j for j, e in enumerate(ev) if e == "stbl_state_size"][-10:]
+            n.append(sum(e in ("stbl_draft_auto", "batch") for e in ev[a[0]:a[-1]]))
+            time.sleep(0.25)
+        ok = ok and th[1].is_alive()
+        got = n[:]
+        n.append("end")
+        for t in th:
+            t.join(TIMEOUT)
+    finally:
+        stack.close()
+    return ok and max(got) <= 1, f"rounds between the ten calls of each: {got}; the prompt still being read {ok}"
+
+
+def writes_on(ckpt, patch=None):
+    """One request decodes, a long prompt is being read, and a third reads its prompt 8 tokens a call (echo with logprobs): the
+    first goes on round after round, and no more than PASSES of the third's forwards go before a chunk of the long one. (ok, detail)."""
+    import serve_conc
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    eng = make_conc(ckpt, 3, model=model, ctx=16384)
+    eng.fake.step_delay, eng.fake.prefill_delay = 0.004, 0.008
+    stack, at, passes = contextlib.ExitStack(), [], serve_conc.PASSES
+    if patch:
+        patch(stack, eng)
+    ask = lambda t, n: {"messages": [{"role": "user", "content": t}], "max_tokens": n, "temperature": 0, "stream": True}  # noqa: E731
+
+    def go(k, req, emit):
+        with eng.exclusive():
+            eng.chat(req, k, emit, True, lambda: not at or at[-1] != "end")
+
+    def echo():
+        with eng.exclusive():
+            eng.switch_to(eng.session("echo", True))
+            eng.prefill_rows([5 + i % 50 for i in range(801)], 1, lambda: True)
+    th = [threading.Thread(target=go, args=("writer", ask("write", 4000), lambda out: at.append(time.monotonic())), daemon=True),
+          threading.Thread(target=go, args=("long", ask("line of text, " * 1000, 4), None), daemon=True), threading.Thread(target=echo, daemon=True)]
+    try:
+        th[0].start()
+        ok = until(lambda: len(at) > 5)
+        th[1].start()
+        ok = ok and until(lambda: any(e[0] == "prefill" and e[2] == eng.sched.chunk for e in list(eng.events)))
+        n0, t0 = len(eng.events), time.monotonic()
+        th[2].start()
+        th[2].join(TIMEOUT)
+        t1, ev = time.monotonic(), list(eng.events)[n0:]
+        ok = ok and not th[2].is_alive()
+        rounds = [x for x in list(at) if t0 <= x <= t1]
+        at.append("end")
+        for t in th[:2]:
+            t.join(TIMEOUT)
+    finally:
+        stack.close()
+    kinds = ["e" if e[:3] == ("call", "stbl_step_n", 2) else "L" if e[0] == "prefill" else "" for e in ev]
+    seq = "".join(kinds)
+    left = seq[:seq.rindex("L") + 1] if "L" in seq else seq
+    most = max((len(x) for x in left.split("L")), default=0)
+    stop = max((b - a for a, b in zip([t0] + rounds, rounds + [t1])), default=9)
+    return ok and seq.count("e") == 100 and len(rounds) >= 100 and stop < 0.25 and "L" in seq and most <= passes, \
+        f"{seq.count('e')} forwards of the echo: {len(rounds)} rounds of the writer meanwhile, {stop:.2f} s its longest stop; at most {most} before a chunk of the long prompt"
+
+
+def whole_beside(ckpt, patch=None):
+    """A long prompt goes in one call beside a request that waits for its conversation, and beside one whose answer is written and
+    whose client reads slowly. (ok, detail)."""
+    eng = make_conc(ckpt, 2, ctx=16384)
+    stack, got, arr = contextlib.ExitStack(), {}, (ctypes.c_int * 2000)(*[5 + i % 50 for i in range(2000)])
+    if patch:
+        patch(stack, eng)
+    leave, there = threading.Event(), threading.Event()
+
+    def read(tag, sid, ready):
+        with eng.exclusive():
+            eng.switch_to(eng.session(sid, True))
+            th.start()
+            ok = until(ready)
+            time.sleep(0.05)
+            del eng.events[:]
+            eng.lib.stbl_prefill(eng.m, arr, 2000, None)
+            got[tag] = [e[2] for e in eng.events if e[0] == "prefill"] if ok else "the other request did not come"
+
+    def same():
+        with eng.exclusive():
+            eng.session("one", False)
+
+    def written():
+        with eng.exclusive():
+            eng.chat({"messages": [{"role": "user", "content": "a question"}], "max_tokens": 8, "temperature": 0}, "two", None, True, lambda: True)
+            there.set()
+            leave.wait(TIMEOUT)
+    try:
+        th = threading.Thread(target=same, daemon=True)
+        read("same conversation", "one", lambda: eng.active == 2)
+        th.join(TIMEOUT)
+        th = threading.Thread(target=written, daemon=True)
+        read("written", "three", there.is_set)
+        leave.set()
+        th.join(TIMEOUT)
+    finally:
+        leave.set()
+        stack.close()
+    return got == {"same conversation": [2000], "written": [2000]}, f"the chunks beside each: {got}"
+
+
+def slow_start(ckpt, patch=None):
+    """A short request that takes 0.2 s to prepare its prompt before its first call: the long prompt read meanwhile is in chunks, and
+    the short one's goes before its last ones. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 2, ctx=32768)
+    eng.fake.prefill_delay = 0.02
+    stack, s = contextlib.ExitStack(), eng.sched
+    if patch:
+        patch(stack, eng)
+    lanes = [serve_conc.Lane(k, time.time()) for k in range(2)]
+    arr, few = (ctypes.c_int * 15000)(*[5 + i % 50 for i in range(15000)]), (ctypes.c_int * 30)(*range(5, 35))
+    try:
+        for k, x in enumerate(lanes):
+            x.slot = k
+            s.join(x)
+        t = threading.Thread(target=s.call, args=(lanes[0], "stbl_prefill", eng._raw.stbl_prefill, (eng.m, arr, 15000, None)), daemon=True)
+        time.sleep(0.05)
+        t.start()
+        time.sleep(0.2)
+        s.call(lanes[1], "stbl_prefill", eng._raw.stbl_prefill, (eng.m, few, 30, None))
+        s.release(lanes[1])
+        t.join(TIMEOUT)
+    finally:
+        stack.close()
+    ev = [e[1] for e in eng.events if e[0] == "prefill"]
+    return 1 in ev and 3 <= ev.index(1) < len(ev) - 1, f"the short prompt after {ev.index(1) if 1 in ev else None} of the long one's {len(ev) - 1} chunks"
+
+
+def picked(ckpt, patch=None):
+    """The scheduler's choice, asked directly: an earlier request's chunk is no pass of a later one; of several passed over PASSES
+    times, the earliest goes first. (ok, detail)."""
+    import serve_conc
+    eng = make_conc(ckpt, 3, ctx=16384)
+    stack, s, passes = contextlib.ExitStack(), serve_conc.Sched.__new__(serve_conc.Sched), serve_conc.PASSES
+    s.cv, s.busy, s.round, s.last_kind, s.jobs, s.t_held = threading.Condition(), False, None, "prefill", [], None
+    if patch:
+        patch(stack, types.SimpleNamespace(sched=s))
+    try:
+        lanes = [serve_conc.Lane(k, 0.0) for k in range(3)]
+        s.lanes = set(lanes)
+        s.jobs = [serve_conc.Job(x, "stbl_prefill", None, (None, None, n, None)) for x, n in zip(lanes, (900, 800, 100))]
+        with s.cv:
+            lanes[2].passed = 0
+            first = s.pick()[1].lane.no  # the shortest, the last to come: the two before it are passed over
+            a = [x.passed for x in lanes]
+            s.jobs = s.jobs[:2]
+            s.jobs[0].off = 800  # now the earliest is the shortest
+            second = s.pick()[1].lane.no
+            b = [x.passed for x in lanes[:2]]
+            lanes[0].passed = lanes[1].passed = passes
+            s.jobs[0].off = 0
+            late = s.pick()[1].lane.no
+    finally:
+        stack.close()
+    return (first, a, second, b, late) == (2, [1, 1, 0], 0, [0, 1], 0), f"picked {first}, {second}, {late}; passed over {a}, {b}"
+
+
+def before_late(ckpt, patch=None):
+    """The scheduler's choice beside a chunk passed over PASSES times: the calls of the requests that have read some of their prompts go
+    before it, and one of no request (/v1/stbl/stats); a new request's and the next forward of a few tokens after it. (ok, detail)."""
+    import serve_conc
+    stack, s = contextlib.ExitStack(), serve_conc.Sched.__new__(serve_conc.Sched)
+    s.cv, s.busy, s.round, s.last_kind, s.t_held = threading.Condition(), False, None, "prefill", None
+    if patch:
+        patch(stack, types.SimpleNamespace(sched=s))
+    try:
+        lanes = [serve_conc.Lane(k, 0.0) for k in range(5)]
+        s.lanes, lanes[0].passed = set(lanes), serve_conc.PASSES
+        for x in (lanes[0], *lanes[2:]):
+            x.read = True
+        names = ("stbl_prefill", "stbl_state_save", "stbl_step_n", "stbl_pos", "stbl_rollback")
+        s.jobs = [serve_conc.Job(x, n, None, (None, None, 900, None)) for x, n in zip((*lanes, None), (*names, "stbl_cache_free_slots"))]
+        got = []
+        with s.cv:
+            while s.jobs:
+                kind, job = s.pick()
+                got.append(job.name[5:])
+                if kind == "prefill":
+                    s.jobs.remove(job)
+    finally:
+        stack.close()
+    return got == ["pos", "rollback", "cache_free_slots", "prefill", "state_save", "step_n"], f"in the order {got}"
+
+
+def counted(ckpt, patch=None):
+    """Requests make their calls and end, one after the other, while two long prompts wait (the scheduler's choices taken by hand): how
+    often each long one was passed over after each. A later request counts once for both, whether it read its prompt in one call, a few
+    tokens a call or not at all; an earlier one does not. (ok, detail)."""
+    import serve_conc
+    stack, s = contextlib.ExitStack(), serve_conc.Sched.__new__(serve_conc.Sched)
+    s.cv, s.busy, s.running, s.round, s.last_kind, s.t_held = threading.Condition(), False, False, None, "prefill", None
+    s.thread, s.lanes, s.jobs, got = None, set(), [], []
+    if patch:
+        patch(stack, types.SimpleNamespace(sched=s))
+    try:
+        longs = [serve_conc.Lane(k, 0.0) for k in (1, 2)]
+        s.lanes.update(longs)
+        s.jobs += [serve_conc.Job(x, "stbl_prefill", None, (None, None, 900, None)) for x in longs]
+        for no, names in ((0, ["stbl_state_save"]), (3, ["stbl_state_save"]), (4, ["stbl_pos", "stbl_prefill", "stbl_pos"]), (5, ["stbl_step_n", "stbl_rollback"])):
+            x = serve_conc.Lane(no, 0.0)
+            s.join(x)
+            for name in names:
+                t = threading.Thread(target=s.call, args=(x, name, None, (None, None, 8, None)), daemon=True)
+                t.start()
+                with s.cv:
+                    if not s.cv.wait_for(lambda: len(s.jobs) == 3, TIMEOUT):
+                        return False, f"{name} was not queued"
+                    job = s.pick()[1]
+                    if job in s.jobs:
+                        s.jobs.remove(job)
+                    s.finish(job, 0)
+                if job.lane is not x:
+                    return False, f"a long prompt's chunk before {name} of request {no}"
+                t.join(TIMEOUT)
+            s.release(x)
+            got.append([y.passed for y in longs])
+    finally:
+        stack.close()
+    return got == [[0, 0], [1, 1], [2, 2], [3, 3]], f"passed over {got}"
+
+
+def m_never_read(stack, eng):
+    import serve_conc
+    setattr_ctx(stack, serve_conc.Lane, "read", property(lambda lane: False, lambda lane, v: None))
+
+
+def m_few_unread(stack, eng):
+    """A prompt read a few tokens a call is not taken for one read."""
+    def call(lane, name, fn, args, real=eng.sched.call):
+        was = lane.read
+        r = real(lane, name, fn, args)
+        lane.read = was if name == "stbl_step_n" else lane.read
+        return r
+    setattr_ctx(stack, eng.sched, "call", call)
+
+
+def m_earlier_too(stack, eng):
+    def release(lane, real=eng.sched.release):
+        lane.no = 10 ** 6
+        real(lane)
+    setattr_ctx(stack, eng.sched, "release", release)
+
+
+def m_first_only(stack, eng):
+    def release(lane, real=eng.sched.release):
+        rest = [(j.lane, j.lane.passed) for j in eng.sched.jobs if j.name == "stbl_prefill"][1:]
+        real(lane)
+        for x, n in rest:
+            x.passed = n
+    setattr_ctx(stack, eng.sched, "release", release)
+
+
+def m_none_last(stack, eng):
+    setattr_ctx(stack, eng.sched, "before_late", lambda job, real=eng.sched.before_late: job.lane is not None and real(job))
+
+
+def m_all_count(stack, eng):
+    s = eng.sched
+    real = s.pick
+
+    def pick():
+        kind, job = real()
+        for j in s.jobs:
+            if j.lane.no > job.lane.no:
+                j.lane.passed += 1
+        return kind, job
+    setattr_ctx(stack, s, "pick", pick)
+
+
+def m_last_late(stack, eng):
+    import serve_conc
+    P = serve_conc.PASSES
+    setattr_ctx(stack, eng.sched, "next_prefill", lambda pre: max([j for j in pre if j.lane.passed >= P], key=lambda j: j.lane.no, default=None)
+                or min(pre, key=lambda j: (j.args[2] - j.off, j.lane.no)))
+
+
+def m_round_each(stack, eng):
+    import serve_conc
+    setattr_ctx(stack, serve_conc, "BRIEF_S", 0.0)
+
+
+def m_ends_free(stack, eng):
+    def release(lane, real=eng.sched.release):
+        lane.read = True
+        real(lane)
+    setattr_ctx(stack, eng.sched, "release", release)
+
+
+def m_ends_reading(stack, eng):
+    def release(lane, real=eng.sched.release):
+        lane.read = not lane.reading
+        real(lane)
+    setattr_ctx(stack, eng.sched, "release", release)
+
+
+def m_calls_first(stack, eng):
+    setattr_ctx(stack, eng.sched, "before_late", lambda job: True)
+
+
+def m_calls_last(stack, eng):
+    setattr_ctx(stack, eng.sched, "before_late", lambda job: job.name == "stbl_rollback")
+
+
+def m_held_stays(stack, eng):
+    """The time since when a round has waited is never taken anew."""
+    s = eng.sched
+
+    class Stays(type(s)):
+        t_held = property(lambda self: self.__dict__.get("held"), lambda self, v: self.__dict__.setdefault("held", v) if v else None)
+    old = type(s)
+    s.__class__ = Stays
+    stack.callback(lambda: setattr(s, "__class__", old))
+
+
+def m_frozen(stack, eng):
+    """The gap waited for with a round of another request's waiting too."""
+    s = eng.sched
+    left_of, real = s.next_call_in, s.pick
+
+    class Again(Exception):
+        pass
+
+    def wait(job):
+        left = left_of(job)
+        if left > 0:
+            s.cv.wait(left)
+            raise Again
+        return left
+
+    def pick():
+        while True:
+            with contextlib.suppress(Again):
+                return real()
+    setattr_ctx(stack, s, "next_call_in", wait)
+    setattr_ctx(stack, s, "pick", pick)
+
+
+def m_free_forwards(stack, eng):
+    """A prompt read a few tokens a call: its forwards are not counted."""
+    s = eng.sched
+    real = s.take
+
+    def take(kind, jobs):
+        if kind == "raw" and jobs.name == "stbl_rollback":
+            for j in s.jobs:
+                j.lane.passed -= j.name == "stbl_prefill"
+        return real(kind, jobs)
+    setattr_ctx(stack, s, "take", take)
+
+
+def m_any_other(stack, eng):
+    s = eng.sched
+    setattr_ctx(stack, s, "others_running", lambda lane: any(x is not lane for x in s.lanes))
+
+
+def m_just_called(stack, eng):
+    """Only a request that called the engine within GAP_S counts as reading."""
+    import serve_conc
+    s = eng.sched
+    setattr_ctx(stack, s, "others_running", lambda lane: any(x is not lane and (x.phase in ("round", "between") or any(j.lane is x for j in s.jobs)
+                                                             or x.reading and time.monotonic() - x.t_called < serve_conc.GAP_S) for x in s.lanes))
+
+
+def m_first_come(stack, eng):
+    setattr_ctx(stack, eng.sched, "next_prefill", lambda pre: pre[0])
+
+
+def m_no_limit(stack, eng):
+    import serve_conc
+    setattr_ctx(stack, serve_conc, "PASSES", 10 ** 9)
+
+
+def m_no_gap(stack, eng):
+    import serve_conc
+    setattr_ctx(stack, serve_conc, "GAP_S", 0.0)
+
+
+def m_whole_between(stack, eng):
+    s = eng.sched
+    setattr_ctx(stack, s, "others_running", lambda lane: any(x is not lane and (x.phase in ("round", "between") or any(j.lane is x for j in s.jobs))
+                                                             for x in s.lanes))
+
+
+def check_prefill_order(ckpt):
+    for name, f in (("short_first", short_first), ("long_goes_on", long_goes_on), ("chunk_rule", chunk_rule),
+                    ("between_calls", between_calls), ("calls_together", calls_together), ("ends_unread", ends_unread), ("ends_answered", ends_answered), ("writes_on", writes_on), ("whole_beside", whole_beside), ("slow_start", slow_start),
+                    ("picked", picked), ("before_late", before_late), ("counted", counted)):
+        say(f"conc.prefill_order.{name}", *f(ckpt))
+    for name, f, patch in (("the prefill that came first goes first", short_first, m_first_come),
+                           ("no limit on the chunks that go before an earlier request's", long_goes_on, m_no_limit),
+                           ("a long prompt goes on in one call while another request is between two calls", chunk_rule, m_whole_between),
+                           ("a long prompt's chunk runs between two calls of another request's prompt", between_calls, m_no_gap),
+                           ("a round between every two calls of another request's prompt", calls_together, m_round_each),
+                           ("a round's wait counted from an earlier one", calls_together, m_held_stays),
+                           ("a request that ends without a prompt read counts for nothing", ends_unread, m_ends_free),
+                           ("of those that end, the ones that wrote an answer count for nothing", ends_answered, m_ends_reading),
+                           ("others' calls before a chunk passed over PASSES times", ends_unread, m_calls_first),
+                           ("the requests that decode wait for the next call of another's prompt", writes_on, m_frozen),
+                           ("the forwards of a prompt read a few tokens a call go before a long one without limit", writes_on, m_free_forwards),
+                           ("a long prompt in chunks beside a request that needs no engine", whole_beside, m_any_other),
+                           ("a long prompt in one call beside a request that prepares its own", slow_start, m_just_called),
+                           ("the calls of a request that decodes after a chunk passed over PASSES times", before_late, m_calls_last),
+                           ("a new request's calls before it", before_late, m_calls_first),
+                           ("a call of no request after it", before_late, m_none_last),
+                           ("no request is taken to have read its prompt", counted, m_never_read),
+                           ("one that read it a few tokens a call is not", counted, m_few_unread),
+                           ("an earlier request that ends without a prompt read counts", counted, m_earlier_too),
+                           ("one that ends counts for the first of the long prompts alone", counted, m_first_only),
+                           ("an earlier request's chunk counts as a pass", picked, m_all_count),
+                           ("of those passed over, the last to come first", picked, m_last_late)):
+        ok, detail = f(ckpt, patch)
+        caught(f"conc.prefill_order.mutant: {name}", not ok, detail)
+
+
 def check_give_back(ckpt):
     """test_serve.py's rows of POSTs that hand freed memory back and those that do not, with two slots."""
     eng = make_conc(ckpt, 2)
@@ -1765,6 +2453,370 @@ def check_give_back(ckpt):
         srv.close()
     for k, v in ts.RESULTS.items():
         RESULTS[k] += v
+
+
+def holders(eng):
+    """The conversations with saved memory: a checkpoint, or a state outside the slots."""
+    with eng.slk:
+        return {sid for sid, s in eng.store.items.items() if s.ckpt is not None or s.state is not None or s.marks}
+
+
+def budget_after(ckpt, patch=None):
+    """Four conversations at once on four slots, each holding its checkpoint until it ends, with a budget of two checkpoints; no request
+    after them. Then a budget of one byte: a short request ends while a long one runs; at the end of each its own checkpoint stays."""
+    import serve
+    keep_log, logs = serve.log, []
+    serve.log = lambda m: logs.append(m)
+    eng = make_conc(ckpt, 4)
+    eng.fake.step_delay = 0.01
+    srv = Server(eng)
+    ask = lambda sid, n: http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"question {sid}"}],  # noqa: E731
+                                                                 "max_tokens": n, "min_tokens": n, "conversation_id": sid})[0]
+
+    def until(f):
+        end = time.monotonic() + TIMEOUT
+        while not f() and time.monotonic() < end:
+            time.sleep(0.005)
+        return f()
+    try:
+        ask("one", 4)
+        until(lambda: not eng.active)
+        size = eng.store.stored_bytes()
+        eng.store.budget = 2 * size
+        with contextlib.ExitStack() as stack:
+            if patch:
+                patch(stack, eng)
+            most, codes = [0], []
+            T = [threading.Thread(target=lambda k=k: codes.append(ask(f"c{k}", 60))) for k in range(4)]
+            for t in T:
+                t.start()
+            until(lambda: most.append(eng.store.stored_bytes()) or eng.active == 4)
+            for t in T:
+                while t.is_alive():
+                    most.append(eng.store.stored_bytes())
+                    t.join(0.005)
+            idle = until(lambda: not eng.active)
+            left = eng.store.stored_bytes()
+            codes.append(ask("next", 4))
+            idle = idle and until(lambda: not eng.active)
+            eng.store.budget = 1
+            t = threading.Thread(target=lambda: codes.append(ask("long", 150)))
+            t.start()
+            until(lambda: getattr(eng.store.items.get("long"), "ckpt", None) is not None)
+            codes.append(ask("short", 4))
+            until(lambda: eng.active == 1)
+            held = t.is_alive() and holders(eng) == {"long", "short"}
+            t.join(TIMEOUT)
+            held = held and until(lambda: not eng.active) and holders(eng) == {"long"}
+    finally:
+        srv.close()
+        serve.log = keep_log
+    return {"codes": codes, "size": size, "most": max(most), "left": left, "idle": idle, "held": held, "said": [x for x in logs if "past the budget" in x]}
+
+
+def budget_small(ckpt, sids, patch=None):
+    """A budget below one checkpoint: the conversations of sids asked in that order, one request at a time, each on from its last answer.
+    alone: after each answer no other conversation has a checkpoint or a saved state; whole: that one has its checkpoint."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    srv, said = Server(eng), {}
+    r = {"codes": [], "hows": [], "alone": [], "whole": []}
+    try:
+        with contextlib.ExitStack() as stack:
+            if patch:
+                patch(stack, eng)
+            for sid in sids:
+                msgs = said.setdefault(sid, [])
+                msgs.append({"role": "user", "content": "and then?" if msgs else f"question {sid}: " + "a long story " * 8})
+                code, b = http(srv.port, "/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "min_tokens": 8, "conversation_id": sid})
+                j = json.loads(b)
+                msgs.append(j["choices"][0]["message"])
+                end = time.monotonic() + TIMEOUT
+                while eng.active and time.monotonic() < end:
+                    time.sleep(0.002)
+                r["codes"].append(code)
+                r["hows"].append((j["stbl"]["how"], j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"]))
+                r["alone"].append(holders(eng) <= {sid})
+                r["whole"].append(getattr(eng.store.items.get(sid), "ckpt", None) is not None)
+    finally:
+        srv.close()
+    return r
+
+
+def budget_idle(ckpt, event):
+    """A budget below one checkpoint, conversation a answered and idle; then event(post), post(path, body) -> the status. The words read
+    of a's next prompt, and all of them."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    srv = Server(eng)
+
+    def post(path, body):
+        code, b = http(srv.port, path, body)
+        end = time.monotonic() + TIMEOUT
+        while eng.active and time.monotonic() < end:
+            time.sleep(0.002)
+        return code, json.loads(b)
+    msgs = [{"role": "user", "content": "question a: " + "a long story " * 30}]
+    ask = lambda: post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8, "min_tokens": 8, "conversation_id": "a"})[1]  # noqa: E731
+    try:
+        msgs += [ask()["choices"][0]["message"], {"role": "user", "content": "and then?"}]
+        code = event(lambda path, body: post(path, body)[0])
+        j = ask()
+        return code, j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"], j["usage"]["prompt_tokens"]
+    finally:
+        srv.close()
+
+
+def budget_memory(ckpt):
+    """Five conversations in turn on four slots, a budget of one and a half checkpoints: (the budget, the saved bytes reported, the bytes
+    of the saved states still alive)."""
+    import gc
+    import weakref
+    eng, live = make_conc(ckpt, 4), []
+    real = eng.save_state
+
+    def save(sess=None):
+        b = real(sess)
+        live.append((weakref.ref(b), b.nbytes))
+        return b
+    eng.save_state = save
+    srv = Server(eng)
+    try:
+        for sid in "abcde":
+            http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": f"question {sid}"}], "max_tokens": 8, "conversation_id": sid})
+            end = time.monotonic() + TIMEOUT
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+            if sid == "a":
+                eng.store.budget = int(eng.store.stored_bytes() * 1.5)
+        gc.collect()
+        return eng.store.budget, eng.store.stored_bytes(), sum(n for b, n in live if b() is not None)
+    finally:
+        srv.close()
+
+
+def budget_new(ckpt):
+    """A trim of everything no request holds, from another thread, between a new conversation's start and its slot: whether the store has
+    the conversation once it is answered."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = -1
+    real = eng.switch_to
+
+    def switch_to(sess, at_checkpoint=False):
+        t = threading.Thread(target=eng.trim)
+        t.start()
+        t.join(TIMEOUT)
+        return real(sess, at_checkpoint)
+    eng.switch_to = switch_to
+    srv = Server(eng)
+    try:
+        code, _ = http(srv.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8, "conversation_id": "n"})
+        return code, "n" in eng.store.items
+    finally:
+        srv.close()
+
+
+def budget_pair(ckpt, rounds=4):
+    """A budget below one checkpoint, two conversations asked at the same time, round after round: [(words read, words of the prompt)]
+    from the second round on."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    eng.fake.step_delay = 0.005
+    srv, said, rows = Server(eng), {"a": [], "b": []}, []
+    try:
+        for k in range(rounds):
+            gate = threading.Barrier(2)
+
+            def one(sid, n):
+                m = said[sid]
+                m.append({"role": "user", "content": "and then?" if m else f"question {sid}: " + "a long story " * 30})
+                gate.wait()
+                j = json.loads(http(srv.port, "/v1/chat/completions", {"messages": m, "max_tokens": n, "min_tokens": n, "conversation_id": sid})[1])
+                m.append(j["choices"][0]["message"])
+                if k:
+                    rows.append((j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"], j["usage"]["prompt_tokens"]))
+            T = [threading.Thread(target=one, args=x) for x in (("a", 40), ("b", 50))]
+            for t in T:
+                t.start()
+            for t in T:
+                t.join(TIMEOUT)
+            end = time.monotonic() + TIMEOUT
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+    finally:
+        srv.close()
+    return rows
+
+
+def budget_from_checkpoint(ckpt, patch=None, rounds=4):
+    """A budget below one checkpoint and a history without the thoughts, so that a next prompt goes on from the checkpoint alone: two long
+    conversations a and b, b asked while a runs and answered last, round after round. The prompts read again from their start, the first
+    round apart: one of the two each round (the budget holds no two checkpoints)."""
+    eng = make_conc(ckpt, 2)
+    eng.store.budget = 1
+    eng.fake.step_delay = 0.005
+    srv, said, again = Server(eng), {"a": [], "b": []}, []
+
+    def one(sid, n, k):
+        m = said[sid]
+        m.append({"role": "user", "content": "and then?" if m else f"question {sid}: " + "a long story " * 30})
+        j = json.loads(http(srv.port, "/v1/chat/completions", {"messages": m, "max_tokens": n, "min_tokens": n, "conversation_id": sid,
+                                                               "thinking_mode": "thinking"})[1])
+        m.append({"role": "assistant", "content": "an answer"})
+        if k and j["usage"]["prompt_tokens"] - j["stbl"]["cached_tokens"] > j["usage"]["prompt_tokens"] / 2:
+            again.append(f"{sid}{k}")
+    stack = contextlib.ExitStack()
+    if patch:
+        patch(stack, eng)
+    try:
+        for k in range(rounds):
+            T = [threading.Thread(target=one, args=(sid, n, k)) for sid, n in (("a", 60), ("b", 120))]  # b: answered last
+            T[0].start()
+            end = time.monotonic() + TIMEOUT
+            while not (eng.active and getattr(eng.store.items.get("a"), "lane", None) is not None) and time.monotonic() < end:
+                time.sleep(0.001)
+            time.sleep(0.05)  # (a decodes)
+            T[1].start()
+            for t in T:
+                t.join(TIMEOUT)
+            while eng.active and time.monotonic() < end:
+                time.sleep(0.002)
+    finally:
+        stack.close()
+        srv.close()
+    return again
+
+
+def budget_cut_in(ckpt, leaves=False, patch=None):
+    """A budget of one byte, an idle conversation; a long prompt is being read when a short one cuts in and ends: the idle one's checkpoint
+    goes, the short one's own stays, the long one reads on. Then the long one ends (leaves: its client goes while it is read): no saved
+    memory but its own; every conversation is still there, the short one in its slot. (ok, detail)."""
+    import serve
+    import serve_conc
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token
+    ask = lambda t: {"messages": [{"role": "user", "content": t}], "max_tokens": 8, "temperature": 0, "stream": True}  # noqa: E731
+    long = ask(" ".join(f"line {i}: the keeper logs the weather at dawn." for i in range(200)))
+    keep_log, serve.log, stack = serve.log, lambda m: None, contextlib.ExitStack()
+    try:
+        alone = ts.make_engine(ckpt, model=model, ctx=16384).chat(long, "long", None, True, lambda: True)[0]
+        eng = make_conc(ckpt, 3, model=model, ctx=16384)
+        if patch:
+            patch(stack, eng)
+        eng.store.budget, eng.fake.prefill_delay = 1, 0.03
+        if leaves:  # the long prompt in pieces: its client is asked for between them
+            eng.fake.leaf_every, eng.chunk_s = 2, 1e-9
+        gone, got, st = threading.Event(), {}, {}
+
+        def go(k, req):
+            try:
+                with eng.exclusive():
+                    got[k], st[k] = eng.chat(req, k, None, True, lambda: k != "long" or not gone.is_set())
+            except Exception as e:  # noqa: BLE001
+                got[k] = repr(e)
+        go("idle", ask("the first question"))
+        before, other = holders(eng), serve_conc.Lane(99, time.time())
+        other.reading, other.phase = False, "between"
+        eng.sched.join(other)  # another request decodes: the long prompt goes in chunks
+        t = threading.Thread(target=go, args=("long", long), daemon=True)
+        t.start()
+        end = time.time() + 10
+        while sum(e[0] == "prefill" and e[2] == eng.sched.chunk for e in list(eng.events)) < 3 and time.time() < end:
+            time.sleep(0.001)
+        go("short", ask("a question"))
+        reading, middle = "long" not in got and eng.lane() is None and eng.active == 1, holders(eng)
+        if leaves:
+            gone.set()
+        t.join(TIMEOUT)
+        after, there, dropped = holders(eng), set(eng.store.items), eng.counters["dropped"]
+        left = [s.sid for s in eng.store.items.values() if getattr(s, "lane", None) is not None] + list(eng.sid_owner)
+        slot = getattr(eng.store.items.get("short"), "slot", None)
+    finally:
+        stack.close()
+        serve.log = keep_log
+    own = set() if leaves else {"long"}  # (one that leaves while it is read has no checkpoint yet)
+    whole = "prefill_stopped" in st.get("long", {}) if leaves else got.get("long") == alone
+    ok = (before == {"idle"} and reading and middle == {"short"} and after == own and there == {"idle", "long", "short"} and dropped == 0
+          and not left and slot is not None and whole)
+    return ok, (f"saved memory of {before}, after the short one {middle} (the long one still read: {reading}), at the end {after}; conversations "
+                f"{sorted(there)}, dropped {dropped}, still held {left}; {'stopped while read' if leaves else 'the long answer as alone'}: {whole}")
+
+
+def budget_kept(ckpt, in_slot):
+    """What a trim leaves of the conversation answered last, three message checkpoints and a checkpoint of 100 bytes each, the least recently
+    used of two: (its message checkpoints, whether it has its checkpoint) with a budget of 450 bytes, then of one."""
+    import serve
+    eng, r = make_conc(ckpt, 2), []
+    for sid in "ab":
+        s = eng.store.put(serve.Session(sid))
+        s.slot, s.ckpt, s.ckpt_ids = None, np.zeros(100, np.uint8), array("i", [1])
+    a = eng.store.items["a"]
+    a.marks = [(array("i", [k]), np.zeros(100, np.uint8), []) for k in range(3)]
+    a.slot, eng.answered_sid = 0 if in_slot else None, "a"
+    for eng.store.budget in (450, 1):
+        eng.trim()
+        r.append((len(a.marks), eng.store.items.get("a") is a and a.ckpt is not None))
+    return r
+
+
+def check_budget_after(ckpt):
+    ok = lambda r: r["codes"] == [200] * 7 and r["idle"] and r["most"] > 2 * r["size"] and 0 < r["left"] <= 2 * r["size"] and r["held"]  # noqa: E731
+    r = budget_after(ckpt)
+    say("conc.budget_after_the_last_request", ok(r) and not r["said"], str(r))
+
+    def off(fn):  # eng.trim replaced where no request is asking: at a request's end
+        def patch(stack, eng):
+            real = eng.trim
+            setattr_ctx(stack, eng, "trim", lambda keep=None: real(keep) if eng.lane() is not None else fn())
+        return patch
+
+    def broken():
+        raise RuntimeError("the trim failed")
+    r = budget_after(ckpt, off(broken))
+    say("conc.budget_trim_fails", r["codes"] == [200] * 7 and r["idle"] and len(r["said"]) >= 7, f"every slot given back, said {len(r['said'])} times")
+    r = budget_after(ckpt, off(lambda: None))
+    caught("conc.mutant: nothing dropped at a request's end", not ok(r), str(r))
+
+    def none_kept(stack, eng):
+        real = eng.store.trim
+        setattr_ctx(stack, eng.store, "trim", lambda keep: real(None))
+    for name, sids in (("one_long_conversation", "aaa"), ("two_long_conversations", "abab")):
+        fine = lambda r: r["codes"] == [200] * len(sids) and all(r["alone"]) and all(r["whole"])  # noqa: E731
+        r = budget_small(ckpt, sids)
+        say(f"conc.budget_{name}", fine(r) and (sids != "aaa" or all(h == "resumed" and n < 60 for h, n in r["hows"][1:])), str(r))
+        r = budget_small(ckpt, sids, none_kept)
+        caught(f"conc.mutant: {name}: the conversation just answered is dropped", not fine(r), str(r))
+
+    user = lambda text: [{"role": "user", "content": text}]  # noqa: E731
+    image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+    chat = "/v1/chat/completions"
+    for name, want, path, body in (("bad_parameter", 400, chat, {"messages": user("x"), "temperature": -1}),
+                                   ("prompt_too_long", 400, chat, {"messages": user("word " * 9000)}),
+                                   ("its_own_bad_request", 400, chat, {"messages": image, "conversation_id": "a"}),
+                                   ("drop_of_no_conversation", None, "/v1/stbl/drop", {"conversation_id": "zz"})):
+        code, read, n = budget_idle(ckpt, lambda post: post(path, body))  # noqa: B023
+        say(f"conc.budget_idle_conversation_after_{name}", (code == want or want is None and code < 500) and read < n / 2, f"{code}; read {read} of {n}")
+    budget, told, real = budget_memory(ckpt)
+    say("conc.budget_is_of_the_memory_held", 0 < told <= budget and real == told, f"budget {budget}, reported {told}, held {real}")
+    r = budget_kept(ckpt, True)
+    say("conc.budget_answered_last_loses_the_earliest_first", r == [(2, True), (0, True)], str(r))
+    r = budget_kept(ckpt, False)
+    say("conc.budget_answered_last_out_of_its_slot", r[1] == (0, False), str(r))
+    r = budget_new(ckpt)
+    say("conc.budget_new_conversation_not_dropped", r == (200, True), str(r))
+    rows = budget_pair(ckpt)
+    say("conc.budget_two_long_conversations_at_once", len(rows) == 6 and all(a < b / 2 for a, b in rows), str(rows))
+    again = budget_from_checkpoint(ckpt)
+    say("conc.budget_two_conversations_from_their_checkpoints", len(again) <= 3, f"read again from the start: {again}")
+
+    def own_only(stack, eng):  # a trim that names no session keeps none
+        setattr_ctx(stack, eng, "trim", lambda keep=None: eng.store.trim(keep))
+    again = budget_from_checkpoint(ckpt, own_only)
+    caught("conc.mutant: a new request drops the checkpoint of the conversation answered last", len(again) > 3, f"read again from the start: {again}")
+    say("conc.budget_short_prompt_cuts_in", *budget_cut_in(ckpt))
+    say("conc.budget_long_prompt_left", *budget_cut_in(ckpt, leaves=True))
+    ok, detail = budget_cut_in(ckpt, patch=off(lambda: None))
+    caught("conc.mutant: nothing dropped when a short prompt that cut in ends", not ok, detail)
 
 
 def main():
@@ -1782,8 +2834,12 @@ def main():
         check_disconnect(a.ckpt)
     if a.only in ("", "give_back"):
         check_give_back(a.ckpt)
+    if a.only in ("", "prefill_order"):
+        check_prefill_order(a.ckpt)
     if a.only in ("", "time_parts"):
         check_time_parts(a.ckpt)
+    if a.only in ("", "budget"):
+        check_budget_after(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
     if a.only in ("", "nodraft"):

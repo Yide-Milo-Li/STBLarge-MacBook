@@ -1,6 +1,6 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
-  stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think[=LEVEL]]
+  stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--thinking[=LEVEL]]
                  [--hidethinking] [--verbose] [--format json] [--kv-policy resident|tiered|auto]
   stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [--kv-policy resident|tiered|auto] [other serve.py options]
   stblarge list
@@ -24,7 +24,7 @@ was installed and how large (image_deps.py); offline or when they cannot be inst
 install it, and text works as before.
 Metal requires both F11 stores and stops if it cannot prepare them. On CUDA, copies that are not read this time
 (too little free space or a directory that cannot be written to make them, a stale copy,
-another stblarge making them, a switch set to 0) leave the model running from its checkpoint's own weights, more slowly, and a
+another stblarge making them, STBL_CONVERT=0) leave the model running from its checkpoint's own weights, more slowly, and a
 notice at each start says so, each reason with what lets it read them (slow_reasons). `run` with a prompt answers it and exits;
 without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
 (and MODEL's files) for what the engine needs and changes nothing (doctor.py). `convert` makes the copies ahead of time.
@@ -852,7 +852,7 @@ def serve(argv):
     backends.add_args(ap)
     # Consume budget values before they can be mistaken for MODEL. serve.py validates the original strings.
     budget = [ap.add_argument(flag, action="append") for flag in
-              ("--reserve", "--mode", "--headroom", "--cache-max-gib", "--ctx", "--session-budget-gib", "--session-disk-gib")]
+              ("--reserve", "--headroom", "--cache-max-gib", "--ctx", "--session-budget-gib", "--session-disk-gib")]
     a, rest = ap.parse_known_args(argv)
     for option in budget:
         for value in getattr(a, option.dest) or ():
@@ -883,19 +883,19 @@ def serve(argv):
     srv.main(prepare=Prepare(a))
 
 
-CONVERTERS = {  # the derived expert stores (core/derived_store.cu): converter, directory suffix, switch, what it holds
-    "f12": ("f12conv", ".f12", "STBL_F12", "The f12 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp)"),
-    "f11": ("f12conv", ".f11", "STBL_F11", "The F11 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp --format f11)"),
-    "ent": ("entconv", ".ent", "STBL_ENT", "The entropy-coded form of a checkpoint's FP8 routed experts (stbl/entconv.cpp)"),
+CONVERTERS = {  # the derived expert stores (core/derived_store.cu): converter, directory suffix, what it holds
+    "f12": ("f12conv", ".f12", "The f12 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp)"),
+    "f11": ("f12conv", ".f11", "The F11 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp --format f11)"),
+    "ent": ("entconv", ".ent", "The entropy-coded form of a checkpoint's FP8 routed experts (stbl/entconv.cpp)"),
 }
 
 
 def convert(kind, argv):
-    exe_name, ext, sw, what = CONVERTERS[kind]
+    exe_name, ext, what = CONVERTERS[kind]
     prog = f"stblarge {kind}-convert"
-    ap = argparse.ArgumentParser(prog=prog, description=f"{what} ({sw}), in a directory beside it by default.")
+    ap = argparse.ArgumentParser(prog=prog, description=f"{what}, in a directory beside it by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
-    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, what {sw}=1 reads and a load without {sw} looks for, on the recipes that default to it)")
+    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, where a load looks for it, on the models that read this copy, unless STBL_CONVERT=0)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)
@@ -924,11 +924,11 @@ def convert(kind, argv):
 
 
 def entx_convert(argv):
-    ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The x64 layout of a checkpoint's STBL_ENT directory "
-                                 "(stbl/entxconv.cpp), which STBL_GDEC and STBL_GDEC_P7 read; in a directory beside it by default.")
+    ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The entropy-coded copy of a checkpoint's FP8 routed experts "
+                                 "in the layout the GPU decodes (stbl/entxconv.cpp), from ent-convert's output; in a directory beside the checkpoint by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
-    ap.add_argument("--src", help="the STBL_ENT directory it converts (default: the checkpoint directory + .ent, ent-convert's)")
-    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, what a GLM-5.3-Flash load without STBL_ENT looks for first)")
+    ap.add_argument("--src", help="the copy it converts (default: the checkpoint directory + .ent, ent-convert's)")
+    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, where a GLM-5.3-Flash load looks first)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)
@@ -961,7 +961,7 @@ def prepare_metal(a, sub, tools=None):
 def chat(argv):
     import run
     import chat_cli
-    level = None  # --think=LEVEL / --thinking=LEVEL (a bare --think is on): taken out first, so a prompt after --think stays one
+    level = None  # --thinking=LEVEL (a bare --thinking is on; --think, the earlier name, too): taken out first, so a prompt after it stays one
     for x in list(argv):
         m = re.fullmatch(r"--think(?:ing)?=(.*)", x)
         if m:
@@ -974,14 +974,13 @@ def chat(argv):
     ap.add_argument("--revision")
     ap.add_argument("-p", "--prompt", help="one prompt, as given (stdin is not read)")
     ap.add_argument("-n", "--max-tokens", type=int, default=4096, help="tokens per answer at most")
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=run.reserve_arg, metavar="GIB",
-                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    ap.add_argument("--reserve", type=run.reserve_arg, metavar="GIB",
+                    help="GiB of memory left to other programs beyond the engine's own headroom (default STBL_GLOBAL_RESERVE_GIB, else 0: the largest expert cache)")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--system", default="", help="system prompt")
-    ap.add_argument("--thinking", "--think", action="store_true", help="thinking mode (--think=LEVEL: an effort the model takes, e.g. "
-                    "low; --think=off: none); the reasoning shows in grey")
+    ap.add_argument("--thinking", action="store_true", help="thinking mode (--thinking=LEVEL: an effort the model takes, e.g. "
+                    "low; --thinking=off: none); the reasoning shows in grey")
+    ap.add_argument("--think", dest="thinking", action="store_true", help=argparse.SUPPRESS)  # the earlier name
     ap.add_argument("--hidethinking", action="store_true", help="do not show the reasoning")
     ap.add_argument("--verbose", action="store_true", help="after each answer: time to the first token, prefill and generation "
                     "speeds, tokens per verify forward, and the setup time the speeds do not count: tokenizing the prompt, finding "
@@ -1000,14 +999,14 @@ def chat(argv):
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
     if think is None:
-        ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
+        ap.error(f"--thinking={level}: on, off or an effort the model's chat format takes (e.g. low)")
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
     a.lib = backends.choose(a.lib, a.backend, a.model)
     slots = backends.metal_expert_slots(a)
     backends.apply_kv_policy(a.lib, a.kv_policy, a.backend)
     engine = run.check_lib(a.lib, a.backend)  # before a download or a conversion
-    entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, experts=slots)
+    entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, ctx=a.ctx, experts=slots)
     backends.refuse_features(a.lib, a.backend, backends.given_features(images=a.image))
     a.no_images = backends.no_images(a.lib, a.backend)
     import serve as srv
@@ -1027,7 +1026,7 @@ def chat(argv):
         try:
             model_registry.Format(srv.CKPT).encode([{"role": "user", "content": "x"}], think)
         except ValueError as e:
-            ap.error(f"--think={level}: {e}")
+            ap.error(f"--thinking={level}: {e}")
     pics = chat_cli.Pictures(srv.CKPT, a.no_images)
     if a.image:  # before the load
         try:
@@ -1043,7 +1042,7 @@ def chat(argv):
             say(chat_cli.pip_hint(e))
             sys.exit(1)
     srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
-    run.apply_reserve(a.reserve, a.mode, a.ctx)
+    run.apply_reserve(a.reserve, a.ctx)
     has_images = bool(a.image or (prompt is not None and isinstance(a.content, list)))
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5" if has_images else "2")
@@ -1175,7 +1174,10 @@ def _switches(step):
 
 
 def _elsewhere(step):
-    """The switches of the step set in this environment to something other than "1" (the copy beside the checkpoint)."""
+    """The switches of the step set in this environment to something other than "1" (the copy beside the checkpoint);
+    STBL_CONVERT when it turned all of them off (switches.py)."""
+    if _switches(step) and os.environ.get("STBL_CONVERT") == "0":
+        return [("STBL_CONVERT", "0")]
     return [(v, os.environ[v]) for v in _switches(step) if os.environ.get(v) and os.environ[v] != "1"]
 
 
@@ -1395,7 +1397,9 @@ def switch_off(steps):
 
 
 def _off(step):
-    """The step's switches set to 0 here (the copy turned off)."""
+    """The step's switches set to 0 here (the copy turned off); STBL_CONVERT when that turned all of them off (switches.py)."""
+    if _switches(step) and os.environ.get("STBL_CONVERT") == "0":
+        return ["STBL_CONVERT"]
     return [v for v in _switches(step) if os.environ.get(v) == "0"]
 
 
@@ -1570,9 +1574,12 @@ def convert_model(argv):
 
 def setup(cmd):
     """Before a command fetches or opens anything, and before any thread: downloads without Hugging Face's xet transfer unless
-    HF_HUB_DISABLE_XET is set (huggingface_hub reads it when it is imported), and, for a command that opens the engine library,
-    the process kept out of swap (run.noswap) and the locked-memory soft limit raised to the hard one (run.raise_memlock)."""
+    HF_HUB_DISABLE_XET is set (huggingface_hub reads it when it is imported), the engine's switches under the names it reads
+    (switches.py), and, for a command that opens the engine library, the process kept out of swap (run.noswap) and the locked-memory
+    soft limit raised to the hard one (run.raise_memlock)."""
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    import switches
+    switches.apply()
     if cmd not in ("list", "doctor"):  # doctor reports the limits as they are
         import run
         run.noswap()
@@ -1586,7 +1593,7 @@ def main():
             "ent-convert": lambda a: convert("ent", a), "entx-convert": entx_convert}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         if len(sys.argv) > 1 and sys.argv[1] not in ("-h", "--help"):
-            print(f"stblarge: no command {sys.argv[1]!r}: the commands are run, serve, list and convert", file=sys.stderr)
+            print(f"stblarge: no command {sys.argv[1]!r}: the commands are {', '.join(cmds)}", file=sys.stderr)
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
     setup(sys.argv[1])

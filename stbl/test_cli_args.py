@@ -2,6 +2,8 @@
 inline code, a prompt after options (`stblarge run MODEL -n 40 hi`, which some 3.12 releases' argparse.parse_args refuse), and
 the model before or after options in run, serve and convert, parsed only: no download, no load. usage: test_cli_args.py"""
 import argparse
+import contextlib
+import io
 import os
 import re
 import shlex
@@ -84,26 +86,78 @@ def run_checks():
     forms = {("run", "M", "-n", "40", "--state-dir", "/x", "hi"): ("M", ["hi"]),
              ("run", "-n", "40", "M", "hi", "there"): ("M", ["hi", "there"]),
              ("run", "M", "hi", "-n", "40"): ("M", ["hi"]),
-             ("run", "M", "--think", "hi"): ("M", ["hi"])}
+             ("run", "M", "--thinking", "hi"): ("M", ["hi"]), ("run", "M", "--think", "hi"): ("M", ["hi"])}
     got = {f: parsed(list(f)) for f in forms}
     check("run: the prompt after options", all(isinstance(g, argparse.Namespace) and (g.model, g.words) == forms[f] for f, g in got.items()),
           f"{ {' '.join(f): (g.model, g.words) if isinstance(g, argparse.Namespace) else g for f, g in got.items()} }")
+    on = {x: getattr(parsed(["run", "M", *x, "hi"]), "thinking", None) for x in ((), ("--thinking",), ("--think",))}
+    check("run: --thinking, and --think as before", on == {(): False, ("--thinking",): True, ("--think",): True}, f"{on}")
     models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "M", "--revision", "r"): "M",
               ("serve", "--kv-policy", "auto", "--reserve", "4", "M"): "M", ("serve", "--kv-policy=tiered"): None,
               ("run", "--kv-policy", "resident", "M", "-p", "q"): "M",
               ("serve", "--experts", "512", "--reserve", "4", "M"): "M", ("serve", "--reserve", "4", "--ctx", "32768"): None,
-              ("serve", "--mode", "agent", "--headroom", "6", "--cache-max-gib", "20", "M"): "M",
+              ("serve", "--headroom", "6", "--cache-max-gib", "20", "M"): "M",
               ("serve", "--session-budget-gib", "2", "--session-disk-gib", "3", "M"): "M",
               ("convert", "--revision", "r", "M"): "M", ("convert", "M", "--revision", "r"): "M", ("run", "-n", "4", "M", "-p", "q"): "M"}
     gm = {f: parsed(list(f)) for f in models}
     check("every command: the model before or after options", all(isinstance(g, argparse.Namespace) and g.model == models[f] for f, g in gm.items()),
           f"{ {' '.join(f): getattr(g, 'model', g) for f, g in gm.items()} }")
+    # an option no command has is refused, not taken for a longer one that begins like it (--model)
+    import run
+    import serve
+    for name, main, argv in (("run", cli.main, ["run", "M", "--mod", "x", "-p", "q"]), ("run.py", run.main, ["o.npz", "--prompt", "q", "--mod", "x"]),
+                             ("serve.py", serve.main, ["--mod", "x"])):
+        err, keep_argv, r = io.StringIO(), sys.argv, None
+        sys.argv = [name, *argv]
+        try:
+            with contextlib.redirect_stderr(err):
+                main()
+        except SystemExit as e:
+            r = e.code
+        finally:
+            sys.argv = keep_argv
+        check(f"{name} {' '.join(argv)}: refused", r == 2 and "unrecognized arguments: --mod" in err.getvalue(), f"{r}; {err.getvalue().splitlines()[-1:]}")
     gl = parsed(["list"])
     check("list parses", isinstance(gl, argparse.Namespace), f"{gl}")
     return got
 
 
+def reserve_checks():
+    """The headroom --reserve gives the engine (STBL_CACHE_HEADROOM_GIB; None: not set, the engine's own default), by command
+    default (run: 0; serve: 15 GiB left free in all) and with values, to the digit."""
+    import run
+    H = "STBL_CACHE_HEADROOM_GIB"
+    keep = os.environ.pop(H, None)
+    G, keep_g = "STBL_GLOBAL_RESERVE_GIB", os.environ.pop("STBL_GLOBAL_RESERVE_GIB", None)
+    want = [((None, 4096), {}, None, None), ((None, 32768), {}, None, None), ((0.0, 65536), {"free": 15}, None, None),
+            ((None, 65536), {"free": 15}, None, "15.0"), ((None, 8192), {"free": 15}, None, "15.0"),
+            ((None, 262144), {"free": 15}, None, "15.0"), ((None, 1048576), {"free": 15}, None, "15.0"),
+            ((None, 65536), {"free": 15}, "7", "7"), ((2.0, 65536), {"free": 15}, None, "6.25"), ((2.0, 32768), {}, "7", "9.0")]
+    bad = []
+    for args, kw, had, exp in want:
+        os.environ.pop(H, None)
+        if had is not None:
+            os.environ[H] = had
+        run.apply_reserve(*args, **kw)
+        if os.environ.get(H) != exp:
+            bad.append((args, kw, had, os.environ.get(H), exp))
+
+    def head(reserve, ctx, env=None, had=None, **kw):
+        for k, v in ((H, had), (G, env)):
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        run.apply_reserve(reserve, ctx, **kw)
+        return os.environ.get(H)
+    pairs = [(g, ctx, had, kw) for g in ("10", "0", "2.5") for ctx in (32768, 65536) for had in (None, "7") for kw in ({}, {"free": 15})]
+    odd = [p for p in pairs if head(None, p[1], p[0], p[2], **p[3]) != head(float(p[0]), p[1], None, p[2], **p[3])]
+    check("STBL_GLOBAL_RESERVE_GIB=N: the same headroom as --reserve N", not odd and head(None, 32768, "10") == "14.125", f"{len(pairs)} cases; other: {odd}")
+    check("--reserve given: it counts, not STBL_GLOBAL_RESERVE_GIB", head(3.0, 32768, "10") == head(3.0, 32768) == "7.125", head(3.0, 32768, "10"))
+    for k, v in ((H, keep), (G, keep_g)):
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    check("--reserve: the engine's headroom by default and by value", not bad, f"{len(want)} cases; wrong: {bad}")
+
+
 got = run_checks()
+reserve_checks()
 keep = argparse.ArgumentParser.parse_intermixed_args
 argparse.ArgumentParser.parse_intermixed_args = argparse.ArgumentParser.parse_args  # counter-example: the plain parse
 try:

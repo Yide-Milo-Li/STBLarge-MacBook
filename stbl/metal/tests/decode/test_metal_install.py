@@ -209,14 +209,13 @@ class MetalInstall(unittest.TestCase):
         lib.stbl_open.side_effect = Reached
         del lib.stbl_metal_open_with_limits
         with patch.object(backends, "shader_error", return_value=None), patch.object(run.ctypes, "CDLL", return_value=lib):
-            limits = [["--reserve", "4"], ["--mode", "agent"]]
+            limits = [["--reserve", "4"]]
             with patch.object(run, "CKPT", str(self.ckpt)):
                 for model in ([], [str(self.ckpt)]):
                     with self.subTest(model=model), patch.object(sys, "argv", []), self.assertRaisesRegex(SystemExit, "lacks stbl_metal_open_with_limits"):
                         cli.serve(["--experts", "0", "--reserve", "4", *model])
             # Forward every occurrence for validation, even when the last value is valid.
             self.assertEqual(client("serve", "--reserve", "1e-325", "--reserve", "0"), "2")
-            self.assertEqual(client("serve", "--reserve", "4", "--mode", "turbo"), "2")
             for name, options in (("run", limits), ("run.py", limits), ("bench_suite.py", []),
                                   ("serve", [*limits, ["--headroom", "0"], ["--cache-max-gib", "20"]])):
                 for args in options:
@@ -228,7 +227,7 @@ class MetalInstall(unittest.TestCase):
                     with self.subTest(client=name, variable=variable), patch.dict(os.environ, {variable: "broken"}):
                         self.assertIn(variable + " must be", client(name, "--reserve", "2") if options else client(name))
                 # The clients' own defaults are no limit of the user's, nor are the options that ask for none.
-                for args in ([], ["--reserve", "0"], ["--mode", "turbo"]) if options else ([],):
+                for args in ([], ["--reserve", "0"]) if options else ([],):
                     with self.subTest(client=name, args=args):
                         self.assertIsInstance(client(name, *args), dict)
             features = [("run", ["--image", "picture.png"], "--image"), ("serve", ["--parallel", "4"], "--parallel 4"),
@@ -278,9 +277,11 @@ class MetalInstall(unittest.TestCase):
             agent = {**sessions, "STBL_CACHE_HEADROOM_GIB": "15.0"}
             self.assertEqual(client("serve", *auto), sessions)
             self.assertEqual(client("serve", *auto, "--session-budget-gib", "3"), {"STBL_CACHE_RESERVE_GIB": "3.0"})
-            self.assertEqual(client("serve", *auto, "--mode", "agent"), agent)
-            self.assertEqual(client("serve", *auto, "--mode", "turbo"), sessions)
+            self.assertEqual(client("serve", *auto, "--headroom", "15"), agent)
+            self.assertEqual(client("serve", *auto, "--reserve", "0"), sessions)
             self.assertEqual(client("serve", *auto, "--reserve", "4"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "8.25"})
+            with patch.dict(os.environ, STBL_GLOBAL_RESERVE_GIB="4.5"):
+                self.assertEqual(client("serve", *auto), {**sessions, "STBL_CACHE_HEADROOM_GIB": "8.75"})
             self.assertEqual(client("serve", *auto, "--headroom", "6"), {**sessions, "STBL_CACHE_HEADROOM_GIB": "6.0"})
             self.assertEqual(client("serve", *auto, "--cache-max-gib", "20"), {**agent, "STBL_CACHE_MAX_GIB": "20.0"})
             self.assertEqual(client("serve", *auto, "--cache-max-gib", "0"), {**sessions, "STBL_CACHE_MAX_GIB": "0.0"})
@@ -299,12 +300,14 @@ class MetalInstall(unittest.TestCase):
                         self.assertIn("lacks tiered KV", client(name, "--reserve", "4"))
                         self.assertIn("lacks tiered KV", client(name, "--experts", "512"))
             self.assertEqual(client("run.py", "--reserve", "4.5", "--ctx", "16384"), {"STBL_CACHE_HEADROOM_GIB": "8.5625"})
-            self.assertEqual(client("run.py", "--mode", "agent"), {"STBL_CACHE_HEADROOM_GIB": "15.0"})
+            with patch.dict(os.environ, STBL_GLOBAL_RESERVE_GIB="4.5"):  # --reserve's variable, for a command without the option
+                self.assertEqual(client("run.py", "--ctx", "16384"), {"STBL_CACHE_HEADROOM_GIB": "8.5625"})
+                self.assertEqual(client("run.py", "--ctx", "16384", "--reserve", "2"), {"STBL_CACHE_HEADROOM_GIB": "6.0625"})
             with patch.dict(os.environ, STBL_CACHE_RESERVE_GIB="1.5"):
                 self.assertEqual(client("bench_suite.py"), {"STBL_CACHE_RESERVE_GIB": "1.5"})
                 self.assertEqual(client("serve", "--reserve", "4", "--ctx", "32768", "--session-budget-gib", "3"),
                                  {"STBL_CACHE_HEADROOM_GIB": "8.125", "STBL_CACHE_RESERVE_GIB": "1.5"})
-            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 3)
+            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 4)
             self.assertEqual(client("serve", "--headroom", "6", "--reserve", "2", "--cache-max-gib", "20"),
                              {"STBL_CACHE_HEADROOM_GIB": "8.0", "STBL_CACHE_MAX_GIB": "20.0", "STBL_CACHE_RESERVE_GIB": "2.0"})
             for flag in ("--reserve", "--headroom", "--cache-max-gib", "--session-budget-gib"):
@@ -333,7 +336,7 @@ class MetalInstall(unittest.TestCase):
                     for name in ("run", "run.py"):
                         self.assertNotIsInstance(client(name, "--reserve", "2"), str)
                     self.assertEqual(client("run.py", "--reserve", "2"), {"STBL_CACHE_HEADROOM_GIB": "8.0"})
-            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 3)
+            self.assertEqual(lib.stbl_metal_open_with_limits.call_count, 4)
 
     def test_chat_cache_budget(self):
         """The real terminal-to-Engine path, including the reopen after draft calibration."""
@@ -413,10 +416,10 @@ class MetalInstall(unittest.TestCase):
             for system, args, reserve in (("Darwin", [], "not applied on Metal"), ("Darwin", ["--reserve", "0"], "not applied on Metal"),
                                           ("Darwin", ["--kv-policy", "auto", "--ctx", "32768"], "not applied on Metal"),
                                           ("Darwin", ["--kv-policy", "auto", "--ctx", "65536"], "0 GiB"),
-                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--mode", "agent"], "10.75 GiB"),
+                                          ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--reserve", "10.75"], "10.75 GiB"),
                                           ("Darwin", ["--kv-policy", "auto", "--ctx", "65536", "--experts", "512"], "not applied on Metal"),
                                           ("Darwin", ["--reserve", "4", "--experts", "512"], "not applied on Metal"),
-                                          ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--mode", "agent"], "10.75 GiB"),
+                                          ("Darwin", ["--reserve", "4"], "4 GiB"), ("Darwin", ["--cache-max-gib", "20"], "10.75 GiB"),
                                           ("Linux", [], "10.75 GiB"), ("Linux", ["--reserve", "2"], "2 GiB")):
                 lines.clear()
                 listening.clear()

@@ -197,14 +197,14 @@ stblarge run zai-org/GLM-5.3-Flash
 - `-p, --prompt TEXT`: 只问这一句，打印回答后退出。
 - `-n, --max-tokens N`: 每次回答最多生成多少 token（默认 4096）。
 - `--system TEXT`: 系统提示词。
-- `--think[=LEVEL]`、`--thinking`: 思考模式，推理过程也会打印。`LEVEL` 是模型接受的思考力度，比如 `low`，或 `off`。
+- `--thinking[=LEVEL]`: 思考模式，推理过程也会打印。`LEVEL` 是模型接受的思考力度，比如 `low`，或 `off`。（`--think` 仍可用。）
 - `--hidethinking`: 不打印推理过程。
 - `--verbose`: 每次回答后打印首个 token 的等待时间，以及预填和生成速度。
 - `--log`: 把引擎自己的日志行打在终端上。不加时，在终端里这些行写进历史文件旁边的 `run.log`（`~/.local/state/stblarge/`）；出错退出时会打出最后 12 行。
 - `--format json`: 用 JSON 回答。
 - `--ctx N`: 上下文长度，单位 token（默认 32768）。
-- `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
-- `--prefill-chunk-s S`: 对话里的长提示词按约 S 秒一块分块预填，按 Ctrl+C 后，手上这一块做完就停。用默认的预填时，回答与一次喂完相同，但预填更慢。默认 0：一次喂完，按 Ctrl+C 要等整段提示词读完才停。用 `-p`、写在模型后面或从管道读入的提示词总是一次喂完。
+- `--reserve GIB`: 给别的程序留多少内存（默认 `STBL_GLOBAL_RESERVE_GIB`，没设时为 0，最快）。回答不变。
+- `--prefill-chunk-s S`: 对话里的长提示词分块预填，按 Ctrl+C 后，手上这一块做完就停。S 越小每块越短。用默认的预填时，回答与一次喂完相同，但预填更慢。默认 0：一次喂完，按 Ctrl+C 要等整段提示词读完才停。用 `-p`、写在模型后面或从管道读入的提示词总是一次喂完。
 - `--revision REV`: Hugging Face 仓库的版本（默认是这一版引擎检查过的版本；本机只有另一个完整版本时，直接用那一份并打一行提示，不下载；上游有新版本时只提示）。
 - `--state-dir DIR`: 引擎存放本机测量结果的目录（默认 `~/.cache/stblarge`）。
 
@@ -245,9 +245,9 @@ stblarge run zai-org/GLM-5.3-Flash
 - `--max-body-mib MIB`: 请求体超过这个大小返回 413（默认 256）。
 - `--socket-timeout-s S`: 连接上一次收或发卡住这么久就关闭；预填与生成花的时间不算（默认 300；0 为不限）。
 - `--ctx N`: 上下文长度，单位 token（默认 65536）。
-- `--parallel N`: 同时处理几个请求，每个请求占一个 `--ctx` 个 token 的槽（默认 1，取值 1 到 64）。每个请求的输出与它单独跑时相同（贪心，或带 `seed` 的采样）。预填不合批，与别的请求的生成轮流进行。N 大于 1 只有 NVFP4 权重的 Qwen3.8-Flash-Next 支持，并且要所有专家都在内存里、多出的 N − 1 个槽在模型载入后的空闲内存里放得下（另留 1 GiB）。模型不支持或条件不满足时，服务退出并说明原因。这一版之前编译的引擎库要重新编译（`make -C stbl`）。
+- `--parallel N`: 同时处理几个请求，每个请求占一个 `--ctx` 个 token 的槽（默认 1，取值 1 到 64）。每个请求的输出与它单独跑时相同（贪心，或带 `seed` 的采样）。预填不合批，与别的请求的生成轮流进行；几条提示词同时在等时，剩得最少的先读，长的会被切小块、速度会慢一些。N 大于 1 只有 NVFP4 权重的 Qwen3.8-Flash-Next 支持，并且要所有专家都在内存里、多出的 N − 1 个槽在模型载入后的空闲内存里放得下（另留 1 GiB）。模型不支持或条件不满足时，服务退出并说明原因。这一版之前编译的引擎库要重新编译（`make -C stbl`）。
 - `--max-queue N`: 配合 `--parallel`：所有槽都忙时，新请求排队等候；排队的已有 N 个时，新请求返回 503（默认 0，不限）。排队中的流式请求照常收到心跳行。
-- `--reserve GIB`: 给别的程序留多少内存（服务默认一共留出 15 GiB）。
+- `--reserve GIB`: 给别的程序留多少内存（默认 `STBL_GLOBAL_RESERVE_GIB`，没设时服务一共留出 15 GiB）。
 - `--headroom GIB`: 定专家缓存大小时留出的空闲内存，替代引擎自己的留白（`--reserve` 在它之上再加）。
 - `--served-model-name NAME`: `/v1/models` 和响应里显示的模型名。
 - `--cache-max-gib GIB`: 专家缓存的上限。
@@ -261,7 +261,7 @@ stblarge run zai-org/GLM-5.3-Flash
 - `--repetition-stop PERIOD,SPAN`: 生成的最后 SPAN 个 token 在重复一段不超过 PERIOD 个 token 的内容时就停止，此时 `finish_reason` 为 `length`（默认 64,1024；0 表示关闭）。
 - `--heartbeat-s S`: 流式输出等待期间，每 S 秒发一行注释（默认 15）。
 - `--mid-system inline|merge|reject`: 对话中途的 system 消息留在原处（聊天模板放不下时改成原处的 user 消息，包在 `<system-reminder>` 标签里）、并进开头的 system 消息，或返回 400（默认 inline）。
-- `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。用默认的预填时，输出不变，但预填更慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
+- `--prefill-chunk-s S`: 流式请求的长提示词分块预填，客户端断开时在下一块就停下。S 越小每块越短。用默认的预填时，输出不变，但预填更慢。不带 `stream` 的请求一次喂完；开了 `--parallel`（大于 1）且有别的请求要用引擎时会切小块读（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
 - `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。

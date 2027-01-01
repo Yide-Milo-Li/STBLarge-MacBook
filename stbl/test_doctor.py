@@ -229,6 +229,13 @@ d.memlock(32)
 check("48 buffers (an x64 copy's 32 more) need more than 64 MiB", d.rows[0]["status"] == "warn" and "48 read buffers" in d.rows[0]["now"],
       d.rows[0])
 
+for v, row in (("12.3.0", False), ("12.9", False), ("13.0.0", True), (None, False)):
+    h = Fake("pil" + str(v))
+    h.a["pkgs"]["pillow"] = v
+    c, r, _ = rows(h)
+    got = r.get("image libraries")
+    check(f"Pillow {v}: {'a note, and the version to go back to' if row else 'no image row'}", c == 0 and bool(got) == row
+          and (not row or got["status"] == "note" and "pillow 13.0.0 (checked below 13)" in got["now"] and "'pillow>=12.3.0,<13'" in got["fix"]), got)
 for v, want in (("0", "FAIL"), ("abc", "FAIL"), ("2", "ok"), ("1", "ok"), ("", "ok")):
     c, r, _ = rows(Fake("pg" + (v or "unset"), page=65536, env={"STBL_UPLOAD_STAGE": v} if v else {}))
     check(f"64 KiB pages, STBL_UPLOAD_STAGE={v!r}: {want}", r["page size"]["status"] == want, r["page size"])
@@ -383,6 +390,15 @@ c, r, _ = rows(Fake("q35off"), q)
 del os.environ["STBL_F11"]
 check("a copy switched off (STBL_F11=0): warn, which switch and to leave it out", c == 1 and r["copies"]["status"] == "warn"
       and "STBL_F11=0 is set here, which turns off the f11 copy" in r["copies"]["now"] and "leave out STBL_F11" in r["copies"]["fix"], r["copies"])
+import switches  # noqa: E402
+keep_env = dict(os.environ)
+os.environ["STBL_CONVERT"] = "0"
+switches.apply()
+c, r, _ = rows(Fake("q35conv"), q)
+os.environ.clear()
+os.environ.update(keep_env)
+check("every copy switched off (STBL_CONVERT=0): warn, one reason", c == 1 and r["copies"]["status"] == "warn" and "STBL_F1" not in str(r["copies"])
+      and "STBL_CONVERT=0 is set here, which turns off the f11, f11res copies" in r["copies"]["now"] and "leave out STBL_CONVERT" in r["copies"]["fix"], r["copies"])
 import fcntl  # noqa: E402
 held = os.open(q, os.O_RDONLY)
 fcntl.flock(held, fcntl.LOCK_EX)  # (as another stblarge making them)

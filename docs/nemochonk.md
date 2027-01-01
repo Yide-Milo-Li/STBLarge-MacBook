@@ -16,7 +16,7 @@ Every number below was measured on one GB10 (the DGX Spark's chip), CUDA 13.0, w
 - Text chat, reasoning (`[THINK]`; `reasoning_effort` low, high (the default) or max), tool calls, and the HTTP API of
   `stblarge serve`. A layer-wise prefill reads each layer's experts once for a whole prompt. The model's MTP draft head
   proposes up to three tokens a forward (on by default; greedy output is the same token for token with it off,
-  `STBL_DSPARK=0`).
+  `STBL_DRAFT=0`).
 - Images: PNG, JPEG, GIF or WebP in a user's or a tool's message, through `stblarge serve` and the chat, with the official
   preprocessing and the checkpoint's Pixtral vision tower on the GPU (`pip install -e ".[mistral-images]"`; details and
   limits in [images.md](images.md#nemochonk-nano)).
@@ -49,7 +49,7 @@ experts (MXFP4) and every other weight keep their published bits.
 | Setting | What it does | Cost |
 |---|---|---|
 | `STBL_URING=0 STBL_CALIB=0` | For a container whose seccomp profile blocks io_uring: `STBL_URING=0` reads without io_uring, `STBL_CALIB=0` skips the start-up read calibration (which uses it). | Every number in this file was measured with these two set (the test machine's container blocks io_uring). |
-| `STBL_DSPARK=0` | Turns the MTP draft head off (`stblarge run`, `serve` and `scripts/bench_suite.py` load it by default). | Decode 23.1 tok/s on average on the 13 speed samples (an earlier build, without the head), against 34.7 with it; greedy output the same token for token. Saves the head's memory (one layer). |
+| `STBL_DRAFT=0` | Turns the MTP draft head off (`stblarge run` and `serve` load it by default; `scripts/bench_suite.py` does too, and takes `SUITE_NOSPEC=1` instead). | Decode 23.1 tok/s on average on the 13 speed samples (an earlier build, without the head), against 34.7 with it; greedy output the same token for token. Saves the head's memory (one layer). |
 | `STBL_MTP_DRAFTS=N` | Drafts proposed per verify step, 1 to 7 (default 3, as the official `num_speculative_tokens`). | The speeds in this file are with the default, 3. |
 | `stblarge serve --prefill fast` | The fast prefill ([below](#fast-prefill)). Off by default. | Output no longer bit for bit the exact path's. |
 

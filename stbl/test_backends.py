@@ -310,10 +310,11 @@ def entry(lib="/x/custom.so", system="Darwin", names=NEED, env=None, ctx=32768, 
             return str(e.code)
 
 
-for kw in ({}, {"reserve": 0.0}, {"mode": "turbo"}, {"session_budget": 2}, {"env": dict.fromkeys(ENV3, "")},
+for kw in ({}, {"reserve": 0.0}, {"session_budget": 2}, {"env": {"STBL_GLOBAL_RESERVE_GIB": "0"}},
+           {"reserve": 0.0, "env": {"STBL_GLOBAL_RESERVE_GIB": "4"}}, {"env": dict.fromkeys(ENV3, "")},
            {"env": {"STBL_CACHE_RESERVE_GIB": "0", "STBL_CACHE_MAX_GIB": "0e9"}}):
     check(f"Metal defaults, also on the older library: {kw}", entry(**kw) == entry(names=NEED | {LIMITED}, **kw) == "stbl_open")
-for kw in ({"reserve": 4.5}, {"mode": "agent"}, {"env": {"STBL_CACHE_HEADROOM_GIB": "0"}},
+for kw in ({"reserve": 4.5}, {"env": {"STBL_GLOBAL_RESERVE_GIB": "4.5"}}, {"env": {"STBL_CACHE_HEADROOM_GIB": "0"}},
            {"env": {"STBL_CACHE_RESERVE_GIB": "2"}}, {"env": {"STBL_CACHE_MAX_GIB": "20"}}, {"env": ENV3}):
     s = entry(**kw)
     check(f"Metal cache budget: {kw}", entry(names=NEED | {LIMITED}, **kw) == LIMITED)

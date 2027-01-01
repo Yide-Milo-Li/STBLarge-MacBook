@@ -54,6 +54,9 @@ class FakeTok:
                 i += 1
         return ids
 
+    def encode_plain(self, text):
+        return [BASE + ord(c) for c in text]
+
     def decode(self, ids):
         return "".join(SPECIAL[t] if t < BASE else chr(t - BASE) for t in ids)
 
@@ -5234,7 +5237,8 @@ def check_pfchunk(ckpt):
 
     def engine(chunk_s):
         e = make_engine(ckpt, ctx=16384)
-        e.chunk_s = chunk_s
+        if chunk_s is not None:
+            e.chunk_s = chunk_s
         rec, real = [], e.lib.stbl_prefill
         e.lib.stbl_prefill = lambda m, arr, n, lg: (rec.append((n, bool(lg))), real(m, arr, n, lg))[1]
         e.rec = rec
@@ -5248,6 +5252,9 @@ def check_pfchunk(ckpt):
         and sum(a.fake.prefills, []) == sum(b.fake.prefills, []) and [lg for _, lg in a.rec][-1:] == [lg for _, lg in b.rec][-1:]
         and not any(lg for _, lg in b.rec[:-1]),
         f"calls {na}; pieces {ns}; logits asked on {[i for i, (_, lg) in enumerate(b.rec) if lg]}; outputs equal {oa == ob}")
+    d = engine(None)  # an Engine made without the parameter: --prefill-chunk-s's default
+    od, _ = d.chat(req(msgs1), "s", None, True, lambda: True)
+    say("pfchunk.one_call_by_default", [n for n, _ in d.rec] == na and od == oa, f"calls {[n for n, _ in d.rec]}")
     g, g2 = engine(1e-9), engine(1e-9)  # the server's rule: only a stream's prefill in pieces
     g.chunk_streams_only = g2.chunk_streams_only = True
     og, _ = g.chat(req(msgs1), "s", None, True, lambda: True)
@@ -9662,6 +9669,41 @@ def check_dev_mode(ckpt):
         f"default {seen[False]}; given {seen[True]}; no STBL_ variable of its own {seen['env', False] == seen['env', True]}")
 
 
+def check_many_connections(ckpt):
+    """Handler.alive on a connection whose descriptor is past 1,023 (a server with that many open): true while the client is there,
+    with nothing sent and with a request's bytes waiting (which stay), false once it has closed."""
+    import resource
+    import select
+    import serve
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1200), hard))
+
+    def states(alive):
+        a, b = socket.socketpair()
+        with a, b, socket.socket(fileno=os.dup2(b.fileno(), 1100)) as c:
+            b.close()
+            h = types.SimpleNamespace(connection=c, dead=False)
+            got = [alive(h)]
+            a.sendall(b"x")
+            got += [alive(h), c.recv(1) == b"x"]
+            a.close()
+            return got + [alive(h), h.dead]
+
+    def with_select(h):  # counter-example
+        try:
+            if select.select([h.connection], [], [], 0)[0] and h.connection.recv(1, socket.MSG_PEEK) == b"":
+                h.dead = True
+        except (OSError, ValueError):
+            h.dead = True
+        return not h.dead
+    try:
+        got, old = states(serve.Handler.alive), states(with_select)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    say("many_connections.alive", got == [True, True, True, False, True], f"descriptor 1100: {got}")
+    caught("many_connections.select", old != got, f"{old}")
+
+
 def check_turn_gone(ckpt):
     """/v1/stbl/turn on a conversation whose engine state is gone (dropped, its file on disk removed or cut, taken back to its checkpoint by another
     request that could not load it): 404, nothing fed, no empty conversation left; the others and one that is there go on."""
@@ -10508,13 +10550,18 @@ def ds_turns(msgs, thinking_mode="chat", reasoning_effort=None):
 
 
 def goes_on_checks(engs):
-    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows."""
+    """A last message of the assistant's is gone on with, on the three APIs, streamed or not: what the model read, and what the reply shows;
+    with continue_final_message false, and after a call without its result, the reply is a new turn, opened as after a user's message."""
+    import model_registry
     import responses_api
     import serve
     E = engs["deepseek_v41"][0].E.chat.E
-    keep_enc, E.encode_messages = E.encode_messages, ds_turns
+    keep_enc, E.encode_messages, E.ASSISTANT_SP_TOKEN = E.encode_messages, ds_turns, "<|Assistant|>"
     U, A = lambda c: {"role": "user", "content": c}, lambda c, **k: {"role": "assistant", "content": c, **k}  # noqa: E731
     CHAT, MSG, RESP = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+    CALL = {CHAT: [U("the capital?"), A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])],
+            MSG: [U("the capital?"), A([{"type": "text", "text": "Look"}, {"type": "tool_use", "id": "c", "name": "get_weather", "input": {}}])],
+            RESP: [U("the capital?"), A("Look"), {"type": "function_call", "call_id": "c", "name": "get_weather", "arguments": "{}"}]}
     ON = {CHAT: {"chat_template_kwargs": {"enable_thinking": True}}, MSG: {"thinking": {"type": "enabled", "budget_tokens": 5}}, RESP: {"chat_template_kwargs": {"enable_thinking": True}, "thinking_budget": 5}}
 
     def ask(e, h, path, msgs, said, stream=False, **kw):
@@ -10549,7 +10596,7 @@ def goes_on_checks(engs):
     def rows():
         bad = []
         for t, (e, sp, ends) in engs.items():
-            end = sp[1] if t == "deepseek_v41" else "<|im_end|>"
+            end, mark = (sp[1], "<|Assistant|>") if t == "deepseek_v41" else ("<|im_end|>", "<|im_start|>assistant")
             with special_tokens(sp, ends):
                 h = Http(e)
                 try:
@@ -10566,9 +10613,24 @@ def goes_on_checks(engs):
                             if counted != n:
                                 bad.append((t, path, "counted", counted, n))
                         new = ask(e, h, path, half[:1], tail)[0]
-                        off = ask(e, h, path, half, tail, continue_final_message=False)[0]
-                        if off.endswith("The capital is"):
-                            bad.append((t, path, "false", off[-60:]))
+                        for on in ({}, ON[path]):
+                            opens = ask(e, h, path, half[:1], tail, **on)[0]
+                            opens = end + ("" if t == "deepseek_v41" else "\n") + opens[opens.rindex(mark):]
+                            said, shown = ("hm</think>so", ("hm", "so")) if on else ("Irvine", ("", "Irvine"))
+                            false = {**on, "continue_final_message": False}
+                            for stream in (False, True):
+                                got = ask(e, h, path, half, said, stream, **false)
+                                if got[0] != ask(e, h, path, half, tail, **on)[0] + opens or got[1:3] != shown:
+                                    bad.append((t, path, "false", bool(on), stream, got[0][-90:], got[1:3]))
+                                got = ask(e, h, path, CALL[path], said, stream, **on)
+                                if "get_weather" not in got[0] or not got[0].endswith(opens) or got[0].count(mark) != 2 or got[1:3] != shown:
+                                    bad.append((t, path, "a call last", bool(on), stream, got[0][-90:], got[1:3]))
+                            if path != RESP:
+                                for m, kw in ((half, false), (CALL[path], on)):
+                                    n = ask(e, h, path, m, said, **kw)[3]
+                                    c = h.post("/tokenize" if path == CHAT else MSG + "/count_tokens", {"messages": m, **kw})[1]
+                                    if c.get("count", c.get("input_tokens")) != n:
+                                        bad.append((t, path, "false" if m is half else "a call last", "counted", c.get("count", c.get("input_tokens")), n))
                         if ask(e, h, path, [*half, U("AI: The capital is")], tail)[0].endswith("The capital is"):
                             bad.append((t, path, "a user's text"))
                         if ask(e, h, path, [half[0], A("")], tail)[0] != new:
@@ -10588,7 +10650,9 @@ def goes_on_checks(engs):
                     pre = ask(e, h, CHAT, [half[0], {**half[1], "prefix": True}], tail)[0], ask(e, h, CHAT, [{**half[0], "prefix": True}, {**half[1], "prefix": True}, U("so?")], tail)[0]
                     if not pre[0].endswith("The capital is") or pre[1] != ask(e, h, CHAT, [*half, U("so?")], tail)[0]:
                         bad.append((t, "prefix", pre))
-                    call = [half[0], A("Look", tool_calls=[{"id": "c", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}])]
+                    call = CALL[CHAT]
+                    if (got := ask(e, h, CHAT, call, tail, continue_final_message=True)[0]).rstrip().endswith(("assistant", "</think>", end)):
+                        bad.append((t, "a call, true", got[-60:]))
                     if ask(e, h, CHAT, call, tail)[0] != ask(e, h, CHAT, call, tail, continue_final_message=False)[0]:
                         bad.append((t, "a call without its result"))
                     for on in ({}, think):  # a call that is asked for is held to from the first new token
@@ -10616,6 +10680,16 @@ def goes_on_checks(engs):
         with put(responses_api, CHAT_KEYS=tuple(k for k in responses_api.CHAT_KEYS if k != "continue_final_message")):
             bad = rows()
         caught("goes_on.false_not_passed", {(x[1], str(x[2])) for x in bad} == {(MSG, "false"), (RESP, "false")}, f"{bad[:2]}")
+        F, twice = model_registry.Format, lambda real: lambda self, m, think="chat", *a: (lambda x: x + x[len(real(self, m, think)):] if a[-1:] == (True,) else x)(real(self, m, think, *a))
+        flip = lambda real: lambda self, m, think="chat", *a: real(self, m, ("chat" if self.thinks(think) else "thinking") if a[-1:] == (True,) else think, *a)  # noqa: E731
+        for name, patch in (("not_opened", put(serve.Engine, new_turn=staticmethod(lambda M, cont: ()))), ("opened_twice", put(F, encode=twice(F.encode), encode_ids=twice(F.encode_ids))),
+                            ("thinking_the_other_way", put(F, encode=flip(F.encode), encode_ids=flip(F.encode_ids)))):
+            with patch:
+                bad = rows()
+            caught(f"goes_on.{name}", {x[:3] for x in bad} >= {(t, p, k) for t in engs for p in (CHAT, MSG, RESP) for k in ("false", "a call last")} and not any(x[2] is True for x in bad), f"{len(bad)}; {bad[:1]}")
+        with put(serve.Engine, new_turn=staticmethod(lambda M, cont: (True,) if M[-1]["role"] == "assistant" else ())):
+            bad = rows()
+        caught("goes_on.opened_when_true", {x[0] for x in bad if x[1] == "a call, true"} == {"deepseek_v41", "qwen4_exp"}, f"{len(bad)}; {bad[:1]}")  # (the third's ids are cut at the last end token)
     finally:
         E.encode_messages = keep_enc
 
@@ -10855,6 +10929,76 @@ def echo_checks(engs):
     caught("echo.ignored", bool(bad), f"{bad[:1]}")
 
 
+def check_suffix(ckpt):
+    on_three(suffix_checks, ckpt)
+
+
+def suffix_checks(engs):
+    import serve
+    e, sp, ends = engs["deepseek_v41"]
+    sp = [*sp, "<\uff5cbegin\u2581of\u2581sentence\uff5c>", "<\uff5cfim\u2581begin\uff5c>", "<\uff5cfim\u2581hole\uff5c>", "<\uff5cfim\u2581end\uff5c>"]
+
+    def rows():
+        bad = []
+        with special_tokens(sp, ends):
+            S, B, H, E = (sp.index(x) for x in sp[-4:])
+            tok, h, fed, real = FakeTok(), Http(e), [], e.turn
+            e.turn = lambda sess, ids, *a, **k: fed.append(list(sess.hist) + list(ids)) or real(sess, ids, *a, **k)
+            try:
+                ask = lambda **q: h.post("/v1/completions", {"prompt": "def f(a):", "max_tokens": 40, **q}, raw=q.get("stream", False))  # noqa: E731
+                for stream in (False, True):
+                    for mark in ("", *sp[-3:]):
+                        fed.clear()
+                        script(e, " return a" + mark + (" no more" if mark else ""))
+                        c, r = ask(suffix="\\nprint(f(1))", stream=stream)
+                        said = "".join(d["choices"][0]["text"] for _, d in sse_events(r) if isinstance(d, dict) and d.get("choices")) if stream else r["choices"][0]["text"]
+                        if c != 200 or fed != [[S, B, *tok.encode("def f(a):"), H, *tok.encode("\\nprint(f(1))"), E]] or said != " return a":
+                            bad.append((stream, mark, said))
+                script(e, None)
+                fed.clear()
+                plain = [ask(**q)[1]["choices"] for q in ({}, {"suffix": None}, {"suffix": ""})]
+                if plain[1:] != plain[:1] * 2 or fed != [tok.encode("def f(a):")] * 3:
+                    bad.append(("not given", plain))
+                fed.clear()
+                named = "# " + "".join(sp[-3:])  # the markers' names in the caller's own text
+                text = [BASE + ord(x) for x in named]
+                c, _ = ask(prompt=named, suffix=named)
+                if c != 200 or fed != [[S, B, *text, H, *text, E]]:
+                    bad.append(("a marker's name", c, fed))
+                codes = [ask(suffix="x", echo=True)[0], ask(suffix=3)[0], ask(suffix="x", stop_token_ids=5)[0]]
+                if codes != [400, 400, 400]:
+                    bad.append(("refused", codes))
+            finally:
+                del e.turn
+                script(e, None)
+                h.close()
+        return bad
+    bad = rows()
+    say("suffix.between", not bad, f"{bad[:3]}")
+    codes = {}
+    for t in ("qwen4_exp", "qwen4_moe"):
+        x, sq, en = engs[t]
+        with special_tokens(sq, en):
+            h = Http(x)
+            try:
+                c, r = h.post("/v1/completions", {"prompt": "def f(a):", "suffix": "x", "max_tokens": 4})
+                codes[t] = c, r["error"]["message"][:40] if c != 200 else ""
+            finally:
+                h.close()
+    say("suffix.refused_without_a_prompt_for_it", all(c == 400 and m.startswith("suffix is not supported") for c, m in codes.values()), f"{codes}")
+    real = serve.Handler.completion
+    with put(serve.Handler, completion=lambda self, req, *a: real(self, {k: v for k, v in req.items() if k != "suffix"}, *a)):
+        bad = rows()
+    caught("suffix.ignored", len(bad) >= 8, f"{len(bad)}")
+    with put(FakeTok, encode_plain=FakeTok.encode):
+        bad = rows()
+    caught("suffix.a_name_taken_for_a_marker", [b[0] for b in bad] == ["a marker's name"], f"{[b[0] for b in bad]}")
+    real_of = serve.Stopper.of
+    with put(serve.Stopper, of=staticmethod(lambda req, tok, after=None: real_of({**req, "stop_token_ids": [*(req.get("stop_token_ids") or [])]}, tok, after))):
+        bad = rows()
+    caught("suffix.stop_ids_not_a_list", [b[0] for b in bad] == ["refused"], f"{bad}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -10881,7 +11025,7 @@ def main():
               "switch_fails": check_switch_fails, "ckpt_room": check_ckpt_room,
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
-              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+              "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "suffix": check_suffix, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "many_connections": check_many_connections, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

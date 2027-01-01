@@ -50,9 +50,9 @@ state belongs to its engine build, its checkpoint's weights and config, and the 
 with; the snapshots another build of the same model and switches saved, which this build cannot load, are removed at start
 with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
 
---reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
-(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
-(--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
+--reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default what leaves 15 GiB free in
+all (11 GiB less 4 KiB per position of ctx: 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can.
+--headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
 Metal keeps its default slot count unless a cache limit or long-context automatic KV sizing is requested.
 Above 32K, --kv-policy auto on its own uses the engine's headroom plus the session budget.
 On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
@@ -134,6 +134,7 @@ import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 import backends  # noqa: E402
+import switches  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, before_stop, drafts_to_verify, first_run, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
@@ -1129,7 +1130,7 @@ class Engine:
         self.shift_on = getattr(a, "context_shift", False)                           # shift_turns() when a prompt does not fit
         self.think_budget = getattr(a, "thinking_budget", None)                      # close_thinking() when the request does not say
         self.shift_ratio = getattr(a, "context_shift_ratio", 0.25)
-        self.chunk_s = getattr(a, "prefill_chunk_s", 3.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
+        self.chunk_s = getattr(a, "prefill_chunk_s", 0.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
         self.chunk_streams_only = getattr(a, "prefill_chunk_streams_only", False)  # serve: only a stream's prefill in pieces
         self.pf_rate, self.pf_alive, self.pf_stream = None, None, False  # tokens / s measured on the pieces; the turn's alive() and stream
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
@@ -1140,7 +1141,8 @@ class Engine:
         self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
-        os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
+        if backends.no_images(a.lib, getattr(a, "backend", None)) is None:
+            os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
         self.fp, self.fp_detail = session_files.fingerprint(CKPT, os.environ)  # the weights and the switches the engine opens with
         self.keep_old_prefixes = bool(getattr(a, "keep_old_prefixes", False))
 
@@ -1148,7 +1150,7 @@ class Engine:
             t0 = time.time()
             m = getattr(lib, entry)(CKPT.encode(), a.ctx, slots, err, 512)
             if not m:
-                sys.exit(f"stbl: {err.value.decode()}")
+                sys.exit(f"stbl: {switches.told(err.value.decode())}")
             self.load_s = time.time() - t0
             return m
         self.m = load()
@@ -2001,7 +2003,7 @@ class Engine:
             raise ValueError(f"max_tokens must be at least 1, got {v}.")
         return v
 
-    def shift_turns(self, msgs, tools, think, cap, n0):
+    def shift_turns(self, msgs, tools, think, cap, n0, *new):
         """Context shift: msgs without their earliest turns (a user message and what follows it up to the next one; the
         leading system message and the tools stay), the fewest that bring the prompt to (1 - shift_ratio) of the context and
         leave room for max_tokens; (msgs, None) when even the last turn alone does not fit (the usual 400 follows). The
@@ -2017,7 +2019,7 @@ class Engine:
         while lo < hi:  # the first candidate that fits
             mid = (lo + hi) // 2
             M2 = self.with_tools(msgs[:head] + msgs[js[mid]:], tools)[0]
-            k = len(self.native(self.E.encode_ids, M2, think) if self.E.native_ids else self.tok.encode(self.enc(M2, think)))
+            k = len(self.native(self.E.encode_ids, M2, think, None, *new) if self.E.native_ids else self.tok.encode(self.enc(M2, think, *new)))
             k += sum(self.vis.tokens(i) - 1 for i in self.images_of(M2))  # an image takes its placeholders, not the one pad
             if k <= target and (cap is None or k + cap <= n):
                 hi, found = mid, k
@@ -2026,6 +2028,13 @@ class Engine:
         if found is None:
             return msgs, None
         return msgs[:head] + msgs[js[lo]:], {"dropped_messages": js[lo] - head, "dropped_tokens": n0 - found}
+
+    def infill_ids(self):
+        """The ids of the model's fill-in-the-middle markers (its chat.py's infill); ValueError for a model without."""
+        ids = [self.tok.encode(x, add_special_tokens=False) for x in getattr(self.E.chat, "infill", ())]
+        if not ids or any(len(x) != 1 for x in ids):
+            raise ValueError("suffix is not supported on this model: its publisher documents no fill-in-the-middle prompt for it")
+        return [x[0] for x in ids]
 
     def think_end_id(self):
         """The end-of-thinking token (where a response_format starts in thinking mode); ValueError when it is not one token."""
@@ -2093,9 +2102,9 @@ class Engine:
                 raise ValueError(f"the request's text ({len(text)} characters) takes about {need / GiB:.2f} GiB of memory to tokenize, "
                                  f"{left / GiB:.2f} GiB may be taken now; a larger --reserve leaves more")
 
-    def enc(self, msgs, think):
+    def enc(self, msgs, think, *new):
         try:
-            return self.E.encode(msgs, think)
+            return self.E.encode(msgs, think, *new)
         except SHAPE_ERRORS as e:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
@@ -2105,10 +2114,16 @@ class Engine:
         with self.ids_lock:
             return fn(*a)
 
+    @staticmethod
+    def new_turn(M, cont):
+        """What enc and E.encode_ids take besides for messages M: that the reply is a new turn after a last assistant message
+        (continue_final_message false, or a tool call without its result), not the rest of it."""
+        return (True,) if not cont and M and M[-1].get("role") == "assistant" else ()
+
     def rendered(self, M, think, cont):
         """The prompt's text for messages M; cont (continue_final_message): up to the end of the last message, without the token
         that ends the turn (a template that writes none: all of it)."""
-        text, end = self.enc(M, think), self.E.eos_token
+        text, end = self.enc(M, think, *self.new_turn(M, cont)), self.E.eos_token
         return text.rstrip("\n").removesuffix(end) if cont and text.rstrip("\n").endswith(end) else text
 
     def msgs_ids(self, M, think, text, cont):
@@ -2119,7 +2134,7 @@ class Engine:
     def native_prompt(self, M, think, cont):
         """The ids of the prompt for messages M from the model's own encoder; cont (continue_final_message): up to its last
         end-of-turn token, as the text is cut (rendered)."""
-        ids = self.native(self.E.encode_ids, M, think)
+        ids = self.native(self.E.encode_ids, M, think, None, *self.new_turn(M, cont))
         if cont:
             e = self.tok.encode(self.E.eos_token, add_special_tokens=False)
             i = max((j for j in range(len(ids) - len(e) + 1) if ids[j:j + len(e)] == e), default=len(ids))
@@ -2224,7 +2239,7 @@ class Engine:
         full = self.expand(self.msgs_ids(M, think, text, cont), imgs)
         shift = None
         if on and len(full) + (cap or 0) > self.max_len():
-            msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
+            msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full), *self.new_turn(M, cont))
             if shift:
                 M, off = self.with_tools(msgs, tools)
                 text = self.rendered(M, think, cont)
@@ -2670,26 +2685,39 @@ def has_pdf(c):
         or b.get("type") == "tool_result" and has_pdf(b.get("content"))) for b in c)
 
 
-def from_anthropic(req, images=False):
-    """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
+def anthropic_images():
+    """from_anthropic's images and system_images for the model served: whether it takes images, and in a system message too (its
+    vision_serve.py's SYSTEM_IMAGES)."""
+    mod = model_registry.vision_module(CKPT)
+    return mod is not None, getattr(mod, "SYSTEM_IMAGES", False)
+
+
+def from_anthropic(req, images=False, system_images=False):
+    """anthropic_messages(req, images, system_images); a value of a type it does not take: a ValueError (400)."""
     try:
-        return anthropic_messages(req, images)
+        return anthropic_messages(req, images, system_images)
     except SHAPE_ERRORS as e:
         raise ValueError(f"not an Anthropic Messages request ({type(e).__name__}: {e})") from None
 
 
-def anthropic_messages(req, images=False):
+def anthropic_messages(req, images=False, system_images=False):
     """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
     go to the encoding as they are (text, image), but for tool_result blocks, which become chat's tool messages (tool_results;
-    images: the model takes image blocks in them); assistant text / thinking / tool_use blocks become content, reasoning_content
-    and tool_calls."""
+    images: the model takes image blocks in them); a system prompt with an image keeps its text and image blocks (system_images: the
+    model takes one there), any other is its text; assistant text / thinking / tool_use blocks become content, reasoning_content and
+    tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
     if any(has_pdf(m.get("content")) for m in req["messages"]):  # (a client that knows the API's own words sends the PDF no more)
         raise ValueError("document parts: the server takes text and images, not files. The PDF specified was not valid for this server.")
-    if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
-        raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
-    msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
+    system = req.get("system")
+    if isinstance(system, list) and any(isinstance(b, dict) and b.get("type") == "image" for b in system):
+        if not system_images:
+            raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
+        system = [b for b in system if b.get("type") in ("text", "image")]
+    else:
+        system = text(system)
+    msgs = [{"role": "system", "content": system}] if req.get("system") else []
     for i, m in enumerate(req["messages"]):
         c = m.get("content")
         if m.get("role") == "system":  # a mid-conversation system message (placed by place_system)
@@ -3455,7 +3483,7 @@ class Handler(BaseHTTPRequestHandler):
         """/v1/messages/count_tokens: the prompt /v1/messages renders for the same request (anthropic_request's thinking and
         refusals, anthropic_format's), counted (an image: its placeholders)."""
         e = self.eng
-        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
+        msgs, tools = from_anthropic(req, *anthropic_images())
         opts, think = anthropic_request(e, req)
         anthropic_format(req)
         r = continued({"messages": msgs, "continue_final_message": req.get("continue_final_message")})
@@ -3554,8 +3582,9 @@ class Handler(BaseHTTPRequestHandler):
         """False once the client has closed its connection (checked between verify forwards: generation stops there)."""
         if not self.dead:
             try:
-                r, _, _ = select.select([self.connection], [], [], 0)
-                if r and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                p = select.poll()  # (select.select takes no descriptor past 1,023)
+                p.register(self.connection, select.POLLIN)
+                if p.poll(0) and self.connection.recv(1, socket.MSG_PEEK) == b"":
                     self.dead = True
             except (OSError, ValueError):
                 self.dead = True
@@ -3653,8 +3682,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def completion(self, req, sid, stream):
         """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat. echo: the prompt before the completion, in a
-        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too."""
+        stream's first chunk (max_tokens 0: the prompt alone), and with logprobs its tokens' too. suffix: the completion is what stands
+        between the prompt and it, on a model with a documented prompt for that (infill)."""
         eng, echo = self.eng, req.get("echo")
+        suffix, marks = req.get("suffix") or "", ()
+        if not isinstance(suffix, str):
+            raise ValueError("suffix must be a string")
+        if suffix:
+            if echo:
+                raise ValueError("echo does not go with suffix")
+            marks = eng.infill_ids()
+            ids = req.get("stop_token_ids") or []
+            if isinstance(ids, list):  # (anything else: Stopper.of refuses it)
+                req = {**req, "stop_token_ids": [*ids, *marks[1:]]}  # one of them again: the middle is over
         if echo is not None and not isinstance(echo, bool):
             raise ValueError(f"echo must be true or false, got {echo!r}")
         head = req["prompt"] if echo else ""
@@ -3682,8 +3722,12 @@ class Handler(BaseHTTPRequestHandler):
                              "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
                              "guided_json, regex, ebnf, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
                              "the prompt as a user message to /v1/chat/completions")
-        eng.check_text(req["prompt"])
-        ids = eng.tok.encode(req["prompt"])
+        eng.check_text(req["prompt"] + suffix)
+        if suffix:
+            pre, post = (eng.tok.encode_plain(x) for x in (req["prompt"], suffix))  # a marker's name in the caller's text is text
+            ids = [*marks[:2], *pre, marks[2], *post, marks[3]]
+        else:
+            ids = eng.tok.encode(req["prompt"])
         if not ids:  # "" where the tokenizer adds no start token: before any session is touched
             raise ValueError("prompt is empty: at least one token is required")
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
@@ -3729,7 +3773,7 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.eng
         opts, think = anthropic_request(eng, req)  # the MAPPED keys are read there and here, CHAT_KEYS passed on below
         rf = anthropic_format(req)
-        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
+        msgs, tools = from_anthropic(req, *anthropic_images())
         limit = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")  # (chat's name too)
         creq = {"messages": msgs, "tools": tools, "max_tokens": limit, "thinking_mode": think,
                 "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts,
@@ -3840,12 +3884,12 @@ def main(prepare=None):
     """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
     checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
     global CKPT, MODEL, NAMES
-    ap = argparse.ArgumentParser()
-    mem = ap.add_mutually_exclusive_group()
-    mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
-                     "own headroom. Defaults to agent mode (15 GiB total). Metal normally keeps its default slots. Above 32K, "
-                     "--kv-policy auto alone uses the engine's headroom and the session budget with no extra reserve.")
-    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
+    switches.apply()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
+                    "own headroom (default: STBL_GLOBAL_RESERVE_GIB, else enough to leave 15 GiB free in all; at --ctx 65536 that is "
+                    "a reserve of 10.75 GiB). Metal normally keeps its default slots. Above 32K, --kv-policy auto alone uses "
+                    "the engine's headroom and the session budget with no extra reserve.")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
@@ -3856,8 +3900,8 @@ def main(prepare=None):
     ap.add_argument("--cache-max-gib", type=backends.cache_gib, help="upper bound of the expert cache")
     ap.add_argument("--session-budget-gib", type=backends.cache_gib, default=2.0, help="host memory for saved sessions and prefix snapshots")
     ap.add_argument("--session-disk-gib", type=float, default=None,
-                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0, and with "
-                         "--parallel N: dropped)")
+                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0: dropped; "
+                         "with --parallel N above 1: dropped too, but one still in an idle slot loses only its checkpoint)")
     ap.add_argument("--keep-old-prefixes", action="store_true",
                     help="keep the prefix snapshots other engine builds of this model saved, which this build cannot load (default: removed "
                          "at start, with a line)")
@@ -3888,7 +3932,8 @@ def main(prepare=None):
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
                          "pieces before), so a client that leaves stops it within about S seconds; with the default prefill the state is bit "
                          "for bit the same as one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
-                         "leaves stops the turn after its prefill; a request that does not stream: always one call)")
+                         "leaves stops the turn after its prefill; a request that does not stream: always one call). "
+                         "With --parallel N above 1, while another request needs the engine, a prompt is split into small pieces regardless of S")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line (0: none)")
     ap.add_argument("--message-checkpoints", action="store_true",
@@ -3978,14 +4023,14 @@ def main(prepare=None):
     slots = backends.metal_expert_slots(a)
     backends.apply_kv_policy(a.lib, a.kv_policy, a.backend)
     engine = run.check_lib(a.lib, a.backend)  # before the port opens and anything is fetched
-    a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, a.mode, ctx=a.ctx, experts=slots,
+    a.open_entry = backends.open_entry(a.lib, a.backend, engine, a.reserve, ctx=a.ctx, experts=slots,
                                        session_budget=a.session_budget_gib)
     backends.refuse_features(a.lib, a.backend, features)
     # Automatic KV sizing alone should not spend the saved memory on an implicit 15 GiB headroom.
     auto_only = (a.open_entry == "stbl_metal_open_with_limits" and backends.auto_tiered(a.ctx)
                  and not any(backends.active_limit(k, float(os.environ[k]))
                              for k in backends.CACHE_LIMIT_VARS if os.environ.get(k)))
-    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "turbo" if auto_only else "agent")
+    reserve = apply_reserve(a.reserve, a.ctx, free=None if auto_only else 15)
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     Handler.trim = give_back()  # after noswap, which may run this process again

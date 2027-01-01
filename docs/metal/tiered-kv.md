@@ -59,7 +59,7 @@ A positive `--experts` fixes the slot count. Auto can still save KV memory
 with a smaller ring but will not spend those savings on slots. Neither the
 slot pool nor the ring changes size during a live sequence. In long-context
 auto mode, `serve` uses Metal's own headroom plus the session allowance when
-no other limits are set. Use `--mode agent` to request 15 GiB of headroom.
+no other limits are set. Use `--headroom 15` to request 15 GiB of headroom.
 
 Actual committed tokens determine when data moves. The engine appends
 complete groups of four older positions as they leave the window. Short
