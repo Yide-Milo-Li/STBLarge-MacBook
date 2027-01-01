@@ -127,6 +127,8 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
     const uint64_t hidden = static_cast<uint64_t>(shape.hidden);
     const bool trace_f32 = (req.trace_flags & kRoutedTraceF32) != 0;
     const bool trace_terms = (req.trace_flags & kRoutedTraceTerms) != 0;
+    plan.ranks = req.ranks & ((1u << top_k) - 1u);
+    if (!plan.ranks && !req.sum) return set_err(err, "ranks", "the request projects no rank and has no sum");
 
     for (uint32_t t = 0; t < top_k; ++t) {
         if (req.expert_ids[t] >= shape.num_experts) {
@@ -152,6 +154,7 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
         return set_err(err, "slots", "no ready slots were given");
     }
     for (uint32_t t = 0; t < top_k; ++t) {
+        if (!plan.projects(t)) continue;
         size_t found = req.slot_count;
         for (size_t i = 0; i < req.slot_count; ++i) {
             if (req.slots[i].expert_id != req.expert_ids[t]) continue;
@@ -186,7 +189,7 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
     for (size_t i = 0; i < req.slot_count; ++i) {
         bool selected = false;
         for (uint32_t t = 0; t < top_k; ++t) {
-            if (plan.slot_index[t] == i) {
+            if (plan.projects(t) && plan.slot_index[t] == i) {
                 selected = true;
                 break;
             }
@@ -214,6 +217,8 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
 
     const uint32_t proj_flags = kOutputBf16 | (trace_f32 ? static_cast<uint32_t>(kOutputF32) : 0u);
     for (uint32_t t = 0; t < top_k; ++t) {
+        if (!plan.projects(t)) continue;
+        plan.dispatches += 2u + !(t && plan.projects(t - 1));  // a run of ranks shares its SwiGLU
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
 
         ProjectionView &gu = plan.gate_up[t];
@@ -285,8 +290,22 @@ bool plan_routed_experts(const RoutedExpertsRequest &req, RoutedExpertsPlan &pla
     }
     if (!validate_weighted_sum_view(sum, err)) return refuse_view(err, "weighted sum");
 
-    plan.dispatches = 2u * top_k + 2u;
+    plan.dispatches += req.sum;
     return true;
+}
+
+SwiGluView swiglu_ranks(const SwiGluView &all, uint32_t first, uint32_t count) {
+    SwiGluView part = all;
+    part.count = count;
+    const auto cut = [&](BufferSlice &slice, uint64_t stride_bytes) {
+        slice.offset_bytes += first * stride_bytes;
+        slice.length_bytes = count * stride_bytes;
+    };
+    cut(part.gate_up_bf16, all.gate_up_stride_elems * 2);
+    cut(part.mid_bf16, all.mid_stride_elems * 2);
+    if (all.output_flags & kOutputF32) cut(part.mid_f32, all.mid_stride_elems * 4);
+    if (all.output_flags & kOutputAuxF32) cut(part.silu_f32, all.mid_stride_elems * 4);
+    return part;
 }
 
 bool plan_prefill_batch(const RoutedShape &shape, const std::vector<RouteSelection> &routes,

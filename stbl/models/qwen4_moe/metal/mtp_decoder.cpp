@@ -327,13 +327,20 @@ reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
     m.lease_layer_ = 0;
     m.lease_read_ = false;
     // submit releases on a pre-commit failure and quarantines on uncertain
-    // completion. Also release on a missed deadline or an exception before submission.
+    // completion. Also release on a missed deadline or an exception before submission,
+    // once the early batch has read its slots.
     struct Release {
         cache::ExpertCache &cache;
-        cache::RouteLease &lease;
-        ~Release() { if (!lease.empty()) cache.release(lease); }
-    } release{slots, m.lease_};
+        Qwen4Decoder &layer;
+        ~Release() {
+            if (layer.lease_.empty()) return;
+            if (layer.drain_early()) cache.release(layer.lease_);
+            else layer.end_sequence(true);
+        }
+    } release{slots, m};
+    if (!m.submit_early(0, step_, why)) throw std::runtime_error("MTP early experts: " + why);
     const auto waited = slots.wait(m.lease_, m.config_.slot_wait_ms, why);
+    m.loaded_at_ = std::chrono::steady_clock::now();
     if (waited != cache::WaitResult::kReady) {
         if (waited == cache::WaitResult::kTimedOut) why = "timed out after " + std::to_string(m.config_.slot_wait_ms) + " ms";
         throw std::runtime_error("MTP slots: " + why);

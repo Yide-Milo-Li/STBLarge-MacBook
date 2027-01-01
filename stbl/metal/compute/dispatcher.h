@@ -99,7 +99,7 @@ struct CombineBuffers {
 // flight: every DeviceBuffer it uses must stay alive, and nothing else may write a range it
 // reads or read or write a range it writes. commit(), synchronous run_* / time_gemv_batch calls,
 // and bind_f11_k_block() enforce that rule against submissions in flight; host code touching
-// those bytes is the caller's to avoid.
+// those bytes is the caller's to avoid. commit_after() is the one exception.
 // A batch belongs to the Dispatcher that opened it and must not outlive it; another Dispatcher
 // refuses encode, commit and wait calls on it. Destroying a committed batch waits for it.
 // A single CommandBatch instance is not thread-safe: callers must not invoke begin_batch,
@@ -246,13 +246,22 @@ public:
     // with field "in_flight", leaving the batch open for another commit, when it would write a
     // range a submission in flight uses or read one it writes.
     bool commit(CommandBatch &batch, ComputeError &err) const;
+    // commit() for a batch that runs while the thread blocks on something else. Fillers of
+    // keep_warm(true) then hold off until it has ended.
+    bool commit_early(CommandBatch &batch, ComputeError &err) const;
+    // commit() for a batch that uses what `early` writes, which may still run. Both are on one queue
+    // and Metal tracks the hazards of every buffer that alloc_shared() made, so the device finishes
+    // `early` first. An error of `early` does not stop this batch: use its results only after wait()
+    // has returned true for both.
+    bool commit_after(CommandBatch &batch, const CommandBatch &early, ComputeError &err) const;
     // Blocks until the committed batch has completed. Wall time runs from commit(). Refuses
     // batches opened by another Dispatcher.
     bool wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err) const;
 
     // Call keep_warm(true) right before the thread blocks on something other than the GPU, such as
     // expert reads, and keep_warm(false) right after. In between, short submissions without results
-    // keep the GPU from powering down, which would delay the next batch. It cannot fail, and it ends
+    // keep the GPU from powering down, which would delay the next batch. They start once a batch of
+    // commit_early() has ended. Any other batch must have completed. It cannot fail, and it ends
     // by itself after 0.1 s. One switch for the whole Dispatcher: with several threads the last call
     // counts. Does nothing before start_keep_warm(), which starts the thread that submits.
     void start_keep_warm();

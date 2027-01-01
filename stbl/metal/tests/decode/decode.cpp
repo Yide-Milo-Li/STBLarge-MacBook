@@ -69,6 +69,7 @@
 //   --eos ID[,ID]    tokens that end a reply: the run goes on past them, and reports the first
 //                    position that predicted one (a trace's source says so too)
 //   --prefetch-fill  use the next layer's projected top_k while a round fits in free slots
+//   --early-jobs N   run a layer's ready experts while the others are read, from N jobs on (default 0: off)
 //   --oracle FILE    a --routes file of an earlier run of the same IDs: layer L + 1's routes are
 //                    hinted to the cache while layer L loads
 //   --stale-binding POS:LAYER:COUNT
@@ -208,6 +209,7 @@ struct Args {
     uint64_t context = 4096;
     bool mock = false, any_shape = false, write_fixture = false, host = true, preload = false;
     bool prefetch_fill = false;
+    uint32_t early_jobs = 0;
     bool draft = false;
     bool wide_fixture = false;
     bool kv_fixture = false;
@@ -1214,6 +1216,7 @@ int run(const Args &args) {
     config.slot_wait_ms = args.slot_wait, config.row_wait_ms = args.row_wait;
     config.lookahead = !args.trace.empty();
     config.prefetch_on_fill = args.prefetch_fill;
+    config.early_jobs = args.early_jobs;
     if (args.row_fault()) config.row_fault_source = &row_faults;
     if (correct) config.moe_trace = kMoeTraceF32 | kMoeTraceTerms | kMoeTraceGated;
     std::unique_ptr<Qwen4Decoder> decoder;
@@ -1267,6 +1270,8 @@ int run(const Args &args) {
         check(args.stale_pos < tokens && args.stale_layer < layers, "--stale-binding names a position or a layer the run does not have");
         decoder->set_commit_hook([&](uint64_t position, uint32_t layer, uint32_t attempt, const std::vector<ReadyExpertSlot> &slots) {
             if (position != args.stale_pos || layer != args.stale_layer || attempt >= args.stale_count || slots.empty()) return;
+            // An early batch is the first to read the slot, and still does when the next one is committed.
+            if (args.early_jobs && injections >= args.stale_count) return;
             const StoreSlotCatalog::Entry *e = stream->catalog().entry(stbl::metal::cache::ExpertKey{0, layer, slots[0].expert_id});
             ComputeError cerr;
             const bool bound = e && disp->bind_f11_k_block(const_cast<DeviceBuffer &>(stream->slots()),
@@ -1548,7 +1553,7 @@ int run(const Args &args) {
         check(!args.preload || misses == 0, "with every expert loaded the run read " + std::to_string(misses) + " on demand");
         if (args.fault.empty()) return;
         check(args.fault_survives(), "the run went on past its " + args.fault + " fault");
-        if (args.fault == "early_release") check(early_refusals == 1, "the early release was not refused once");
+        if (args.fault == "early_release") check(early_refusals == 1 || (args.early_jobs && early_refusals == 2), "the early release was not refused once a batch");
         if (args.fault == "stall") check(slot_faults.fired() == 1, "the stall acted on " + std::to_string(slot_faults.fired()) + " loads");
         if (args.fault == "row_stall") check(row_faults.fired() == 1, "the stall acted on " + std::to_string(row_faults.fired()) + " reads");
         if (args.fault != "early_release") {
@@ -1968,6 +1973,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--routes") args.routes = value();
         else if (arg == "--oracle") args.oracle = value();
         else if (arg == "--prefetch-fill") args.prefetch_fill = true;
+        else if (arg == "--early-jobs") args.early_jobs = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--trace") args.trace = value();
         else if (arg == "--workload") args.workload = value();
         else if (arg == "--sample") args.sample = value();

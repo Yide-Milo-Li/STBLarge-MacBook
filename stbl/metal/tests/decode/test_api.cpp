@@ -666,7 +666,7 @@ int main(int argc, char **argv) try {
         {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"},
         {"STBL_METAL_PREFETCH_DECODE", "x"}, {"STBL_METAL_KEEP_WARM", "2"},
         {"STBL_METAL_COMPACT_QSA", "2"},
-        {"STBL_METAL_DRAFT_Q4", "2"}};
+        {"STBL_METAL_DRAFT_Q4", "2"}, {"STBL_METAL_EARLY_EXPERTS", "2"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);
         const std::string kept = given ? given : "";

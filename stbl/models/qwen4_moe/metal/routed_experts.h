@@ -63,6 +63,7 @@ enum RoutedTraceFlags : uint32_t {
 };
 
 constexpr uint64_t kNoScratchRegion = UINT64_MAX;
+constexpr uint32_t kEveryRank = UINT32_MAX;
 
 // Where one submission keeps its intermediates, as byte offsets from the start of its scratch
 // slice. Rank t's vector of a region is at offset + t * stride. A trace region that was not
@@ -105,6 +106,11 @@ struct RoutedExpertsRequest {
     float weights[kMaxRoutedExperts] = {};
     const ReadyExpertSlot *slots = nullptr;
     size_t slot_count = 0;
+    // The ranks to project, one bit each, and whether the weighted sum follows. Only those ranks need
+    // a slot. The sum reads the down output of every rank, so the ranks left out must have been
+    // projected into the same scratch by a submission that the device finishes before this one.
+    uint32_t ranks = kEveryRank;
+    bool sum = true;
 
     // shape.hidden BF16 words at a 16-byte aligned offset.
     const stbl::metal::compute::DeviceBuffer *input = nullptr;
@@ -124,19 +130,34 @@ struct RoutedExpertsRequest {
 };
 
 // What a request turns into: the scratch layout, the slot each rank resolved to, and the view of
-// every dispatch in the order it is encoded.
+// every dispatch in the order it is encoded. Entries of ranks the request leaves out stay empty.
 struct RoutedExpertsPlan {
     RoutedScratchLayout layout;
+    uint32_t ranks = 0;  // those of the request, below top_k
     size_t slot_index[kMaxRoutedExperts] = {};  // rank -> index into RoutedExpertsRequest::slots
     stbl::metal::compute::ProjectionView gate_up[kMaxRoutedExperts];
-    stbl::metal::compute::SwiGluView swiglu;
+    stbl::metal::compute::SwiGluView swiglu;  // over all ranks, see swiglu_ranks
     stbl::metal::compute::ProjectionView down[kMaxRoutedExperts];
     stbl::metal::compute::WeightedSumView sum;
-    uint32_t dispatches = 0;  // 2 * top_k projections, one SwiGLU, one sum
+    uint32_t dispatches = 0;  // with all ranks 2 * top_k projections, one SwiGLU, one sum
+
+    bool projects(uint32_t rank) const { return ranks >> rank & 1u; }
 };
 
+// The part of a SwiGLU over all ranks that covers `count` of them from `first`.
+stbl::metal::compute::SwiGluView swiglu_ranks(const stbl::metal::compute::SwiGluView &all, uint32_t first, uint32_t count);
+
+// Adds the SwiGLU of plan.ranks, one dispatch for each run of neighbouring ranks. The kernel works on
+// each element alone, so the split does not show in the result. `f32_out` is null without that trace.
+bool encode_routed_swiglu(const stbl::metal::compute::Dispatcher &dispatcher,
+                          stbl::metal::compute::CommandBatch &batch,
+                          const RoutedExpertsPlan &plan,
+                          const stbl::metal::compute::DeviceBuffer *scratch,
+                          const stbl::metal::compute::DeviceBuffer *f32_out,
+                          stbl::metal::compute::ComputeError &err);
+
 // Everything that can refuse a request without a device: the shape ("shape", "top_k"), the
-// routes ("expert_ids", "weights"), the slot of every route ("slots"), the input, scratch and
+// routes ("expert_ids", "weights"), the slot of every route it projects ("ranks", "slots"), the input, scratch and
 // output ranges ("input", "scratch", "output", "overlap") and each dispatch's view (the field
 // its validator names). Checks scratch/output non-overlap against every slot in `slots` (including unselected
 // resident slots; every slot in `slots` must therefore have non-empty, in-bounds weights_slice

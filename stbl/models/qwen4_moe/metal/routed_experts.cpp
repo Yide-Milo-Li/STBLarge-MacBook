@@ -40,6 +40,19 @@ bool refuse_dispatch(ComputeError &err, const std::string &what) {
 
 }  // namespace
 
+bool encode_routed_swiglu(const Dispatcher &dispatcher, CommandBatch &batch, const RoutedExpertsPlan &plan,
+                          const DeviceBuffer *scratch, const DeviceBuffer *f32_out, ComputeError &err) {
+    for (uint32_t first = 0; first < kMaxRoutedExperts; ++first) {
+        uint32_t end = first;
+        while (end < kMaxRoutedExperts && plan.projects(end)) ++end;
+        if (end == first) continue;
+        if (!dispatcher.encode_swiglu(batch, swiglu_ranks(plan.swiglu, first, end - first), {scratch, scratch, f32_out, f32_out}, err))
+            return refuse_dispatch(err, "SwiGLU");
+        first = end;
+    }
+    return true;
+}
+
 bool encode_routed_experts(const Dispatcher &dispatcher,
                            CommandBatch &batch,
                            const RoutedExpertsRequest &req,
@@ -57,6 +70,7 @@ bool encode_routed_experts(const Dispatcher &dispatcher,
     bool any_gate_up_f11 = false;
     bool any_down_f11 = false;
     for (uint32_t t = 0; t < top_k; ++t) {
+        if (!plan.projects(t)) continue;
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
         if (!projection_buffers_match(slot.gate_up, err) || !projection_buffers_match(slot.down, err)) {
             return refuse_dispatch(err, "expert " + std::to_string(slot.expert_id));
@@ -78,22 +92,23 @@ bool encode_routed_experts(const Dispatcher &dispatcher,
     const DeviceBuffer *f32_out = trace_f32 ? req.scratch : nullptr;
 
     for (uint32_t t = 0; t < top_k; ++t) {
+        if (!plan.projects(t)) continue;
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
         const ProjectionBuffers bufs{slot.gate_up.weights, slot.gate_up.exceptions, req.input, req.scratch, f32_out};
         if (!dispatcher.encode_gemv(batch, plan.gate_up[t], bufs, req.gate_up_variant, err)) {
             return refuse_dispatch(err, "rank " + std::to_string(t) + " gate_up");
         }
     }
-    if (!dispatcher.encode_swiglu(batch, plan.swiglu, {req.scratch, req.scratch, f32_out, f32_out}, err)) {
-        return refuse_dispatch(err, "SwiGLU");
-    }
+    if (!encode_routed_swiglu(dispatcher, batch, plan, req.scratch, f32_out, err)) return false;
     for (uint32_t t = 0; t < top_k; ++t) {
+        if (!plan.projects(t)) continue;
         const ReadyExpertSlot &slot = req.slots[plan.slot_index[t]];
         const ProjectionBuffers bufs{slot.down.weights, slot.down.exceptions, req.scratch, req.scratch, f32_out};
         if (!dispatcher.encode_gemv(batch, plan.down[t], bufs, req.down_variant, err)) {
             return refuse_dispatch(err, "rank " + std::to_string(t) + " down");
         }
     }
+    if (!req.sum) return true;
     const WeightedSumBuffers sum_bufs{req.scratch, req.output, f32_out, trace_terms ? req.scratch : nullptr};
     if (!dispatcher.encode_weighted_sum(batch, plan.sum, sum_bufs, err)) {
         return refuse_dispatch(err, "weighted sum");

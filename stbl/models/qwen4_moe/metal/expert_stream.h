@@ -219,10 +219,12 @@ public:
     // hold `leased.key` and be of `leased.generation`. Fills both projections with the slot's
     // exceptions, or the global list. The result is valid while the lease's pin lasts.
     bool ready_slot(const stbl::metal::cache::LeasedSlot &leased, ReadyExpertSlot &out, std::string &error) const;
-    // Every slot of a lease that wait() reported ready, in the order of the lease's keys.
+    // Every slot of a lease that wait() reported ready, in the order of the lease's keys. Without
+    // that wait, `at_acquire` takes only the slots that were ready and pinned when acquire returned.
     bool ready_slots(const stbl::metal::cache::RouteLease &lease,
                      std::vector<ReadyExpertSlot> &out,
-                     std::string &error) const;
+                     std::string &error,
+                     bool at_acquire = false) const;
 
     // Loads every expert of the catalog, top_k of a layer at a time, and returns once all are ready.
     // With a cache that holds them all nothing is evicted afterwards, so no later lookup misses.

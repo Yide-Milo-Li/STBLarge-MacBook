@@ -25,7 +25,7 @@ cache.release(lease);            // or cache.quarantine(lease) if the batch's co
 cache.prefetch(guesses, n, error);  // optional: a later layer's likely experts
 ```
 
-`acquire` pins the slots that are ready and starts a demand read for every key that holds no slot. A miss takes a free slot, or evicts the least recently used slot that nothing depends on. If no slot can be taken the call fails and the lease stays empty. `wait` accepts a timeout and reports which key is still loading. Each leased slot says whether its key was cached (`cached`), whether through the prefetch hinted for the layer (`prefetched`), and whether it was ready when `acquire` returned (`ready`), so a caller can count the lookups that had to wait.
+`acquire` pins the slots that are ready and starts a demand read for every key that holds no slot. A miss takes a free slot, or evicts the least recently used slot that nothing depends on. If no slot can be taken the call fails and the lease stays empty. `wait` accepts a timeout and reports which key is still loading. Each leased slot says whether its key was cached (`cached`), whether through the prefetch hinted for the layer (`prefetched`), and whether it was ready when `acquire` returned (`ready`), so a caller can count the lookups that had to wait. A slot that was ready is pinned from then on, and a batch may read it before `wait`.
 
 ## Slot rules
 
@@ -83,6 +83,32 @@ The next layer's router runs once more, on the streams as they are after this la
 [ExpertGuess](../../stbl/models/qwen4_moe/metal/expert_guess.h) decides which of them are worth a read. It counts how often an expert without a slot was routed after all, by its distance from the eighth logit of its best column and by the number of forwards since the layer last routed it. An expert is read if that happened in at least a quarter of the cases, the likeliest first. The counts start empty with the model and follow the text.
 
 [Measurements](results.md#guesses-in-decode).
+
+## Ready experts first
+
+With `STBL_METAL_EARLY_EXPERTS=1` a layer that waits for reads does not leave the GPU idle. Right after `acquire`, the decoder commits
+an early batch with the gate/up projections, the SwiGLU and the down projections of the experts that were `ready`, for every position
+that routes to them. The layer's next batch has the same for the other experts, then the weighted sums and the rest as usual. The
+draft layer does the same. It is off by default.
+
+Every rank writes its own part of the scratch, and the sums read the parts in the router's order. The split therefore does not show in
+any bit of the output, and no expert is computed twice.
+
+- The next batch is committed as soon as the reads have landed, even if the early one still runs. `Dispatcher::commit_after` allows that
+  for one named batch. Both are on one queue and Metal tracks their buffers, so the GPU finishes the early batch first.
+- The lease covers both batches. Its slots are released only after both have ended, also when a read fails or misses its deadline. If
+  the end of either is unknown, all slots of the lease are quarantined.
+- The GPU is [kept awake](results.md#a-gpu-that-stays-awake) only after the early batch has ended.
+- An early batch needs at least `kMinEarlyJobs` [jobs](../../stbl/metal/engine/stbl_api.cpp), one for each position that an expert is for.
+
+With `STBL_METAL_WAIT_STATS=1` the engine prints one line for the main layers and one for the draft layer when it closes:
+
+```text
+[metal-early] main batches N experts N jobs N gpu_ms T overtaken N idle_ms T
+```
+
+`overtaken` counts the early batches that still ran when the last read had landed. `idle_ms` is the time from the end of the others to
+the end of their reads. The `[metal-wait]` line leaves early batches out.
 
 ## Capacity
 

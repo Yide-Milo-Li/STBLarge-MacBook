@@ -91,6 +91,11 @@ enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 
 // Decode reads up to six likely experts of the next layer ahead, by default only with room for many more.
 constexpr uint32_t kDecodeGuesses = 6, kGuessSlots = 1024;
 
+// The fewest jobs (an expert for one position) worth a submission of their own during expert reads. Not
+// tuned: on an M5 Pro a job takes about 14 us of the GPU in decode with drafts, and fewer than these save
+// less than encoding and committing them is likely to cost.
+constexpr uint32_t kMinEarlyJobs = 4;
+
 }  // namespace
 
 struct stbl_model {
@@ -360,6 +365,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
                        !prefetch_on_fill && stream_config.capacity < all;
     config.decode_guesses = guess ? kDecodeGuesses : 0;
+    // The small model routes only four experts a position, so there the smallest batch will do.
+    config.early_jobs = draft_option("STBL_METAL_EARLY_EXPERTS", 0) ? (fixture ? 1 : kMinEarlyJobs) : 0;
     stream_config.prefetch_round = prefetch_on_fill ? s.top_k : config.decode_guesses;
     stream_config.prefetch_after_prompt = guess;
     const bool warm = draft_option("STBL_METAL_KEEP_WARM", stream_weights);

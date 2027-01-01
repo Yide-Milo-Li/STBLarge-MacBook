@@ -39,6 +39,8 @@ uint64_t align16(uint64_t n) {
     return (n + 15ull) & ~15ull;
 }
 
+constexpr uint8_t kEarlyPart = 3;  // of submit()
+
 bool refuse(std::string &error, const std::string &why) {
     error = why;
     return false;
@@ -85,7 +87,15 @@ bool load_forward_libraries(Dispatcher &d, const std::string &dense_path, const 
 }
 
 Qwen4Decoder::Qwen4Decoder(const Dispatcher &dispatcher, ExpertStream &stream) : disp_(dispatcher), stream_(stream) {}
-Qwen4Decoder::~Qwen4Decoder() = default;
+Qwen4Decoder::~Qwen4Decoder() {
+    const char *stats = std::getenv("STBL_METAL_WAIT_STATS");
+    const EarlyExperts &e = early_total_;
+    if (!e.batches || !stats || strcmp(stats, "1")) return;
+    fprintf(stderr, "[metal-early] %s batches %llu experts %llu jobs %llu gpu_ms %.1f overtaken %llu idle_ms %.1f\n",
+            weights_.shape.ple_layer < layers_ ? "main" : "mtp", static_cast<unsigned long long>(e.batches),
+            static_cast<unsigned long long>(e.experts), static_cast<unsigned long long>(e.jobs), e.gpu_us * 1e-3,
+            static_cast<unsigned long long>(e.overtaken), e.idle_us * 1e-3);
+}
 
 static MoeSublayerShape decoder_moe_shape(const ModelShape &s) {
     MoeSublayerShape shape;
@@ -609,7 +619,7 @@ void Qwen4Decoder::load_state(const void *src, size_t length) {
     trace_new_sequence("load");
 }
 
-bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err) {
+bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeError &err, bool early) {
     STBL_PREFILL_OBSERVE(trace->mark(batch, "routed"));
     ForwardProfile::Scope timer(batch, forward_profile_ ? &forward_profile_->layers[layer].routed : nullptr);
     const LayerArea &a = layout_.layers[layer];
@@ -617,18 +627,21 @@ bool Qwen4Decoder::encode_routed(uint32_t layer, CommandBatch &batch, ComputeErr
     // Every encode is against slots the lease pins now: ready, holding the routed keys, of the
     // leased generation. A slot the cache gave to another key since would hold other weights.
     std::string why;
-    if (lease_.empty() || lease_layer_ != layer || lease_position_ != position_ || !stream_.ready_slots(lease_, slots_, why)) {
+    if (lease_.empty() || lease_layer_ != layer || lease_position_ != position_ ||
+        !stream_.ready_slots(lease_, slots_, why, early)) {
         err.field = "lease";
         err.message = why.empty() ? "no lease of layer " + std::to_string(layer) + "'s routes for this forward" : why;
         return false;
     }
-    if (columns_) return encode_union(layer, batch, err);
+    if (columns_) return encode_union(layer, batch, err, early);
     MoeSublayerRequest req;
     req.shape = moe_shape();
-    req.parts = kMoePartRouted | kMoePartCombine;
+    req.parts = early ? kMoePartRouted : kMoePartRouted | kMoePartCombine;
     if (!set_routes(req, routes_[layer], err)) return false;
     req.slots = slots_.data();
     req.slot_count = slots_.size();
+    req.ranks = early ? early_ranks_[0] : ~early_ranks_[0];
+    req.sum = !early;
     req.gate_up_variant = config_.gate_up_variant;
     req.down_variant = config_.down_variant;
     req.shared = &shareds_[layer];
@@ -899,8 +912,18 @@ bool Qwen4Decoder::project_head(CommandBatch &batch, ComputeError &err) const {
     return encode_projection(disp_, batch, s.vocab, s.hidden, head_, x, {&logits_, 0}, err);
 }
 
+bool Qwen4Decoder::drain_early() {
+    if (!early_.in_flight()) return true;
+    GemvTiming timing;
+    ComputeError ignored;
+    disp_.wait(early_, timing, ignored);
+    return !early_.in_flight();
+}
+
 void Qwen4Decoder::end_sequence(bool uncertain) {
     failed_ = true;
+    // The early batch reads slots that are given up below and writes buffers that a restart uses.
+    uncertain |= !drain_early();
     uncertain_ |= uncertain;
     // A failed step has no next acquire to retire its speculative holds.
     if (guess_ || likely_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
@@ -939,8 +962,47 @@ bool Qwen4Decoder::release_routes(std::string &error) {
     return true;
 }
 
+bool Qwen4Decoder::submit_early(uint32_t layer, DecodeTokenReport &report, std::string &error) {
+    early_ranks_ = {};
+    if (!config_.early_jobs) return true;
+    const std::vector<cache::LeasedSlot> &slots = lease_.slots();
+    std::array<uint32_t, kForwardWidth> ranks = {};
+    uint32_t experts = 0, jobs = 0;
+    for (uint32_t i = 0; i < slots.size(); ++i) {  // in the order of union_, or of the ranks of a single position
+        if (!slots[i].ready) continue;
+        ++experts;
+        if (!columns_) ranks[0] |= 1u << i, ++jobs;
+        else for (const auto &pair : union_[i].pairs) ranks[pair.column] |= 1u << pair.rank, ++jobs;
+    }
+    if (experts == slots.size() || jobs < config_.early_jobs) return true;
+    early_ranks_ = ranks;
+    const Encode encode = [&](CommandBatch &batch, ComputeError &err) { return encode_routed(layer, batch, err, true); };
+    if (!submit(layer + 1, kEarlyPart, true, encode, report, error)) return false;
+    for (EarlyExperts *e : {&report.early, &early_total_}) ++e->batches, e->experts += experts, e->jobs += jobs;
+    return true;
+}
+
+bool Qwen4Decoder::complete(CommandBatch &batch, uint32_t layer, GemvTiming &timing, std::string &error) {
+    ComputeError cerr;
+    bool completed = disp_.wait(batch, timing, cerr);
+    if (completed && device_fault_ && device_fault_(position_, layer)) {
+        completed = false;
+        cerr = {"command_batch", "injected: the GPU reported an error"};
+    }
+    if (!completed) {
+        // wait() reports a GPU error after the batch has ended: nothing uses the buffers any more,
+        // so the sequence can start over.
+        submitted_ = batch.in_flight();
+        return fail(layer, "wait", cerr.format(), error, submitted_);
+    }
+    if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
+    return true;
+}
+
 bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error) try {
-    CommandBatch batch;
+    const bool early = part == kEarlyPart;
+    CommandBatch own;
+    CommandBatch &batch = early ? early_ : own;
     ComputeError cerr;
     double encode_us = 0.0;
     Clock::time_point commit_start;
@@ -954,30 +1016,40 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
         if (reads_slots && hook_) hook_(position_, layer - 1, attempt, slots_);
         if (forward_profile_) commit_start = Clock::now();
         STBL_PREFILL_OBSERVE(trace->commit_start = Clock::now());
-        if (disp_.commit(batch, cerr)) break;
+        if (early ? disp_.commit_early(batch, cerr) : early_.in_flight() ? disp_.commit_after(batch, early_, cerr)
+                                                                         : disp_.commit(batch, cerr)) break;
         if (cerr.field != "f11_binding" || attempt != 0 || !reads_slots) return fail(layer, "commit", cerr.format(), error);
         ++report.rebuilt_batches;
+    }
+    if (early) {
+        early_start_ = Clock::now();
+        report.encode_us += encode_us;
+        // Its GPU time is not known yet and goes to the report only.
+        STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now(); trace->submitted(batch.dispatches(), 0, encode_us));
+        return true;
     }
     submitted_ = true;
     GemvTiming timing;
     const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
     STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now());
-    bool completed = disp_.wait(batch, timing, cerr);
-    if (completed && device_fault_ && device_fault_(position_, layer)) {
-        completed = false;
-        cerr = {"command_batch", "injected: the GPU reported an error"};
-    }
-    if (!completed) {
-        // wait() reports a GPU error after the batch has ended: nothing uses the buffers any more,
-        // so the sequence can start over.
-        submitted_ = batch.in_flight();
-        return fail(layer, "wait", cerr.format(), error, submitted_);
-    }
+    if (!complete(batch, layer, timing, error)) return false;
     if (forward_profile_) {
         const double commit_us = std::chrono::duration<double, std::micro>(wait_start - commit_start).count();
         forward_profile_->submits.push_back({timing.dispatches, commit_us, us_since(wait_start)});
     }
-    if (wait_fault_ && !wait_fault_(position_, layer)) return fail(layer, "wait", "injected: the completion was not reported", error, true);
+    if (early_.in_flight()) {
+        // The device ran it first, so this does not block. Its error would make the batch above meaningless.
+        GemvTiming before;
+        if (!complete(early_, layer, before, error)) return false;
+        const double idle_us = std::chrono::duration<double, std::micro>(loaded_at_ - early_start_).count() - before.end_seconds * 1e6;
+        report.dispatches += before.dispatches;
+        report.gpu_us += before.gpu_seconds * 1e6;
+        for (EarlyExperts *e : {&report.early, &early_total_}) {
+            e->gpu_us += before.gpu_seconds * 1e6;
+            e->overtaken += idle_us < 0.0;
+            e->idle_us += std::max(idle_us, 0.0);
+        }
+    }
     submitted_ = false;
     if (reads_slots) lease_read_ = true;
     STBL_PREFILL_OBSERVE(trace->submitted(timing.dispatches, timing.gpu_seconds * 1e6, encode_us));
@@ -1201,6 +1273,10 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             if (slot.cached) ++report.late_hits;
         }
         if (stalled) ++report.stalled_layers;
+        report.lookup_us += us_since(start);
+        // Before the guesses: their reads cannot start yet, but the device can.
+        if (!submit_early(layer, report, error)) return false;
+        start = Clock::now();
         // Demand may have taken the last free slots. Never evict for a guess.
         // A prediction is only a hint. The next layer selects its own ranks.
         if (fill && slots_cache.free_slots() >= round) {
@@ -1227,6 +1303,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         start = Clock::now();
         if (stalled) disp_.keep_warm(true);
         const cache::WaitResult waited = slots_cache.wait(lease_, config_.slot_wait_ms, why);
+        loaded_at_ = Clock::now();
         if (stalled) disp_.keep_warm(false);
         report.read_wait_us += us_since(start);
         if (waited != cache::WaitResult::kReady) {

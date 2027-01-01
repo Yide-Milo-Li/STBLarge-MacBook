@@ -100,6 +100,9 @@ struct Qwen4DecoderConfig {
     // Charge staging to the startup budget even if no query needs it yet.
     bool lazy_staging = false;
     bool balance_prefill = false;
+    // While a layer waits for expert reads, the device already projects the experts that are ready, if
+    // they have at least this many jobs, one for each position that an expert is for. 0 turns it off.
+    uint32_t early_jobs = 0;
 
     bool tiered_kv() const { return kv.hot && kv.hot < context; }
     // The last query sees at most context - 1 committed positions. Draft extensions cannot evict more.
@@ -173,10 +176,19 @@ struct DecodeBatchTime {
     float done_us = 0.0f;   // from the token's start to the batch's completion
 };
 
+// The early batches: what a layer's experts that needed no read gave the device to do during the reads
+// of the others. An expert has one job for each position that routes to it.
+struct EarlyExperts {
+    uint64_t batches = 0, experts = 0, jobs = 0;
+    uint64_t overtaken = 0;  // batches that still ran when the last read had landed
+    double gpu_us = 0.0;
+    double idle_us = 0.0;    // from the end of each batch to the end of the wait for the reads
+};
+
 // What one token cost and how its lookups went.
 struct DecodeTokenReport {
     uint64_t position = 0;
-    uint32_t batches = 0;
+    uint32_t batches = 0;  // here, in batch_us and in batch_times without the early ones
     uint32_t dispatches = 0;
     uint32_t rebuilt_batches = 0;  // encoded again after a commit refused with f11_binding
 
@@ -202,6 +214,7 @@ struct DecodeTokenReport {
     uint32_t late_hits = 0;       // cached, still loading at the lookup
     uint32_t stalled_layers = 0;  // layers with a slot that was not ready at the lookup
     uint32_t guesses = 0;         // keys hinted
+    EarlyExperts early;
     std::vector<DecodeBatchTime> batch_times;  // in the order the batches ran
 };
 
@@ -209,6 +222,7 @@ class Qwen4Decoder {
 public:
     // Called before each commit of a batch that reads routed slots: the layer whose routed experts
     // the batch holds, the attempt (0, or 1 after a rebuild) and the slots it was encoded against.
+    // An early batch has the slots that were ready, and the layer's next batch all of them.
     // For tests that invalidate a binding between encode and commit.
     using CommitHook = std::function<void(uint64_t position, uint32_t layer, uint32_t attempt,
                                           const std::vector<ReadyExpertSlot> &slots)>;
@@ -287,7 +301,8 @@ public:
     void set_route_guess(RouteGuess guess) { guess_ = std::move(guess); }
 
     // Called after each batch has completed, with the layer the batch begins (the layer count
-    // for the head). A false return or an exception stands for a completion that was not reported:
+    // for the head). An early batch follows the batch that uses its results, with the same layer.
+    // A false return or an exception stands for a completion that was not reported:
     // the decoder then does not know whether the batch still runs. For fault tests.
     using WaitFault = std::function<bool(uint64_t position, uint32_t layer)>;
     void set_wait_fault(WaitFault fault) { wait_fault_ = std::move(fault); }
@@ -374,8 +389,12 @@ private:
     stbl::metal::compute::DeviceSpan at(uint64_t offset) const { return {&work_, offset}; }
     MoeSublayerShape moe_shape() const;
 
-    bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
-    bool encode_union(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err);
+    // The routed experts that the early batch has not projected, their sums and the combine. With
+    // `early` the projections of early_ranks_ alone.
+    bool encode_routed(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
+                       bool early = false);
+    bool encode_union(uint32_t layer, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err,
+                      bool early);
     bool prepare_fold(std::string &error);
     bool encode_fold(uint32_t keep, stbl::metal::compute::CommandBatch &batch, stbl::metal::compute::ComputeError &err) const;
     bool encode_shared_columns(uint32_t layer, bool ahead, stbl::metal::compute::CommandBatch &batch,
@@ -403,7 +422,15 @@ private:
 
     // Begins, encodes, commits and waits for one batch. `reads_slots` batches hold the routed
     // experts of the layer before `layer` and are rebuilt once after an f11_binding refusal.
+    // The early batch (kEarlyPart) is only committed. The next submit() runs behind it and waits for both.
     bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
+    // Commits the early batch of the layer that lease_ was just acquired for, if that is worth it.
+    bool submit_early(uint32_t layer, DecodeTokenReport &report, std::string &error);
+    // Waits for a batch of submit() and applies the fault hooks.
+    bool complete(stbl::metal::compute::CommandBatch &batch, uint32_t layer, stbl::metal::compute::GemvTiming &timing,
+                  std::string &error);
+    // Returns once the early batch has ended, whatever its result. False if that is not known.
+    bool drain_early();
     bool fail(uint32_t layer, const char *stage, const std::string &why, std::string &error, bool uncertain = false);
     // Gives up what a failed step holds and refuses further steps.
     void end_sequence(bool uncertain);
@@ -455,6 +482,10 @@ private:
     uint32_t lease_layer_ = 0;
     uint64_t lease_position_ = 0;
     bool lease_read_ = false;  // the batch that reads the leased slots has completed
+    stbl::metal::compute::CommandBatch early_;              // in flight from submit_early() to the next submit()
+    std::array<uint32_t, kForwardWidth> early_ranks_ = {};  // by column, the ranks it projects, one bit each
+    std::chrono::steady_clock::time_point early_start_, loaded_at_;  // its commit, the end of the wait for the slots
+    EarlyExperts early_total_;
     std::chrono::steady_clock::time_point token_start_;
     std::vector<ReadyExpertSlot> slots_;
     CommitHook hook_;

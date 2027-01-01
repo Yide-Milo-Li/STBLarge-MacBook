@@ -709,6 +709,37 @@ int main(int argc, char **argv) {
                                                   busy) &&
                       busy.field == "buffers",
                   "control_exc_overflow", "overflowing control exception length was accepted");
+
+            // A batch that reads what one in flight writes is refused, unless it is committed behind it. The
+            // long batch is still running then, and its last dispatch writes the input of the other.
+            SwiGluView half;
+            half.inter = sc.rows / 2;
+            half.gate_up_bf16 = pv_bf16.output_bf16;
+            half.mid_bf16 = shared.slice(pending.output_f32.length_bytes, sc.rows);
+            const SwiGluBuffers half_bufs{&y16_bf16, &shared, nullptr, nullptr};
+            auto *mid = static_cast<uint8_t *>(shared.contents()) + half.mid_bf16.offset_bytes;
+            CHECK(disp->run_gemv(pv_bf16, bf_bufs, err) && disp->run_swiglu(half, half_bufs, err), "after_serial", err.format());
+            const std::vector<uint8_t> want(mid, mid + sc.rows);
+            bool behind = true;
+            for (int i = 0; i < 50 && behind; ++i) {
+                memset(y16_bf16.contents(), 0x5a, sc.rows * 2ull);
+                memset(mid, 0x5a, sc.rows);
+                CommandBatch early, after;
+                behind = disp->begin_batch(early, err);
+                for (uint32_t n = 2; n < 66 && behind; ++n) {
+                    ProjectionView extra = pending;
+                    extra.output_f32.offset_bytes = n * pending.output_f32.length_bytes;
+                    behind = disp->encode_gemv(early, extra, pending_bufs, kF11ControlVariant, err);
+                }
+                GemvTiming late;
+                behind = behind && disp->encode_gemv(early, pv_bf16, bf_bufs, kF11ControlVariant, err) &&
+                         disp->commit_early(early, err) && disp->begin_batch(after, err) &&
+                         disp->encode_swiglu(after, half, half_bufs, err) &&
+                         !disp->commit(after, busy) && busy.field == "in_flight" && disp->commit_after(after, early, err) &&
+                         disp->wait(after, timing, err) && disp->wait(early, late, err) && late.end_seconds > 0.0 &&
+                         late.end_seconds <= late.wall_seconds && !memcmp(mid, want.data(), want.size());
+            }
+            CHECK(behind, "after_early", "a batch behind one in flight was refused or read its input too soon: " + err.format());
             reports.push_back({"synchronous_in_flight_conflicts", sc.rows, sc.k, 0, g_failures == before});
         }
     }

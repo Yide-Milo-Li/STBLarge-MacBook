@@ -1255,6 +1255,13 @@ void test_batch_views_and_ledger() {
     CHECK(!ledger.admit(3, writes_written, err) && err.field == "in_flight" && ledger.in_flight() == 2,
           "ledger_write_of_written", "overlapping writes were admitted");
     CHECK(!ledger.admit(1, {}, err) && err.field == "in_flight", "ledger_same_id", "a submission was admitted twice");
+    // Behind a named submission only that one's conflicts are allowed. Here it is the second.
+    CHECK(!ledger.admit(3, writes_written, err, 1) && err.field == "in_flight" && ledger.in_flight() == 2,
+          "ledger_after_other", "naming one submission allowed a conflict with another");
+    CHECK(ledger.admit(3, writes_written, err, 2) && ledger.in_flight() == 3, "ledger_after", err.format());
+    CHECK(!ledger.admit(4, writes_written, err, 2) && err.field == "in_flight", "ledger_after_hides_nothing",
+          "a submission behind another left the ledger");
+    ledger.release(3);
     ledger.release(1);
     CHECK(ledger.in_flight() == 1 && ledger.admit(3, reads_written, err), "ledger_after_release", err.format());
     ledger.release(77);  // unknown: nothing to release
@@ -1351,6 +1358,49 @@ void test_routed_plan() {
               plan.sum.input_stride_elems == 2048 && plan.sum.sum_bf16.offset_bytes == 0 &&
               plan.sum.output_flags == kOutputBf16 && plan.sum.weights[7] == 0.125f,
           "routed_plan_sum", "weighted sum view");
+
+    // Two submissions share the ranks: one projects some of them, the other the rest and the sum. The first
+    // needs no slot for the experts it leaves out. Together they make the views of the whole request.
+    {
+        constexpr uint32_t some = 0xb6;  // ranks 1, 2, 4, 5 and 7: three runs
+        std::vector<ReadyExpertSlot> ready;
+        for (uint32_t t = 0; t < 8; ++t)
+            if (some >> t & 1u) ready.push_back(slots[want_slot[t]]);
+        RoutedExpertsRequest first = req, rest = req;
+        first.ranks = some, first.sum = false;
+        first.slots = ready.data(), first.slot_count = ready.size();
+        rest.ranks = ~some;
+        RoutedExpertsPlan a, b;
+        CHECK(plan_routed_experts(first, a, err) && a.ranks == some && a.dispatches == 2 * 5 + 3, "routed_plan_some", err.format());
+        CHECK(plan_routed_experts(rest, b, err) && b.ranks == 0x49 && b.dispatches == 2 * 3 + 3 + 1, "routed_plan_rest", err.format());
+        bool split_ok = true;
+        for (uint32_t t = 0; t < 8; ++t) {
+            const RoutedExpertsPlan &has = a.projects(t) ? a : b, &lacks = a.projects(t) ? b : a;
+            split_ok = split_ok && lacks.gate_up[t].rows == 0 && lacks.down[t].rows == 0 &&
+                       has.gate_up[t].weights.offset_bytes == plan.gate_up[t].weights.offset_bytes &&
+                       has.gate_up[t].output_bf16.offset_bytes == plan.gate_up[t].output_bf16.offset_bytes &&
+                       has.down[t].input.offset_bytes == plan.down[t].input.offset_bytes &&
+                       has.down[t].output_bf16.offset_bytes == plan.down[t].output_bf16.offset_bytes;
+        }
+        CHECK(split_ok, "routed_plan_split", "the parts are not the views of the whole request");
+        first.slot_count = ready.size() - 1;
+        CHECK(!plan_routed_experts(first, a, err) && err.field == "slots", "routed_plan_some_missing", err.format());
+        first.ranks = 0;
+        CHECK(!plan_routed_experts(first, a, err) && err.field == "ranks", "routed_plan_no_work", err.format());
+        rest.ranks = 0;
+        CHECK(plan_routed_experts(rest, b, err) && b.dispatches == 1, "routed_plan_sum_only", err.format());
+
+        RoutedExpertsRequest trace = req;
+        trace.trace_flags = kRoutedTraceF32;
+        trace.scratch_slice = BufferSlice{400, 1 << 20, 65536, 229376};
+        CHECK(plan_routed_experts(trace, b, err), "routed_plan_trace", err.format());
+        const SwiGluView part = swiglu_ranks(b.swiglu, 4, 2);
+        CHECK(validate_swiglu_view(part, err) && part.count == 2 && part.gate_up_bf16.offset_bytes == 65536 + 4 * 2048 &&
+                  part.gate_up_bf16.length_bytes == 2 * 2048 && part.mid_bf16.offset_bytes == 65536 + 16384 + 4 * 1024 &&
+                  part.mid_f32.offset_bytes == 65536 + 106496 + 4 * 2048 && part.silu_f32.offset_bytes == 65536 + 90112 + 4 * 2048 &&
+                  part.silu_f32.length_bytes == 2 * 2048,
+              "swiglu_ranks", err.format());
+    }
 
     // The same routes over the slots in another order resolve to the same experts.
     std::vector<ReadyExpertSlot> shuffled(slots.rbegin(), slots.rend());

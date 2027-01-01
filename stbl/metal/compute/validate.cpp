@@ -462,9 +462,10 @@ bool validate_combine_view(const CombineView &view, ComputeError &err) {
     return true;
 }
 
-bool InFlightLedger::check_available(const std::vector<SliceUse> &uses, ComputeError &err) const {
+bool InFlightLedger::check_available(const std::vector<SliceUse> &uses, ComputeError &err, uint64_t after) const {
     err = ComputeError{};
     for (const Entry &other : entries_) {
+        if (other.submission == after) continue;
         for (const SliceUse &mine : uses) {
             for (const SliceUse &theirs : other.uses) {
                 if ((mine.write || theirs.write) && slices_overlap(mine.slice, theirs.slice)) {
@@ -481,14 +482,14 @@ bool InFlightLedger::check_available(const std::vector<SliceUse> &uses, ComputeE
     return true;
 }
 
-bool InFlightLedger::admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err) {
+bool InFlightLedger::admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err, uint64_t after) {
     err = ComputeError{};
     for (const Entry &other : entries_) {
         if (other.submission == submission) {
             return set_err(err, "in_flight", "submission " + std::to_string(submission) + " is already in flight");
         }
     }
-    if (!check_available(uses, err)) {
+    if (!check_available(uses, err, after)) {
         return false;
     }
     entries_.push_back(Entry{submission, uses});

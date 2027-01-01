@@ -51,17 +51,18 @@ struct SliceUse {
 
 // The buffer ranges of the submissions that were committed and have not completed. Two
 // submissions in flight run in no defined order, so neither may write a range the other reads
-// or writes; admit() refuses the second one. Reads of the same range (weights, a shared input)
-// are free. Not synchronized: callers serialize access (Dispatcher guards its ledger with an
+// or writes; admit() refuses the second one, unless its caller knows that the device runs them in
+// order and names the first as `after`. Reads of the same range (weights, a shared input) are free. Not synchronized: callers serialize access (Dispatcher guards its ledger with an
 // internal mutex).
 class InFlightLedger {
 public:
     // False with field "in_flight" when `uses` conflicts with an admitted submission. Leaves the
     // ledger unchanged.
-    bool check_available(const std::vector<SliceUse> &uses, ComputeError &err) const;
+    bool check_available(const std::vector<SliceUse> &uses, ComputeError &err, uint64_t after = 0) const;
     // False with field "in_flight" when `uses` conflicts with an admitted submission. Nothing
     // is recorded then, so the caller can wait for the other submission and commit again.
-    bool admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err);
+    // `after` is at most one submission, 0 for none.
+    bool admit(uint64_t submission, const std::vector<SliceUse> &uses, ComputeError &err, uint64_t after = 0);
     void release(uint64_t submission);
     size_t in_flight() const { return entries_.size(); }
 

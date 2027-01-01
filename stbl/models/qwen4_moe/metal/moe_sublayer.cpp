@@ -96,6 +96,7 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
         bool any_gu_f11 = false;
         bool any_dn_f11 = false;
         for (uint32_t t = 0; t < top_k; ++t) {
+            if (!plan.routed.projects(t)) continue;
             const ReadyExpertSlot &slot = rreq.slots[plan.routed.slot_index[t]];
             auto proj_ok = [&](const ReadyProjection &p) {
                 return buffer_matches(p.weights, p.weights_slice, "slots", err) &&
@@ -122,6 +123,7 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
         const auto variant = down ? rreq.down_variant : rreq.gate_up_variant;
         const char *name = down ? "down" : "gate_up";
         for (uint32_t t = 0; t < top_k; ++t) {
+            if (!plan.routed.projects(t)) continue;
             const ReadyExpertSlot &slot = rreq.slots[plan.routed.slot_index[t]];
             const auto &p = down ? slot.down : slot.gate_up;
             if (!dispatcher.encode_gemv(batch, views[t], {p.weights, p.exceptions, down ? rreq.scratch : rreq.input, rreq.scratch, f32_out},
@@ -146,11 +148,7 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
     }
 
     // Wave 2: routed and shared SwiGLU (concurrent across distinct scratch regions).
-    if (do_routed) {
-        if (!dispatcher.encode_swiglu(batch, plan.routed.swiglu, {rreq.scratch, rreq.scratch, f32_out, f32_out}, err)) {
-            return refuse_dispatch(err, "SwiGLU");
-        }
-    }
+    if (do_routed && !encode_routed_swiglu(dispatcher, batch, plan.routed, rreq.scratch, f32_out, err)) return false;
     if (do_shared) {
         if (!dispatcher.encode_swiglu(batch, plan.shared.swiglu, {req.scratch, req.scratch, f32_out, f32_out}, err)) {
             return refuse_dispatch(err, "shared SwiGLU");
@@ -168,7 +166,7 @@ bool encode_moe_sublayer(const Dispatcher &dispatcher,
     }
 
     // Wave 4: routed weighted sum.
-    if (do_routed) {
+    if (do_routed && rreq.sum) {
         const bool trace_terms = (rreq.trace_flags & kRoutedTraceTerms) != 0;
         const WeightedSumBuffers sum_bufs{rreq.scratch, rreq.output, f32_out, trace_terms ? rreq.scratch : nullptr};
         if (!dispatcher.encode_weighted_sum(batch, plan.routed.sum, sum_bufs, err)) {

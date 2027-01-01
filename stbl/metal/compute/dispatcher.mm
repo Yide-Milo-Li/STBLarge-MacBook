@@ -483,6 +483,8 @@ struct CommandBatch::Impl {
     std::vector<EncodedF11Binding> f11_bindings;
     uint32_t dispatches = 0;
     State state = State::kEncoding;
+    bool early = false;              // commit_early()
+    id<MTLCommandBuffer> after = nil;  // commit_after(): the batch that the device finishes first
     std::chrono::steady_clock::time_point committed_at;
     double commit_seconds = 0.0;  // the same moment on the clock of the GPU times
 
@@ -654,6 +656,9 @@ struct Dispatcher::Impl {
 
     // The batch's state when it can take another dispatch; otherwise nullptr with err set.
     CommandBatch::Impl *open_batch(CommandBatch &batch, ComputeError &err) const;
+
+    // `after`: a batch in flight that this one may conflict with, or null.
+    bool commit(CommandBatch &batch, const CommandBatch::Impl *after, bool early, ComputeError &err) const;
 
     bool run_decode(const DecodeView &view,
                     const DecodeBuffers &bufs,
@@ -1746,7 +1751,21 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, 
 }
 
 bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
-    CommandBatch::Impl *b = impl_->open_batch(batch, err);
+    return impl_->commit(batch, nullptr, false, err);
+}
+
+bool Dispatcher::commit_early(CommandBatch &batch, ComputeError &err) const {
+    return impl_->commit(batch, nullptr, true, err);
+}
+
+bool Dispatcher::commit_after(CommandBatch &batch, const CommandBatch &early, ComputeError &err) const {
+    const CommandBatch::Impl *e = early.impl_.get();
+    if (!e || e->dispatcher_state != impl_->state) return set_err(err, "batch", "the early batch belongs to another Dispatcher");
+    return impl_->commit(batch, early.in_flight() ? e : nullptr, false, err);
+}
+
+bool Dispatcher::Impl::commit(CommandBatch &batch, const CommandBatch::Impl *after, bool early, ComputeError &err) const {
+    CommandBatch::Impl *b = open_batch(batch, err);
     if (!b) return false;
     if (b->dispatches == 0) {
         return set_err(err, "batch", "batch has no dispatch to commit");
@@ -1756,7 +1775,7 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
         std::lock_guard<std::mutex> lock(b->dispatcher_state->mu);
         if (!verify_f11_bindings_locked(b->f11_bindings, err)) {
             binding_failed = true;
-        } else if (!b->dispatcher_state->ledger.admit(b->submission, b->uses, err)) {
+        } else if (!b->dispatcher_state->ledger.admit(b->submission, b->uses, err, after ? after->submission : 0)) {
             return false;
         }
     }
@@ -1766,6 +1785,14 @@ bool Dispatcher::commit(CommandBatch &batch, ComputeError &err) const {
     }
     [b->enc endEncoding];
     b->enc = nil;
+    b->early = early;
+    if (after) b->after = after->cmd;
+    if (early && warm) {
+        // No batch outlives its Dispatcher, and waitUntilCompleted returns after the handlers.
+        KeepWarm *fillers = warm.get();
+        fillers->running();
+        [b->cmd addCompletedHandler:^(id<MTLCommandBuffer> done) { fillers->ended(done.GPUEndTime); }];
+    }
     b->state = CommandBatch::Impl::State::kInFlight;
     b->committed_at = std::chrono::steady_clock::now();
     b->commit_seconds = host_seconds();
@@ -1796,10 +1823,15 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
         if (succeeded) {
             const double start = b->cmd.GPUStartTime, end = b->cmd.GPUEndTime;
             WaitStats &w = b->dispatcher_state->waits;
-            ++w.submissions;
-            w.gpu += end - start;
-            w.commit_to_start += start - b->commit_seconds;
-            w.end_to_cpu += done_seconds - end;
+            // The thread waits for other things while an early batch runs, so its times are no gaps.
+            // A batch behind one can start at its end at the soonest.
+            if (!b->early) {
+                ++w.submissions;
+                w.gpu += end - start;
+                w.commit_to_start += b->after ? std::max(0.0, start - std::max(b->commit_seconds, double(b->after.GPUEndTime)))
+                                              : start - b->commit_seconds;
+                w.end_to_cpu += done_seconds - end;
+            }
             b->dispatcher_state->last_gpu_end = std::max(b->dispatcher_state->last_gpu_end, end);
         }
     }
@@ -1811,6 +1843,7 @@ bool Dispatcher::wait(CommandBatch &batch, GemvTiming &timing, ComputeError &err
     timing.dispatches = b->dispatches;
     timing.wall_seconds = std::chrono::duration<double>(done_at - b->committed_at).count();
     timing.gpu_seconds = b->cmd.GPUEndTime - b->cmd.GPUStartTime;
+    timing.end_seconds = b->cmd.GPUEndTime - b->commit_seconds;
     return true;
 }
 

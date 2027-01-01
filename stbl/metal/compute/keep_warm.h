@@ -66,6 +66,21 @@ public:
         cv_.notify_one();
     }
 
+    // running() before the commit of a batch that set(true) has to wait for, ended() from its
+    // completion handler, with its GPUEndTime.
+    void running() {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++running_;
+    }
+    void ended(double end) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            --running_;
+            last_end_ = std::max(last_end_, end);
+        }
+        cv_.notify_one();
+    }
+
     // Returns with nothing in flight.
     void stop() {
         {
@@ -100,6 +115,7 @@ kernel void keep_warm(device float *out [[buffer(0)]], uint i [[thread_position_
     mutable std::mutex mu_;
     std::condition_variable cv_;
     bool on_ = false, stop_ = false;
+    uint32_t running_ = 0;
     double last_end_ = 0.0, expires_ = 0.0;
     Stats stats_;
     std::thread thread_;
@@ -141,7 +157,7 @@ kernel void keep_warm(device float *out [[buffer(0)]], uint i [[thread_position_
             if (stop_) return false;
             const double now = host_seconds(), due = last_end_ + kIdle;
             if (now >= expires_) on_ = false;
-            if (!on_) cv_.wait(lock);
+            if (!on_ || running_) cv_.wait(lock);
             else if (now < due) cv_.wait_for(lock, std::chrono::duration<double>(due - now));
             else break;
         }

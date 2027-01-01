@@ -118,18 +118,21 @@ bool Qwen4Decoder::encode_shared_columns(uint32_t layer, bool ahead, CommandBatc
            (!ahead || project(routers_[layer + 1].weights, s.experts, s.hidden, x, at(a.ahead)));
 }
 
-bool Qwen4Decoder::encode_union(uint32_t layer, CommandBatch &batch, ComputeError &err) {
+bool Qwen4Decoder::encode_union(uint32_t layer, CommandBatch &batch, ComputeError &err, bool early) {
     const auto &a = layout_.layers[layer];
     const auto &m = layout_.moe;
     const uint64_t vec = uint64_t{shape().hidden} * 2;
     std::vector<MoeSublayerPlan> plans(columns_);
     for (uint32_t j = 0; j < columns_; ++j) {
+        if (early && !early_ranks_[j]) continue;
         MoeSublayerRequest req;
         req.shape = moe_shape();
-        req.parts = kMoePartRouted | kMoePartCombine;
+        req.parts = early ? kMoePartRouted : kMoePartRouted | kMoePartCombine;
         if (!set_routes(req, routes(layer, j), err)) return false;
         req.slots = slots_.data();
         req.slot_count = slots_.size();
+        req.ranks = early ? early_ranks_[j] : ~early_ranks_[j];
+        req.sum = !early;
         req.gate_up_variant = config_.gate_up_variant;
         req.down_variant = config_.down_variant;
         req.shared = &shareds_[layer];
@@ -149,6 +152,8 @@ bool Qwen4Decoder::encode_union(uint32_t layer, CommandBatch &batch, ComputeErro
     const auto *fp = config_.moe_trace & kMoeTraceF32 ? &work_ : nullptr;
     const auto wave = [&](bool down) {
         for (const auto &group : union_) {
+            // An expert is in the early batch for all of its columns or for none.
+            if (!plans[group.pairs.front().column].routed.projects(group.pairs.front().rank)) continue;
             if (f11_columns_ && group.pairs.size() > 1) {
                 const auto first = group.pairs.front();
                 const auto &slot = slots_[plans[first.column].routed.slot_index[first.rank]];
@@ -180,8 +185,9 @@ bool Qwen4Decoder::encode_union(uint32_t layer, CommandBatch &batch, ComputeErro
     };
     if (!wave(false)) return false;
     for (const auto &p : plans)
-        if (!disp_.encode_swiglu(batch, p.routed.swiglu, {&work_, &work_, fp, fp}, err)) return false;
+        if (!encode_routed_swiglu(disp_, batch, p.routed, &work_, fp, err)) return false;
     if (!wave(true)) return false;
+    if (early) return true;
     for (const auto &p : plans) {
         const auto *terms = config_.moe_trace & kMoeTraceTerms ? &work_ : nullptr;
         if (!disp_.encode_weighted_sum(batch, p.routed.sum, {&work_, &work_, fp, terms}, err)) return false;

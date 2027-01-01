@@ -149,6 +149,8 @@ struct MoeSublayerRequest {
     float weights[kMaxRoutedExperts] = {};
     const ReadyExpertSlot *slots = nullptr;
     size_t slot_count = 0;
+    uint32_t ranks = kEveryRank;  // this and the next as in RoutedExpertsRequest
+    bool sum = true;
     stbl::metal::compute::F11GemvVariant gate_up_variant = stbl::metal::compute::kF11ControlVariant;
     stbl::metal::compute::F11GemvVariant down_variant = stbl::metal::compute::kF11ControlVariant;
 

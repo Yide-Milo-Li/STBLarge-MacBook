@@ -301,6 +301,8 @@ bool plan_moe_sublayer(const MoeSublayerRequest &req, MoeSublayerPlan &plan, Com
         }
         rr.slots = req.slots;
         rr.slot_count = req.slot_count;
+        rr.ranks = req.ranks;
+        rr.sum = req.sum;
         rr.input = req.input;
         rr.input_slice = req.input_slice;
         rr.scratch = req.scratch;

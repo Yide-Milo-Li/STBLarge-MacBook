@@ -403,10 +403,12 @@ bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &
 
 bool ExpertStream::ready_slots(const cache::RouteLease &lease,
                                std::vector<ReadyExpertSlot> &out,
-                               std::string &error) const {
+                               std::string &error,
+                               bool at_acquire) const {
     out.clear();
     out.reserve(lease.slots().size());
     for (const cache::LeasedSlot &leased : lease.slots()) {
+        if (at_acquire && !leased.ready) continue;
         ReadyExpertSlot slot;
         if (!ready_slot(leased, slot, error)) {
             out.clear();
