@@ -178,6 +178,7 @@ class TieredSessions(unittest.TestCase):
 
     def test_same_session_and_cancelled_prefill(self):
         eng = self.engine()
+        eng.chunk_s = 1.0  # a prefill in one call, the default, cannot be stopped
         with no_state_arrays():
             ask(eng, self.first)
             old = eng.cur.ckpt_disk[0]
@@ -354,7 +355,8 @@ class TieredSessions(unittest.TestCase):
             with self.subTest(hot=hot), mock.patch.object(serve.Handler, "dev_mode", True), \
                     mock.patch.object(serve.Handler, "eng", eng, create=True):
                 if hot == "0":
-                    # A disconnect before the first prefill piece leaves the whole prompt pending.
+                    # A disconnect before the first prefill piece leaves the whole prompt pending. (The default is one call, not pieces.)
+                    eng.chunk_s = 1.0
                     ask(eng, self.first, alive=lambda: False)
                     self.assertEqual(list(eng.cur.hist), eng.cur.pending)
                 else:
