@@ -11,7 +11,7 @@ json_schema / tools / logprobs / stop / n 2 / completions, one client that leave
 one conversation id, then follow-ups that resume their conversations and checkpoints) and compares each request's output ids with
 the same request alone on serve.Engine (one request at a time). Counter-examples (broken variants) must make it fail.
 
-usage: test_serve_conc.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja, as test_serve.py)
+usage: test_serve_conc.py [--only GROUP,...] [CHECKPOINT_DIR]   (config.json and chat_template.jinja, as test_serve.py; --list: the groups)
 Exit status 0 only when every check passes and every counter-example is caught.
 """
 
@@ -218,7 +218,7 @@ class Server:
         H = type("H", (serve.Handler,), {"eng": eng, "dev_mode": dev})
         self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()  # (close() waits for one poll)
         self.port = self.httpd.server_address[1]
 
     def close(self):
@@ -399,7 +399,7 @@ def scenario(ckpt, slots, sgpu, refs=None, patch=None, rows=True):
         patch(stack, eng)
     srv = Server(eng)
     try:
-        res = run_reqs(srv.port, reqs)
+        res = run_reqs(srv.port, reqs, broken=patch)
         key1 = ("first", sgpu)
         if key1 not in refs:
             refs[key1] = reference(ckpt, reqs, sgpu)
@@ -419,9 +419,19 @@ def scenario(ckpt, slots, sgpu, refs=None, patch=None, rows=True):
     return res, ref, eng.events, logs, eng
 
 
-def run_reqs(port, reqs):
+def run_reqs(port, reqs, broken=None):
+    """Each request's result. broken (a counter-example): none is sent after one that is compared has hung, which catches it already."""
+    hung = threading.Event()
+
+    def go(r):
+        if hung.is_set():
+            return ("not sent",)
+        res = one(port, r)
+        if broken and res == ("http", -1) and r[0] not in UNCOMPARED:
+            hung.set()
+        return res
     with ThreadPoolExecutor(4) as ex:  # 4 clients at once
-        futs = [(r[0], ex.submit(one, port, r)) for r in reqs]
+        futs = [(r[0], ex.submit(go, r)) for r in reqs]
         out = {}
         for n, f in futs:
             try:
@@ -685,10 +695,16 @@ def check_nodraft(ckpt):
     caught("conc.nodraft.no_round", bool(bad), f"{len(bad)} requests differ from alone, e.g. {bad[:4]}")
 
 
-def check_mutants(ckpt, refs):
+def part(items, k, n):
+    """The k-th (from 1) of n stretches of items, which are all of them in their order."""
+    items = list(items)
+    return items[(k - 1) * len(items) // n:k * len(items) // n]
+
+
+def check_mutants(ckpt, refs, mutants):
     global TIMEOUT
     TIMEOUT = 20.0  # a broken variant may hang a request: it counts as failed after this long
-    for name, (patch, sgpu) in MUTANTS.items():
+    for name, (patch, sgpu) in mutants:
         try:
             if name in PAIR_MUTANTS:  # its own scenario (the scenario of both waves may or may not run into it)
                 same, seen, detail = PAIR_MUTANTS[name](ckpt, patch)
@@ -1709,36 +1725,35 @@ def m_req_t0(stack, eng):
     setattr_ctx(stack, type(eng), "req_t0", property(lambda self: box[0], lambda self, v: box.__setitem__(0, v)))
 
 
-def check_features(ckpt, mutants=True):
+def check_features(ckpt):
     for name, (ok, detail) in features(ckpt).items():
         say(name, ok, detail)
     ok, detail = check_pieces(ckpt)
     say("features.stream_pieces", ok, detail)
     ok, detail = prefill_stop(ckpt)
     say("features.prefill_stop", ok, detail)
-    if mutants:
-        def shared_alive(stack, eng):  # one stop check for every request's prefill (whoever set it last)
-            box = [None]
-            setattr_ctx(stack, type(eng), "pf_alive", property(lambda self: box[0], lambda self, v: box.__setitem__(0, v)))
-        ok, detail = prefill_stop(ckpt, shared_alive)
-        caught("conc.mutant: one prefill stop check for all requests", not ok, detail)
-    if mutants:
-        box = [False]
 
-        def put(v):  # (a stream's turn reads it 0.3 s after setting it; the others' writes land 0.1 s after their turns start: in between)
-            if v:
-                box[0] = v
-                time.sleep(0.3)
-            else:
-                time.sleep(0.1)
-                box[0] = v
 
-        def shared(stack, eng):  # one stream flag for every request (the flag of whoever set it last)
-            setattr_ctx(stack, type(eng), "pf_stream", property(lambda self: box[0], lambda self, v: put(v)))
-        ok, detail = check_pieces(ckpt, shared)
-        caught("conc.mutant: one prefill stream flag for all requests", not ok, detail)
-    if not mutants:
-        return
+def check_feature_mutants(ckpt):
+    def shared_alive(stack, eng):  # one stop check for every request's prefill (whoever set it last)
+        box = [None]
+        setattr_ctx(stack, type(eng), "pf_alive", property(lambda self: box[0], lambda self, v: box.__setitem__(0, v)))
+    ok, detail = prefill_stop(ckpt, shared_alive)
+    caught("conc.mutant: one prefill stop check for all requests", not ok, detail)
+    box = [False]
+
+    def put(v):  # (a stream's turn reads it 0.3 s after setting it; the others' writes land 0.1 s after their turns start: in between)
+        if v:
+            box[0] = v
+            time.sleep(0.3)
+        else:
+            time.sleep(0.1)
+            box[0] = v
+
+    def shared(stack, eng):  # one stream flag for every request (the flag of whoever set it last)
+        setattr_ctx(stack, type(eng), "pf_stream", property(lambda self: box[0], lambda self, v: put(v)))
+    ok, detail = check_pieces(ckpt, shared)
+    caught("conc.mutant: one prefill stream flag for all requests", not ok, detail)
     for name, (patch, check) in FEATURE_MUTANTS.items():
         try:
             ok, detail = features(ckpt, patch).get(check, (False, "no check"))
@@ -2417,6 +2432,9 @@ def check_prefill_order(ckpt):
                     ("between_calls", between_calls), ("calls_together", calls_together), ("ends_unread", ends_unread), ("ends_answered", ends_answered), ("writes_on", writes_on), ("whole_beside", whole_beside), ("slow_start", slow_start),
                     ("picked", picked), ("before_late", before_late), ("counted", counted)):
         say(f"conc.prefill_order.{name}", *f(ckpt))
+
+
+def check_prefill_order_mutants(ckpt):
     for name, f, patch in (("the prefill that came first goes first", short_first, m_first_come),
                            ("no limit on the chunks that go before an earlier request's", long_goes_on, m_no_limit),
                            ("a long prompt goes on in one call while another request is between two calls", chunk_rule, m_whole_between),
@@ -2822,38 +2840,27 @@ def check_budget_after(ckpt):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
-    ap.add_argument("--only", default="")
+    ap.add_argument("--only", default="", help="the groups to run, as in a,b (a also runs every a.*)")
+    ap.add_argument("--list", action="store_true", help="print the names of the groups")
     a = ap.parse_args()
+    c, refs = a.ckpt, {}
+    groups = {"same": lambda: check_same_as_alone(c, refs), "queue": lambda: (check_queue_and_errors(c), check_disconnect(c)),
+              "give_back": lambda: check_give_back(c), "prefill_order.checks": lambda: check_prefill_order(c),
+              "prefill_order.mutants": lambda: check_prefill_order_mutants(c), "time_parts": lambda: check_time_parts(c),
+              "budget": lambda: check_budget_after(c), "race": lambda: check_race(c), "nodraft": lambda: check_nodraft(c),
+              "calls": lambda: check_calls(c), "state_fails": lambda: check_state_fails(c), "switch_fails": lambda: check_switch_fails(c),
+              "features.checks": lambda: check_features(c), "features.mutants": lambda: check_feature_mutants(c),
+              **{f"mutants.{k}": lambda k=k: check_mutants(c, refs, part(MUTANTS.items(), k, 4)) for k in range(1, 5)}}
+    if a.list:
+        return print("\n".join(groups))
+    only = {n: [g for g in groups if f"{g}.".startswith(f"{n}.")] for n in a.only.split(",")} if a.only else {"": groups}
+    if unknown := [n for n, runs in only.items() if not runs]:
+        ap.error(f"--only: no group {', '.join(map(repr, unknown))} (--list names them)")
     os.environ["STBL_OFFICIAL"] = a.ckpt
-    refs = {}
     t0 = time.time()
-    if a.only in ("", "same"):
-        check_same_as_alone(a.ckpt, refs)
-    if a.only in ("", "queue"):
-        check_queue_and_errors(a.ckpt)
-        check_disconnect(a.ckpt)
-    if a.only in ("", "give_back"):
-        check_give_back(a.ckpt)
-    if a.only in ("", "prefill_order"):
-        check_prefill_order(a.ckpt)
-    if a.only in ("", "time_parts"):
-        check_time_parts(a.ckpt)
-    if a.only in ("", "budget"):
-        check_budget_after(a.ckpt)
-    if a.only in ("", "race"):
-        check_race(a.ckpt)
-    if a.only in ("", "nodraft"):
-        check_nodraft(a.ckpt)
-    if a.only in ("", "calls"):
-        check_calls(a.ckpt)
-    if a.only in ("", "state_fails"):
-        check_state_fails(a.ckpt)
-    if a.only in ("", "switch_fails"):
-        check_switch_fails(a.ckpt)
-    if a.only in ("", "features"):
-        check_features(a.ckpt, mutants=a.only == "features" or not a.only)
-    if a.only in ("", "mutants"):
-        check_mutants(a.ckpt, refs)
+    for g, check in groups.items():
+        if any(g in runs for runs in only.values()):
+            check()
     print(f"{RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught ({time.time() - t0:.0f} s)")
     sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
 
