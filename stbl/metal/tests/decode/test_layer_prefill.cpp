@@ -55,6 +55,24 @@ void check_retention_budget(const ModelShape &s, RoutedShape routed, cache::Cach
     }
 }
 
+// The device's default decides for switches that are unset or empty, and a set switch overrides it either way.
+void check_switch_defaults(const ModelShape &s, RoutedShape routed, cache::CacheConfig config) {
+    constexpr char layers[] = "STBL_METAL_LAYER_PREFILL", retain[] = "STBL_METAL_PREFILL_RETAIN";
+    config.prefetch_round = 0;
+    require(!unsetenv("STBL_METAL_LAYER_PREFILL_BYTES"), "clear prefill budget");
+    const auto budget = [&](bool on) { return layer_prefill_max_bytes(s, routed, 17, false, on); };
+    const auto table = [&](bool on) { return layer_prefill_retention_bytes(config, s.top_k, 1, on); };
+    for (const char *unset : {static_cast<const char *>(nullptr), ""}) {
+        for (const char *name : {layers, retain}) require(!(unset ? setenv(name, unset, 1) : unsetenv(name)), "clear a switch");
+        require(layer_prefill_budget(true) == 64ull << 20 && budget(true) && table(true), "the default did not turn prefill on");
+        require(!layer_prefill_budget() && !budget(false) && !table(false), "prefill is on without a default");
+    }
+    require(!setenv(layers, "0", 1) && !setenv(retain, "0", 1), "turn prefill off");
+    require(!layer_prefill_budget(true) && !budget(true) && !table(true), "0 did not override the default");
+    require(!setenv(layers, "1", 1) && !setenv(retain, "1", 1), "turn prefill on");
+    require(layer_prefill_budget(false) && budget(false) && table(false), "1 did not override the default");
+}
+
 void check_exception_prefix(const weights::WeightStore &store, const ExpertStream &stream, bool mtp) {
     const auto &es = store.catalog().expert_store;
     const auto &draft = es.layers.back();
@@ -681,6 +699,7 @@ int main(int argc, char **argv) try {
         check_lost_wait(caller, *decoder, *store, *stream);
     }
     check_retention_budget(s, config.shape, stream->cache().config());
+    check_switch_defaults(s, config.shape, stream->cache().config());
     std::cout << "PASS layer prefill flush charges, failed drafts, preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {

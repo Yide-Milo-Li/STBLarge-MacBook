@@ -940,13 +940,11 @@ int main(int argc, char **argv) try {
         std::vector<float> rows(n * row), reference(row), actual(row);
         int continuation = -1;
         uint64_t hits = 0, misses = 0;
-        const char *flag = getenv("STBL_METAL_LAYER_PREFILL");
-        const bool layered = flag && !strcmp(flag, "1");
         const std::string full_routes = dir + "/full_routes";
-        if (layered) setenv("STBL_DUMP_ROUTES", full_routes.c_str(), 1);
+        setenv("STBL_DUMP_ROUTES", full_routes.c_str(), 1);
         {
             Opened full(ckpt, n + 1, 512);
-            if (layered) unsetenv("STBL_DUMP_ROUTES");
+            unsetenv("STBL_DUMP_ROUTES");
             check(stbl_step_n(full.m, prompt.data(), n, rows.data(), choices.data()) == 0, "long stbl_step_n");
             check(!memcmp(rows.data(), all.data(), all.size() * sizeof(float)), "stbl_step_n lost early rows");
             for (int i = 0; i < ctx; ++i) check(choices[i] == nx[i], "stbl_step_n lost early choices");
@@ -958,6 +956,12 @@ int main(int argc, char **argv) try {
         const int last = stbl_prefill(prefix.m, prompt.data(), n, actual.data());
         check(last >= 0 && last == choices.back() && !memcmp(rows.data() + (n - 1) * row, actual.data(), row * sizeof(float)),
               "long prefill changed the final prediction or logits");
+        // Without the switch the device decides which way the prompt went.
+        uint64_t spans[5] = {};
+        check(stbl_metal_prefill_stats(prefix.m, spans, 5) == 5, "prefill statistics");
+        const bool layered = spans[0];
+        const char *flag = getenv("STBL_METAL_LAYER_PREFILL");
+        check(!flag || !*flag || layered == !strcmp(flag, "1"), "the prefill did not follow its switch");
         check(stbl_step(prefix.m, last, actual.data()) == continuation && !memcmp(reference.data(), actual.data(), row * sizeof(float)),
               "long prefill changed the next prediction or logits");
         uint64_t found = 0, loaded = 0;
@@ -973,7 +977,6 @@ int main(int argc, char **argv) try {
             std::ifstream file(full_routes, std::ios::binary);
             std::vector<int32_t> ids((n + 1) * s.qsa.size() * s.top_k);
             check(bool(file.read(reinterpret_cast<char *>(ids.data()), ids.size() * sizeof(int32_t))), "short route dump");
-            unlink(full_routes.c_str());
             std::vector<bool> seen(s.qsa.size() * s.experts);
             for (size_t i = 0; i < n * s.qsa.size() * s.top_k; ++i) {
                 check(ids[i] >= 0 && uint32_t(ids[i]) < s.experts, "invalid expert in route dump");
@@ -987,7 +990,8 @@ int main(int argc, char **argv) try {
             check(hits == found && misses == loaded && found + loaded > batched,
                   "long prefill changed expert lookups");
         }
-        std::cout << "PASS 64-token prefill and continuation match all-row decode\n";
+        unlink(full_routes.c_str());
+        std::cout << "PASS 64-token " << (layered ? "layer-wise" : "chunked") << " prefill and continuation match all-row decode\n";
     }
 
     // Model C, for a small model only: more slots than the model has experts. Every expert is

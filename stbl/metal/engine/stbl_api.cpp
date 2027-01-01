@@ -25,6 +25,9 @@
 // STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights, and 0 does not. Unset, the device
 // decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
+// STBL_METAL_LAYER_PREFILL=1 takes a prompt through one layer at a time, and 0 eight positions through all
+// layers. Unset, the device decides, as for STBL_METAL_PREFILL_PIPELINE and STBL_METAL_PREFILL_RETAIN.
+//
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
 // STBL_METAL_KV_HOT=N keeps the attention keys and values of the last N positions in memory, a multiple
@@ -353,6 +356,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     config.kv.hot = plan.hot;
     config.prefetch_on_fill = prefetch_on_fill;
     config.draft_q4 = draft_q4;
+    config.layer_prefill = stream_weights;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
     ExpertStreamConfig stream_config;
@@ -401,7 +405,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (limited) {
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
         m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 :
-                           layer_prefill_max_bytes(s, stream_config.shape, ctx, adaptive);
+                           layer_prefill_max_bytes(s, stream_config.shape, ctx, adaptive, config.layer_prefill);
         m->budget.pending = m->prefill_limit;
         m->budget.available = available_memory(fixture);
     }
@@ -478,7 +482,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         // slot boundary it must not evict a slot or prevent the model opening.
         const auto &cc = m->stream->cache().config();
         const uint64_t extra = std::min(b.remaining(cc.slot_cost() * capacity),
-                                        layer_prefill_retention_bytes(cc, s.top_k, m->prefill_limit));
+                                        layer_prefill_retention_bytes(cc, s.top_k, m->prefill_limit, config.layer_prefill));
         b.pending += extra;
         m->prefill_limit += extra;
         constexpr double gib = 1ULL << 30;
@@ -587,8 +591,9 @@ uint64_t check_headroom(stbl_model *m, uint64_t requested, uint32_t length) {
     if (requested) {
         const auto &d = *m->decoder;
         const auto &cc = m->stream->cache().config();
-        const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length, d.config().balance_prefill);
-        need = std::min(requested, span + layer_prefill_retention_bytes(cc, d.shape().top_k, span));
+        const bool by_default = d.config().layer_prefill;
+        const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length, d.config().balance_prefill, by_default);
+        need = std::min(requested, span + layer_prefill_retention_bytes(cc, d.shape().top_k, span, by_default));
     }
     uint64_t room = 0;
     try {
@@ -632,7 +637,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
     const auto limit = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
-                           ? std::min(m->prefill_limit, layer_prefill_budget()) : 0;
+                           ? std::min(m->prefill_limit, layer_prefill_budget(m->decoder->config().layer_prefill)) : 0;
     const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
     // With MTP, start at the first decode forward that finds the cache full.
     // This includes a loaded session, which has no prefill of its own.

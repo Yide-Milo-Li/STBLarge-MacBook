@@ -100,6 +100,8 @@ struct Qwen4DecoderConfig {
     // Charge staging to the startup budget even if no query needs it yet.
     bool lazy_staging = false;
     bool balance_prefill = false;
+    // Layer-wise prefill, its read-ahead and its retention are on unless the environment turns them off.
+    bool layer_prefill = false;
     // While a layer waits for expert reads, the device already projects the experts that are ready, if
     // they have at least this many jobs, one for each position that an expert is for. 0 turns it off.
     uint32_t early_jobs = 0;
