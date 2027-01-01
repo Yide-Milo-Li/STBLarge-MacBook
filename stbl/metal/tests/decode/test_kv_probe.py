@@ -232,6 +232,7 @@ def retention_boundary(args):
 def fixture(args):
     # Use an identical VM snapshot in both arms. On macOS the engine takes a real snapshot.
     probe.require(sys.platform == "linux", "slot comparison requires the Linux fixture's simulated VM snapshot")
+    runs = []
     with tempfile.TemporaryDirectory() as tmp:
         def run(name, policy, *flags, context=65536, available=16 << 30, scratch=tmp):
             out = Path(tmp) / (name + ".json")
@@ -241,31 +242,45 @@ def fixture(args):
                             "--lib", args.lib, "--ckpt", args.ckpt, "--ids", args.ids, "--out", out,
                             "--kv-policy", policy, "--context", str(context), "--prompt", "13", "--tokens", "4",
                             *flags], env=env, check=True)
-            return json.loads(out.read_bytes())
+            runs.append(json.loads(out.read_bytes()))
+            return runs[-1]
 
-        # Fit exactly the minimum plus one slot before reclaiming KV bytes.
-        reserve = ("--reserve", "0.5")
-        calibration = run("calibrate", "resident", *reserve)
-        budget = calibration["cache_policy"]["budget"]
-        available = (budget["headroom_bytes"] + budget["host_reserve_bytes"] + budget["pending_bytes"]
-                     + (budget["minimum_slots"] + 1) * budget["slot_bytes"])
-        base = run("base", "resident", *reserve, available=available)
-        auto = run("auto", "auto", *reserve, available=available)
+        def snapshot(name, policy, *flags, context=65536, extra=0):
+            """The available bytes that fit `extra` slots more than the minimum, and that minimum."""
+            available = 16 << 30
+            # When all experts fit, their exceptions share one list. The second run keeps them with the slots, as
+            # every run with this snapshot does, and has those costs.
+            for i, slots in enumerate((8, extra)):
+                b = run(f"{name}-{i}", policy, *flags, context=context, available=available)["cache_policy"]["budget"]
+                available = (b["headroom_bytes"] + b["host_reserve_bytes"] + b["pending_bytes"]
+                             + (b["minimum_slots"] + slots) * b["slot_bytes"])
+            return available, b["minimum_slots"]
+
+        # Fit exactly the minimum plus one slot before reclaiming KV bytes. In the two-layer fixture a window buys
+        # enough slots to pay for its cold reads at this context, and not at 65,536.
+        reserve, wide = ("--reserve", "0.5"), 262144
+        available, minimum = snapshot("wide", "resident", *reserve, context=wide, extra=1)
+        base = run("base", "resident", *reserve, context=wide, available=available)
+        auto = run("auto", "auto", *reserve, context=wide, available=available)
         plan = auto["kv_policy"]
-        probe.require(plan["resident_slots"] == base["prefill"]["slots"] and plan["extra_slots"] > 0,
+        probe.require(plan["resident_slots"] == base["prefill"]["slots"] == minimum + 1 and plan["extra_slots"] > 0,
                       "tiered KV did not free expert slots at the same memory limit")
         probe.require(plan["planned_staging_bytes"] and not auto["kv_end"]["staging_bytes"],
                       "unused staging should count toward the budget without being allocated")
         # Removing the 0.5 GiB reserve and the same number of available bytes must cancel.
-        default = run("default", "auto", available=available - (1 << 29))
+        default = run("default", "auto", context=wide, available=available - (1 << 29))
         probe.require(default["kv_policy"] == plan, "default automatic sizing ignored the VM snapshot")
-        saturated = run("saturated", "auto", *reserve)
-        probe.require(not saturated["tiered"] and saturated["prefill"]["slots"] == budget["slots"],
-                      "a saturated expert cache should keep resident KV")
         missing = Path(tmp) / "missing"
-        fallback = run("fallback", "auto", *reserve, available=available, scratch=missing)
+        fallback = run("fallback", "auto", *reserve, context=wide, available=available, scratch=missing)
         probe.require(not fallback["tiered"] and fallback["prefill"]["slots"] == plan["resident_slots"],
                       "fallback did not use the resident slot budget")
+        available, _ = snapshot("narrow", "resident", *reserve, extra=1)
+        few = run("few", "auto", *reserve, available=available)
+        probe.require(not few["tiered"] and few["prefill"]["slots"] == minimum + 1,
+                      "a window was used for fewer slots than one token routes to")
+        saturated = run("saturated", "auto", *reserve)
+        probe.require(not saturated["tiered"] and saturated["prefill"]["slots"] == runs[0]["prefill"]["slots"],
+                      "a saturated expert cache should keep resident KV")
         fixed = ("--capacity", str(plan["resident_slots"]))
         pinned = run("pinned", "auto", *fixed)
         probe.require(pinned["tiered"] and not pinned["kv_policy"]["extra_slots"], "wrong fixed capacity policy")
@@ -274,30 +289,19 @@ def fixture(args):
         short = run("short", "auto", *fixed, context=32768)
         edge = run("edge", "auto", *reserve, context=32769, available=available)
         probe.require(not edge["tiered"] and not edge["hot"], "ring padding displaced an expert near the threshold")
-        b = edge["cache_policy"]["budget"]
-        tight = b["pending_bytes"] + b["headroom_bytes"] + b["host_reserve_bytes"] + b["minimum_slots"] * b["slot_bytes"] - 1
+        tight = snapshot("tight", "resident", *reserve, context=32769)[0] - 1
         rescue = run("rescue", "auto", *reserve, context=32769, available=tight)
-        probe.require(rescue["hot"] == 16384 and rescue["kv_policy"]["resident_slots"] == b["minimum_slots"] - 1,
+        probe.require(rescue["hot"] == 16384 and rescue["kv_policy"]["resident_slots"] == minimum - 1,
                       "smaller window not tried when the resident and 32K layouts both fail")
-        # Let the engine price each layout, including the fixture's own staging and exception list.
-        def at_minimum(hot):
-            manual = run(f"manual-{hot}", "tiered", *reserve, "--hot", str(hot))
-            cost = manual["cache_policy"]["budget"]
-            limit = (cost["headroom_bytes"] + cost["host_reserve_bytes"] + cost["pending_bytes"]
-                     + cost["minimum_slots"] * cost["slot_bytes"])
-            active = run(f"minimum-{hot}", "auto", *reserve, available=limit)
-            probe.require(active["prefill"]["slots"] == cost["minimum_slots"] and active["hot"] == hot,
-                          f"wrong allocation at the {hot}-position window boundary")
-            return manual, active
-
         # In the two-layer fixture, an additional 8K positions cost less than one expert slot.
-        medium = at_minimum(24576)
-        smallest = at_minimum(8192)
+        for hot in (24576, 8192):
+            limit, _ = snapshot(f"manual-{hot}", "tiered", *reserve, "--hot", str(hot))
+            active = run(f"minimum-{hot}", "auto", *reserve, available=limit)
+            probe.require(active["prefill"]["slots"] == minimum and active["hot"] == hot,
+                          f"wrong allocation at the {hot}-position window boundary")
         cold = run("cold", "tiered", *fixed, "--hot", "4")
         probe.require(not short["tiered"] and not short["kv_end"]["staging_bytes"], "short context was tiered")
         probe.require(cold["kv_end"]["read_groups"] and cold["kv_end"]["write_groups"], "missing cold traffic")
-        runs = (calibration, base, auto, default, saturated, fallback, pinned, pinned_fallback, short, edge, rescue,
-                *medium, *smallest, cold)
         probe.require(all(r["cache_policy"]["protected_slots_end"] == 0 for r in runs), "unexpected decode protection")
         probe.require(len({r["output_sha256"] for r in runs}) == 1, "output mismatch")
         print(f"PASS equal token IDs with {plan['resident_slots']} resident and {plan['selected_slots']} automatic slots")
