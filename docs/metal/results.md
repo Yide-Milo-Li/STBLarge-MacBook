@@ -379,6 +379,9 @@ So the default uses chunks for fewer than 64 new tokens if they continue a conve
 table are messages with similar results and two, of 51 and 75 tokens, where one of the four runs took 0.6 s longer. These runs had no memory
 guard. In the two of three sessions where it was counted, macOS compressed memory and wrote 13 pages out, without swapouts.
 
+With this rule, at `3044cbfa`, another session compared chunks, layer-wise and the default on ten messages of 34 to 112 new tokens, two runs each.
+On no message was the default more than 0.03 s slower than the faster of the two.
+
 ## Memory
 
 Each run fills its context, one mode after the other. A run passes if macOS swaps nothing and compresses nothing after the first 60
