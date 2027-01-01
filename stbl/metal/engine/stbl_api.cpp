@@ -22,6 +22,7 @@
 // predicted experts to occupy free cache slots. It can increase I/O.
 // STBL_METAL_PREFETCH_DECODE=1 reads the likely experts of the next layer after the prompt, also in
 // place of cached ones, and 0 does not. Unset, the device and the slots decide.
+// STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights. The output does not change.
 //
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
@@ -48,6 +49,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -65,6 +67,8 @@
 #include "models/qwen4_moe/metal/decoder.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/draft_config.h"
+#include "models/qwen4_moe/metal/draft_weights.h"
+#include "models/qwen4_moe/metal/expert_single.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/layer_prefill.h"
 #include "models/qwen4_moe/metal/packed_head.h"
@@ -159,7 +163,9 @@ VerifyPrice measure_price(stbl_model *m) {
     const double seconds = t.gpu_seconds > 0 ? t.gpu_seconds : t.wall_seconds;
     const auto rows = draft_option("STBL_QW_DRAFT_ROWS", 1) ? reference::draft_rows(s, {}) : s.vocab;
     const uint64_t bytes = packed ? packed->bytes() : head->bytes();
-    return draft_bytes(s, m->stream->catalog().slot_bytes(), rows, bytes).price(bytes / seconds);
+    const bool q4 = m->decoder->config().draft_q4;
+    return draft_bytes(s, m->stream->catalog().slot_bytes(), rows, q4 ? DraftWeights::head_bytes(s) : bytes,
+                       q4 ? DraftWeights::expert_bytes(s) : 0).price(bytes / seconds);
 }
 
 uint64_t available_memory(bool fixture) {
@@ -249,6 +255,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     const bool drafts = draft_option("STBL_DSPARK", 0);
+    const bool draft_q4 = draft_option("STBL_METAL_DRAFT_Q4", 0) && drafts;
     // On by default with drafts, where the limit adapts to misses.
     m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", drafts) && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
@@ -283,6 +290,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (draft_option("STBL_METAL_COMPACT_QSA", 0) &&
         !m->disp->load_library(kCompactLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_compact.metal", err))
         throw std::runtime_error("the compact QSA kernels: " + err.format());
+    if (draft_q4 && !m->disp->load_library(kDraftLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_draft.metal", err))
+        throw std::runtime_error("the 4-bit draft kernels: " + err.format());
     weights::Error werr;
     DecodeWeights staged;
 #ifdef STBL_DECODE_FIXTURE
@@ -336,14 +345,17 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     config.context = static_cast<uint64_t>(ctx);
     config.kv.hot = plan.hot;
     config.prefetch_on_fill = prefetch_on_fill;
+    config.draft_q4 = draft_q4;
     config.gate_up_variant = probe.gate_up_variant;
     config.down_variant = probe.down_variant;
     ExpertStreamConfig stream_config;
     stream_config.shape = probe.shape.routed;
     stream_config.forward_width = kForwardWidth;
-    stream_config.include_mtp = drafts;
-    const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + drafts);
-    stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all);
+    stream_config.include_mtp = drafts && !draft_q4;
+    const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + stream_config.include_mtp);
+    const uint64_t draft_memory = draft_q4 ? DraftWeights::bytes(s) : 0;
+    const auto draft_slots = static_cast<uint32_t>((draft_memory + kQwen4SlotBytes - 1) / kQwen4SlotBytes);
+    stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all, draft_slots);
     // The guesses need a drive that reads several slots during one layer, and a cache they do not crowd.
     const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
                        !prefetch_on_fill && stream_config.capacity < all;
@@ -483,7 +495,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (drafts) {
         const auto price = measure_price(m);
         auto options = draft_config(price.draft);
-        if (prefetch_on_fill) {
+        if (prefetch_on_fill && !draft_q4) {
             options.hint = [m](int64_t pos, const std::vector<uint32_t> &ids) {
                 // Main and MTP share a single outstanding prefetch round.
                 // Only the newest true successor predicts the next draft.
@@ -498,7 +510,12 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                     throw std::runtime_error("MTP hint: " + error);
             };
         }
+        const auto began = std::chrono::steady_clock::now();
         auto layer = std::make_unique<MtpDecoder>(*m->decoder, *m->store, options);
+        if (draft_q4)
+            fprintf(stderr, "stbl: 4-bit draft weights, %llu bytes (the memory of %u expert slots), draft layer ready in %.2f s\n",
+                    static_cast<unsigned long long>(draft_memory), draft_slots,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
         m->mtp = layer.get();
         m->decoder->attach_mtp(std::move(layer), options.norm_per_stream);
         m->lazy = draft_option("STBL_DRAFT_LAZY", 1) && !draft_option("STBL_DRAFT_ALT", 0);

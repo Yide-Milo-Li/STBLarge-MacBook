@@ -33,6 +33,7 @@
 
 #include "models/qwen4_moe/metal/model_shape.h"
 #include "models/qwen4_moe/metal/decode_weights.h"
+#include "models/qwen4_moe/metal/draft_weights.h"
 #include "models/qwen4_moe/metal/expert_stream.h"
 #include "models/qwen4_moe/metal/reference/host_decode.h"
 
@@ -98,9 +99,20 @@ struct Opened {
 // Fails that many reads of the engine, whose byte source calls pread. The engine is linked into
 // this program, so its calls resolve here.
 static std::atomic<int> failing_reads{0};
+// Or one read of a single file: the read `bad_read` counted from 1, with other bytes if bad_bytes is set.
+static std::atomic<uint64_t> bad_file{0};
+static std::atomic<int> file_reads{0}, bad_read{0};
+static std::atomic<bool> bad_bytes{false};
 extern "C" ssize_t pread(int fd, void *dst, size_t bytes, off_t offset) {
     using Read = ssize_t (*)(int, void *, size_t, off_t);
     static const Read real = reinterpret_cast<Read>(dlsym(RTLD_NEXT, "pread"));
+    struct stat st;
+    if (bad_file && !fstat(fd, &st) && uint64_t(st.st_ino) == bad_file && ++file_reads == bad_read) {
+        if (!bad_bytes) return errno = EIO, -1;
+        const ssize_t n = real(fd, dst, bytes, offset);
+        if (n > 0) static_cast<uint8_t *>(dst)[n / 2] ^= 1;
+        return n;
+    }
     int left = failing_reads.load();
     while (left > 0 && !failing_reads.compare_exchange_weak(left, left - 1)) {}
     if (left <= 0) return real(fd, dst, bytes, offset);
@@ -415,16 +427,205 @@ static void test_mtp_store(const std::string &path) {
     std::cout << "PASS MTP stage and independent F11 bindings\n";
 }
 
+// A sequence decoded in rounds of 1 to 8 positions: the anchor and the first drafts for the others.
+struct DraftRun {
+    std::vector<int> tokens;       // greedy, one after each position from the prompt's last on
+    std::vector<float> logits;     // of every kept position after the prompt
+    std::vector<uint8_t> state;
+    std::vector<int> drafts;       // of every round, kept or not
+};
+
+// Goes on until `known` has as many tokens as wanted. Every other round verifies `known` itself, so
+// that whole blocks are kept and flushed. `price` lets the draft rule choose, which the clock decides.
+static void draft_rounds(stbl_model *m, DraftRun &run, size_t want, const std::vector<int> &known, bool price) {
+    const size_t vocab = stbl_vocab(m);
+    for (int round = 0; run.tokens.size() < want; ++round) {
+        int block[8] = {run.tokens.back()}, drafts[7], next[8];
+        float conf[7];
+        const int made = price ? stbl_draft_auto(m, block[0], drafts, conf, 1.0, 0.001, 0.0) : stbl_draft(m, block[0], drafts, conf);
+        check(made >= 0 && (price || made == 7), std::string("drafts: ") + stbl_error(m));
+        run.drafts.insert(run.drafts.end(), drafts, drafts + made);
+        const size_t at = run.tokens.size();
+        int width = std::min<int>(price ? made + 1 : round % 8 + 1, int(want - at));
+        for (int i = 1; i < width; ++i) block[i] = !price && round % 2 && at + i - 1 < known.size() ? known[at + i - 1] : drafts[i - 1];
+        std::vector<float> rows(vocab * width);
+        check(stbl_step_n(m, block, width, rows.data(), next) == 0, std::string("verify: ") + stbl_error(m));
+        int keep = 1;
+        while (keep < width && block[keep] == next[keep - 1]) ++keep;
+        check(stbl_rollback_path(m, keep, 0, keep - 1, -1) == 0, std::string("rollback: ") + stbl_error(m));
+        run.tokens.insert(run.tokens.end(), next, next + keep);
+        run.logits.insert(run.logits.end(), rows.begin(), rows.begin() + size_t(keep) * vocab);
+    }
+}
+
+// The draft rule's words end a session, before its CRC. They start from a bandwidth that each open measures.
+static bool same_session(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b) {
+    constexpr size_t tail = sizeof(stbl::metal::engine::DraftRule::Saved) + sizeof(uint32_t);
+    return a.size() == b.size() && a.size() > tail && !memcmp(a.data(), b.data(), a.size() - tail);
+}
+
+static void same_output(const DraftRun &a, const DraftRun &b, const std::string &what) {
+    check(a.tokens == b.tokens, what + ": other tokens");
+    check(a.logits.size() == b.logits.size() && !memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)), what + ": other logits");
+}
+
+// STBL_METAL_DRAFT_Q4 may change the drafts, but not the output, the session or an engine without drafts.
+// hot: the KV window, 0 for the resident cache.
+static void test_draft_q4(const std::string &ckpt, const std::vector<int> &ids, const std::string &hot, int slots) {
+    constexpr int kPrompt = 11;
+    constexpr size_t kTokens = 30, kHalf = 6;  // rounds of every width fit after the half
+    const int ctx = kPrompt + int(kTokens) + 8;
+    std::vector<int> prompt(kPrompt);
+    for (int i = 0; i < kPrompt; ++i) prompt[i] = ids[i % ids.size()];
+    const auto start = [&](stbl_model *m) {
+        DraftRun run{{stbl_prefill(m, prompt.data(), kPrompt, nullptr)}, {}, {}};
+        check(run.tokens[0] >= 0, std::string("prefill: ") + stbl_error(m));
+        return run;
+    };
+    setenv("STBL_METAL_KV_DIR", "/tmp", 1);
+    DraftRun plain;
+    setenv("STBL_DSPARK", "0", 1);
+    {
+        Opened a(ckpt, ctx, slots);
+        plain = start(a.m);
+        std::vector<float> row(stbl_vocab(a.m));
+        while (plain.tokens.size() < kTokens) {
+            plain.tokens.push_back(stbl_step(a.m, plain.tokens.back(), row.data()));
+            check(plain.tokens.back() >= 0, std::string("step: ") + stbl_error(a.m));
+            plain.logits.insert(plain.logits.end(), row.begin(), row.end());
+        }
+    }
+    setenv("STBL_DSPARK", "1", 1);
+    setenv("STBL_METAL_KV_HOT", hot.c_str(), 1);
+    const std::string kv = ", window " + hot;
+    setenv("STBL_METAL_DRAFT_Q4", "0", 1);
+    Opened exact(ckpt, ctx, slots);
+    setenv("STBL_METAL_DRAFT_Q4", "1", 1);
+    Opened cheap(ckpt, ctx, slots);
+    stbl_model *const models[] = {exact.m, cheap.m};
+    DraftRun half[2], whole[2];
+    for (int on : {0, 1}) {
+        half[on] = start(models[on]);
+        draft_rounds(models[on], half[on], kHalf, plain.tokens, false);
+        half[on].state = save(models[on]);
+        whole[on] = half[on];
+        draft_rounds(models[on], whole[on], kTokens, plain.tokens, false);
+        whole[on].state = save(models[on]);
+        same_output(whole[on], plain, std::string("drafts with STBL_METAL_DRAFT_Q4=") + (on ? "1" : "0") + kv);
+    }
+    check(same_session(half[0].state, half[1].state) && same_session(whole[0].state, whole[1].state),
+          "the draft weights changed the session" + kv);
+    for (int on : {0, 1}) {  // each goes on with the other's session
+        DraftRun other = half[!on];
+        check(stbl_state_load(models[on], other.state.data(), other.state.size()) == 0, std::string("load: ") + stbl_error(models[on]));
+        draft_rounds(models[on], other, kTokens, plain.tokens, false);
+        same_output(other, plain, "a session of the other setting" + kv);
+        check(save(models[on]) == whole[!on].state, "a session of the other setting continued to another state" + kv);
+    }
+    // The attention kernels give the same bits, so they must not change a single 4-bit draft either. Equal
+    // output alone would not show a draft that was scored without its experts.
+    {
+        const char *attention = "STBL_METAL_COMPACT_QSA", *given = getenv(attention);
+        const std::string before = given ? given : "0";
+        setenv(attention, before == "1" ? "0" : "1", 1);
+        Opened other(ckpt, ctx, slots);
+        DraftRun run = start(other.m);
+        draft_rounds(other.m, run, kHalf, plain.tokens, false);
+        draft_rounds(other.m, run, kTokens, plain.tokens, false);
+        setenv(attention, before.c_str(), 1);
+        same_output(run, plain, std::string("4-bit drafts with the other ") + attention + kv);
+        check(run.drafts == whole[1].drafts, std::string(attention) + " changed the 4-bit drafts" + kv);
+    }
+    stbl_reset(cheap.m);
+    DraftRun priced = start(cheap.m);
+    draft_rounds(cheap.m, priced, kHalf, plain.tokens, true);
+    plain.tokens.resize(priced.tokens.size());
+    plain.logits.resize(priced.logits.size());
+    same_output(priced, plain, "priced drafts" + kv);
+    unsetenv("STBL_METAL_KV_HOT");
+    std::cout << "PASS " << kTokens << " tokens, logits and sessions with and without 4-bit drafts, widths 1 to 8" << kv << "\n";
+}
+
+// The copies count as memory still to allocate, and there are none without drafts.
+static void test_draft_budget(const std::string &ckpt) {
+#if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
+    constexpr int ctx = 64;
+    CkptMeta meta;
+    ModelShape s;
+    stbl::metal::compute::ComputeError error;
+    std::string why;
+    check(meta.open(ckpt, why) && config_shape(meta, s, error), "cannot read the shape");
+    setenv("STBL_METAL_TEST_AVAILABLE_BYTES", "17179869184", 1);
+    setenv("STBL_CACHE_HEADROOM_GIB", "0.5", 1);
+    // A list of all exceptions or a retention table would change with the experts in the cache.
+    setenv("STBL_METAL_SLOT_EXCEPTIONS", "1", 1);
+    setenv("STBL_METAL_PREFILL_RETAIN", "0", 1);
+    uint64_t pending[2][2];
+    for (int drafts : {0, 1}) for (int on : {0, 1}) {
+        setenv("STBL_DSPARK", drafts ? "1" : "0", 1);
+        setenv("STBL_METAL_DRAFT_Q4", on ? "1" : "0", 1);
+        Opened a(ckpt, ctx, 0, true);
+        uint64_t b[8] = {};
+        check(stbl_metal_cache_budget(a.m, b, 8) == 8, "budget");
+        pending[drafts][on] = b[1];
+    }
+    check(pending[0][0] == pending[0][1], "4-bit drafts took memory without drafts");
+    check(pending[1][1] - pending[1][0] == DraftWeights::bytes(s), "the budget misses the draft weights");
+    for (const char *name : {"STBL_METAL_SLOT_EXCEPTIONS", "STBL_METAL_PREFILL_RETAIN", "STBL_CACHE_HEADROOM_GIB"}) unsetenv(name);
+    std::cout << "PASS " << DraftWeights::bytes(s) << " bytes of draft weights in the budget, none without drafts\n";
+#else
+    (void)ckpt;  // needs a synthetic amount of memory
+#endif
+}
+
+// A draft expert that cannot be read, or not as stored, ends the open and names itself.
+static void test_failed_draft_experts(const std::string &ckpt, int slots) {
+    CkptMeta meta;
+    ModelShape s;
+    stbl::metal::compute::ComputeError error;
+    std::string why;
+    check(meta.open(ckpt, why) && config_shape(meta, s, error), "cannot read the shape");
+    char name[16];
+    snprintf(name, sizeof name, "/L%02zu.f11", s.qsa.size());
+    struct stat st;
+    check(!stat((ckpt + ".f11" + name).c_str(), &st), "no file of draft experts");
+    bad_file = st.st_ino;
+    const auto reads = [&](const char *drafts) {
+        setenv("STBL_DSPARK", drafts, 1);
+        file_reads = 0;
+        Opened a(ckpt, 16, slots);
+        return file_reads.load();
+    };
+    // Without drafts only the sample check reads the file.
+    setenv("STBL_METAL_DRAFT_Q4", "1", 1);
+    const int sample = reads("0"), all = reads("1");
+    check(all == sample + 2 * int(s.experts), "expected two reads for each draft expert");
+    for (bool flip : {false, true}) for (int at : {sample + 1, sample + int(s.experts), all}) {
+        file_reads = 0, bad_read = at, bad_bytes = flip;
+        char err[512] = "";
+        auto *m = stbl_open(ckpt.c_str(), 16, slots, err, sizeof err);
+        if (m) stbl_close(m);
+        check(!m && has(err, "4-bit draft weights") && has(err, "expert ") && has(err, flip ? "CRC32C" : "pread failed"),
+              std::string("a bad read of a draft expert: ") + err);
+    }
+    bad_read = 0;
+    check(reads("1") == all, "the next open differs");
+    bad_file = 0;
+    std::cout << "PASS " << s.experts << " draft experts read once at open, failed and flipped reads refused\n";
+}
+
 int main(int argc, char **argv) try {
     unsetenv("STBL_METAL_KV_POLICY");
     unsetenv("STBL_METAL_KV_HOT");
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
     bool with_host = false, any_shape = false, boundary = false;
+    std::string draft_q4;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--host")) with_host = true;
         else if (!strcmp(argv[i], "--any-shape")) any_shape = true;
         else if (!strcmp(argv[i], "--state-boundary")) boundary = true;
+        else if (!strcmp(argv[i], "--draft-q4") && i + 1 < argc) draft_q4 = argv[++i];
         else if (!strcmp(argv[i], "--mtp-store")) {
             test_mtp_store(ckpt);
             return 0;
@@ -439,6 +640,15 @@ int main(int argc, char **argv) try {
     const int ctx = 16;
     check(ids.size() >= static_cast<size_t>(ctx), "the test takes 16 token IDs");
     if (any_shape) setenv("STBL_METAL_ANY_SHAPE", "1", 1);
+    if (!draft_q4.empty()) {
+        if (draft_q4 != "open") {
+            test_draft_q4(ckpt, ids, draft_q4, any_shape ? 96 : 160);
+            return 0;
+        }
+        if (any_shape) test_draft_budget(ckpt);
+        test_failed_draft_experts(ckpt, any_shape ? 96 : 160);
+        return 0;
+    }
     stbl_reset(nullptr);
     check(!stbl_state_size(nullptr) && !stbl_pos(nullptr) && !stbl_cache_keys(nullptr, nullptr, 0) &&
           !stbl_cache_free_slots(nullptr), "empty session counters");
@@ -455,7 +665,8 @@ int main(int argc, char **argv) try {
         {"STBL_METAL_PREFILL_PIPELINE", "2"}, {"STBL_METAL_PREFILL_RETAIN", "bad"},
         {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"},
         {"STBL_METAL_PREFETCH_DECODE", "x"}, {"STBL_METAL_KEEP_WARM", "2"},
-        {"STBL_METAL_COMPACT_QSA", "2"}};
+        {"STBL_METAL_COMPACT_QSA", "2"},
+        {"STBL_METAL_DRAFT_Q4", "2"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);
         const std::string kept = given ? given : "";

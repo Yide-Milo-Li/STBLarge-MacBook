@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -48,12 +49,14 @@ inline bool m5_pro_48g(const stbl::metal::compute::DeviceCapabilities &caps) {
 }
 
 // On the 48 GiB M5 Pro, leave 4.17 GiB more headroom than a 5,120-slot
-// cache at short contexts and 5.21 GiB more above 16K.
+// cache at short contexts and 5.21 GiB more above 16K. Other copies of weights come out of the
+// default: `taken` is their memory in slots.
 inline uint32_t expert_capacity(const stbl::metal::compute::DeviceCapabilities &caps,
-                                uint32_t context, int requested, uint64_t total) {
+                                uint32_t context, int requested, uint64_t total, uint32_t taken = 0) {
     uint32_t slots = 5120;
     if (requested > 0) slots = static_cast<uint32_t>(requested);
     else if (m5_pro_48g(caps)) slots = context <= 16384 ? 4096 : 3840;
+    if (requested <= 0) slots -= std::min(slots, taken);
     return total < slots ? static_cast<uint32_t>(total) : slots;
 }
 

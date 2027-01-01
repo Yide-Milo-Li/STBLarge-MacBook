@@ -94,6 +94,10 @@ context, and at about 10 GiB for one prompt at 16,384 or 32,768 positions. A sma
 With `--reserve 12`, one prompt had 3,551 slots at 16,384 positions and 3,432 at 32,768. When other applications
 already hold memory, the cache shrinks at a smaller reserve.
 
+`STBL_METAL_DRAFT_Q4=1` gives the draft layer [copies of weights in 4 bits](#drafts-in-4-bits). They take 739,049,536 bytes, which come
+out of the default slots (169 fewer) and count as a buffer still to allocate where memory limits apply. `--experts N` keeps N slots, and
+the copies come on top. Without drafts there are no copies.
+
 The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
 will keep that much memory free. Other applications and temporary allocations can still cause swapping.
 
@@ -138,8 +142,28 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
 | `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
 | `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |
-| `STBL_METAL_WAIT_STATS=1` | Prints where the time between submissions went when the engine closes |
+| `STBL_METAL_WAIT_STATS=1` | Prints where the time between submissions went when the engine closes, and with drafts how many were computed, offered and accepted and what one cost |
 | `STBL_METAL_F11_HEAD` * | Keeps the [output head](results.md#output-head-in-f11) in F11. Needs the one above |
+| `STBL_METAL_DRAFT_Q4=1` | Computes [drafts in 4 bits](#drafts-in-4-bits) |
+
+### Drafts in 4 bits
+
+The main model verifies every draft with the exact weights. So a draft can use less precise ones without a change of the output: only
+the share of drafts that are right can change. With `STBL_METAL_DRAFT_Q4=1` the engine makes these copies when it opens:
+
+- The output head, 1,152 bytes a token instead of 2,832 in F11. Its logits only name eight candidates. The CPU scores those again with
+  the exact rows, so the [draft rule](../../stbl/metal/engine/draft_rule.h) learns from exact margins.
+- All 256 experts of the draft layer, 1,769,472 bytes each. Up to eight threads read one each from the F11 store, and the open fails
+  if an expert cannot be read or has another CRC32C.
+
+After that a draft reads nothing but its embedding row from the drive. The GPU chooses the eight experts itself, so a draft is one batch.
+The first draft of a round needs a second one where the indexer selects key groups on the CPU. The [expert cache](expert-cache.md) holds
+main experts only, and `stbl_draft_stats` counts no lookups.
+
+Every 32 neighbouring values of a row share one BF16 scale, an eighth of the largest of them, and keep 4 bits each
+([draft_weights.h](../../stbl/models/qwen4_moe/metal/draft_weights.h)). Saved sessions do not depend on the setting. It is off by
+default and was tested only with small models on a CPU stand-in for Metal. `STBL_METAL_WAIT_STATS=1` prints what a draft costs and how many
+were right.
 
 ## What this engine does not have
 
@@ -182,9 +206,9 @@ These run on the device. `CKPT` is the checkpoint directory with its stores, `ID
 make -C stbl/metal/weights test-metal
 make -C stbl/metal/compute test-metal
 make -C stbl/metal/cache test-metal CKPT="$CKPT"
-make -C stbl/metal/engine test-guards test-dense test-rows test-f11-column-views
+make -C stbl/metal/engine test-guards test-dense test-rows test-f11-column-views test-draft-weights
 make -C stbl/metal/engine test-bf16-tiles CKPT="$CKPT"
-make -C stbl/metal/engine test-api test-state CKPT="$CKPT" IDS="$IDS"
+make -C stbl/metal/engine test-api test-state test-draft-q4 CKPT="$CKPT" IDS="$IDS"
 make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$IDS" FORWARD=8
 python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT"
 python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT" --reserve 4

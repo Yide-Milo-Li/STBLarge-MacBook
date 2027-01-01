@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/draft_weights.h"
 #include "models/qwen4_moe/metal/f11_policy.h"
 #include "models/qwen4_moe/metal/resident_stage.h"
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
@@ -226,7 +227,8 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
         return refuse(error, "the tiered KV workspace: " + cerr.format());
     if (config.kv_trace) {
         config.kv_trace->event("shape", 4ull * s.kv_heads * s.head_dim, s.index_budget / 4);
-        config.kv_trace->event("layers", std::count(s.qsa.begin(), s.qsa.end(), true), stream.config().include_mtp);
+        config.kv_trace->event("layers", std::count(s.qsa.begin(), s.qsa.end(), true),
+                               stream.config().include_mtp || config.draft_q4);
     }
     // Include the store's content checks as well as its source identity. Paths
     // and context length may differ when the same checkpoint is reopened.
@@ -440,7 +442,8 @@ bool decoder_budget_bytes(const Dispatcher &dispatcher, const ModelShape &shape,
         ModelShape layer;
         auto cfg = config;
         configure_mtp_layer(shape, drafts, layer, cfg);
-        if (!count(layer, cfg, true) || !add(uint64_t{shape.hidden} * shape.streams * 2)) return false;
+        if (!count(layer, cfg, true) || !add(uint64_t{shape.hidden} * shape.streams * 2) ||
+            (config.draft_q4 && !add(DraftWeights::bytes(shape)))) return false;
 
         // The MTP inventory omits the shared embedding and head. Experts use the same slot pool.
         for (const auto &t : mtp_tensors(layer)) {

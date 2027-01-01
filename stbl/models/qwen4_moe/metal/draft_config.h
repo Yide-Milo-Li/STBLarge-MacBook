@@ -21,8 +21,10 @@ struct DraftBytes {
     }
 };
 
-// head_bytes: of the whole output head as it is stored, 0 for BF16.
-inline DraftBytes draft_bytes(const ModelShape &s, uint64_t slot_bytes, uint32_t rows, uint64_t head_bytes = 0) {
+// head_bytes: of the whole output head as drafts read it, 0 for BF16.
+// expert_bytes: of an expert as drafts read it, 0 for that of the main layers.
+inline DraftBytes draft_bytes(const ModelShape &s, uint64_t slot_bytes, uint32_t rows, uint64_t head_bytes = 0,
+                              uint64_t expert_bytes = 0) {
     if (!slot_bytes || !rows || rows > s.vocab) throw std::invalid_argument("bad draft cost dimensions");
     DraftBytes b;
     const auto bytes = [](const DecodeTensor &t) {
@@ -42,7 +44,7 @@ inline DraftBytes draft_bytes(const ModelShape &s, uint64_t slot_bytes, uint32_t
     const double experts = double(s.top_k) * slot_bytes;
     b.slope = s.qsa.size() * experts;
     const double row = head_bytes ? double(head_bytes) / s.vocab : 2.0 * s.hidden;
-    b.step = experts + 2.0 * s.hidden + row * rows;
+    b.step = (expert_bytes ? double(s.top_k) * expert_bytes : experts) + 2.0 * s.hidden + row * rows;
     for (const auto &t : mtp_tensors(s)) if (t.kind != WeightKind::kExpert) b.step += bytes(t);
     return b;
 }

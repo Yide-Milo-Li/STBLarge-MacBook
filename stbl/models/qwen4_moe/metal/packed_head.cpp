@@ -3,13 +3,11 @@
 #include <string.h>
 
 #include <algorithm>
-#include <atomic>
-#include <functional>
 #include <string>
-#include <thread>
 
 #include "core/f11_format.h"
 #include "metal/compute/validate.h"
+#include "models/qwen4_moe/metal/host_jobs.h"
 #include "models/qwen4_moe/metal/reference/mtp.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -27,21 +25,6 @@ bool refuse(ComputeError &err, const char *why) {
 }
 
 uint64_t align(uint64_t n, uint64_t to) { return (n + to - 1) / to * to; }
-
-// job(0) .. job(count - 1) on a few threads. False if one of them failed.
-bool each(uint32_t count, const std::function<bool(uint32_t)> &job) {
-    std::atomic<uint32_t> next{0};
-    std::atomic<bool> ok{true};
-    const auto work = [&] {
-        for (uint32_t i; ok && (i = next++) < count;)
-            if (!job(i)) ok = false;
-    };
-    std::vector<std::thread> threads(std::min(count, std::clamp(std::thread::hardware_concurrency(), 1u, 8u)) - 1);
-    for (auto &t : threads) t = std::thread(work);
-    work();
-    for (auto &t : threads) t.join();
-    return ok;
-}
 
 }  // namespace
 
@@ -66,7 +49,7 @@ bool PackedHead::pack(const Dispatcher &d, const uint16_t *words, uint32_t rows,
     }
     // Count the exceptions first. They decide where each block starts.
     const auto source = [&](const Chunk &c) { return words + uint64_t{head->blocks_[c.block].first + c.first} * k; };
-    each(uint32_t(chunks.size()), [&](uint32_t i) {
+    run_jobs(uint32_t(chunks.size()), [&](uint32_t i) {
         Chunk &c = chunks[i];
         for (uint32_t r = 0; r < c.rows; ++r) {
             const uint16_t *w = source(c) + uint64_t{r} * k;
@@ -93,7 +76,7 @@ bool PackedHead::pack(const Dispatcher &d, const uint16_t *words, uint32_t rows,
     if (!d.alloc_shared(at, head->buffer_, err)) return false;
     auto *base = static_cast<uint8_t *>(head->buffer_.contents());
     const uint64_t pitch = f11::row_bytes_k(int(k));
-    const bool encoded = each(uint32_t(chunks.size()), [&](uint32_t i) {
+    const bool encoded = run_jobs(uint32_t(chunks.size()), [&](uint32_t i) {
         const Chunk &c = chunks[i];
         const Block &b = head->blocks_[c.block];
         const uint64_t dense = pitch * c.rows, records = uint64_t{c.rows} * f11::kRecK;
@@ -118,6 +101,33 @@ bool PackedHead::pack(const Dispatcher &d, const uint16_t *words, uint32_t rows,
     }
     out = std::move(head);
     return true;
+}
+
+void PackedHead::row(uint32_t r, uint16_t *words) const {
+    const Block &b = blocks_[r / blocks_.front().rows];  // all but the last have as many rows
+    const auto *base = static_cast<const uint8_t *>(buffer_.contents());
+    const uint64_t pitch = f11::row_bytes_k(int(k_));
+    const uint8_t *packed = base + b.weights + pitch * (r - b.first), *exceptions = base + b.exceptions;
+    f11::RecK rec;
+    memcpy(&rec, base + b.weights + pitch * b.rows + uint64_t{r - b.first} * f11::kRecK, sizeof rec);
+    uint32_t start = rec.start;
+    for (uint32_t j = 0; j < 8; ++j) {
+        uint32_t at = start;  // of thread j's next exception
+        if (j < 7) start += rec.cnt[j];
+        for (uint32_t s = 0; s < k_ / f11::kSegVals; ++s) {
+            const uint8_t *segment = packed + uint64_t{s} * f11::kSegBytesK;
+            uint32_t codes[7] = {};
+            memcpy(codes, segment + f11::kSegVals + 24 * j, 24);
+            for (uint32_t g = 0; g < 16; ++g) {
+                uint32_t raw, near[2], out[2];
+                memcpy(&raw, segment + (g / 4 * 8 + j) * 16 + g % 4 * 4, 4);
+                memcpy(near, exceptions + (at & ~3u), 8);
+                const uint32_t four = f11::fsr(codes[g * 12 / 32], codes[g * 12 / 32 + 1], g * 12 % 32) & 0xfffu;
+                f11::dec4(raw, four, rec.base * 0x01010101u, near[0], near[1], at, out[0], out[1]);
+                memcpy(words + s * f11::kSegVals + g * 32 + j * 4, out, 8);
+            }
+        }
+    }
 }
 
 bool PackedHead::encode(const Dispatcher &d, CommandBatch &batch, uint32_t rows, uint32_t columns, const DeviceSpan &input,

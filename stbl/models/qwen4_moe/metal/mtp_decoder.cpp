@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
 
+#include "metal/compute/reference.h"
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
 #include "models/qwen4_moe/metal/packed_head.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
@@ -53,13 +56,18 @@ void extend_selection(const QsaView &view, const QsaLayout &layout, uint32_t &en
     list[(entries - 1) * kQsaBlockWords + 1 + bit / 32] |= 1u << (bit % 32);
 }
 
+bool wait_stats() {
+    const char *v = std::getenv("STBL_METAL_WAIT_STATS");
+    return v && !std::strcmp(v, "1");
+}
+
 }  // namespace
 
 MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightStore &store,
                        const reference::MtpConfig &config)
-    : parent_(parent), layer_(parent.disp_, parent.stream_), config_(config), rule_(config.rule) {
+    : parent_(parent), layer_(parent.disp_, parent.stream_), config_(config), rule_(config.rule), print_stats_(wait_stats()) {
     if (!config.drafts || config.drafts >= kForwardWidth) throw std::invalid_argument("MTP needs 1 to 7 drafts");
-    if (layer_.stream_.catalog().mtp_layers() != 1) throw std::invalid_argument("MTP needs expert group 1");
+    if (!parent.config_.draft_q4 && layer_.stream_.catalog().mtp_layers() != 1) throw std::invalid_argument("MTP needs expert group 1");
     if (!config_.now) config_.now = [] {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
@@ -99,6 +107,15 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
         throw std::runtime_error("MTP buffers: " + err.format());
     }
 
+    if (m.config_.draft_q4) {
+        draft_ = std::make_unique<DraftWeights>();
+        if (!draft_->pack_head(m.disp_, s, [this](uint32_t row, uint16_t *words) { head_row(row, words); }, err) ||
+            !draft_->pack_experts(m.disp_, s, [&](uint32_t expert, ExpertWords &words, std::string &error) {
+                return read_draft_expert(store, expert, words, error);
+            }, err))
+            throw std::runtime_error("4-bit draft weights: " + err.format());
+    }
+
     m.bind_kv(parent.kv_attention_);
     // The reader must join before its destination buffer dies on a timeout.
     cache::ByteSource *source = &parent.row_files_;
@@ -118,6 +135,17 @@ MtpDecoder::MtpDecoder(Qwen4Decoder &parent, const stbl::metal::weights::WeightS
     // Loading every expert before the first token acquires group 1 as well. That is no draft's miss.
     const auto stats = m.stream_.cache().stats();
     opened_hits_ = stats.draft_hits, opened_misses_ = stats.draft_misses;
+}
+
+MtpDecoder::~MtpDecoder() {
+    if (!print_stats_) return;
+    const Stats &s = stats_;
+    const double n = s.computed ? static_cast<double>(s.computed) : 1.0;
+    std::fprintf(stderr, "[metal-draft] rounds %llu computed %llu offered %llu accepted %llu "
+                         "mean_us: draft %.1f gpu %.1f commit_to_done %.1f batches %.2f\n",
+                 static_cast<unsigned long long>(s.rounds), static_cast<unsigned long long>(s.computed),
+                 static_cast<unsigned long long>(s.offered), static_cast<unsigned long long>(s.accepted),
+                 s.wall_us / n, s.gpu_us / n, s.batch_us / n, static_cast<double>(s.batches) / n);
 }
 
 bool MtpDecoder::encode_mtp_step(CommandBatch &batch, QsaFront mode, ComputeError &err) {
@@ -188,17 +216,41 @@ void MtpDecoder::read_embeddings(const int64_t *tokens, uint32_t count) {
     throw std::runtime_error("MTP embedding: " + why);
 }
 
-void MtpDecoder::project(size_t position, int token, bool extension, bool predict) {
+bool MtpDecoder::encode_draft(CommandBatch &batch, uint32_t rows, ComputeError &err) const {
+    const auto &m = layer_;
+    const auto &a = m.layout_.layers[0];
+    const auto &moe = m.layout_.moe;
+    const uint64_t vec = uint64_t{m.shape().hidden} * 2;
+    if (!draft_->encode_routes(m.disp_, batch, m.at(a.moe + moe.logits_bf16), err) ||
+        !draft_->encode_experts(m.disp_, batch, m.at(a.mlp.x), m.at(a.moe + moe.routed), moe.routed_layout,
+                                m.at(a.moe + moe.routed_sum_bf16), err)) return false;
+    MoeSublayerRequest req;
+    req.shape = m.moe_shape();
+    req.parts = kMoePartCombine;
+    req.shared = &m.shareds_[0];
+    req.router = &m.routers_[0];
+    req.input = req.scratch = req.output = &m.work_;
+    req.input_slice = m.work_.slice(a.mlp.x, vec);
+    req.scratch_slice = m.work_.slice(a.moe, moe.total_bytes);
+    req.output_slice = m.work_.slice(a.moe_out, vec);
+    req.trace_flags = m.config_.moe_trace;
+    MoeSublayerPlan plan;
+    return encode_moe_sublayer(m.disp_, batch, req, plan, err) && m.encode_head(batch, err, false) &&
+           draft_->encode_head(m.disp_, batch, rows, m.at(m.layout_.final_site.x), {&m.logits_, 0}, err);
+}
+
+void MtpDecoder::project(size_t position, int token, bool extension, uint32_t rows) {
     auto &m = layer_;
     const auto &s = m.shape();
     const auto &a = m.layout_.layers[0];
     m.position_ = position;
     m.token_start_ = std::chrono::steady_clock::now();
+    step_ = {};
     if (!extension) std::memcpy(data(m.at(m.layout_.final_h)), carry_.data(), carry_.size() * 2);
     const int64_t id = token;
     read_embeddings(&id, 1);
     std::string why;
-    const bool route = predict || config_.hint;
+    const bool predict = rows != 0, route = predict || config_.hint, whole = predict && draft_;
     const QsaFront mode = extension ? QsaFront::kExtendAnchor : route ? QsaFront::kFull : QsaFront::kCacheOnly;
     // With a workspace the device selects for the anchor. Its list then serves the extensions.
     const bool device = mode == QsaFront::kFull && m.parallel_qsa(0, position, 1);
@@ -206,17 +258,17 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     const auto view = m.qsa_view(0);
     auto &entries = m.qsa_entries_[0][0];
     const auto finish = [&](CommandBatch &b, ComputeError &err) {
-        if (device) return m.encode_attention(0, false, true, b, err, true) && m.encode_exit(0, false, b, err);
         if (extension) extend_selection(view, m.layout_.qsa, entries);
-        else if (!qsa_write_blocks(s, view, entries, err)) return false;
-        return m.encode_selected(0, view, b, err) && m.encode_exit(0, false, b, err);
+        else if (!device && !qsa_write_blocks(s, view, entries, err)) return false;
+        return (device ? m.encode_attention(0, false, true, b, err, true) : m.encode_selected(0, view, b, err)) &&
+               m.encode_exit(0, false, b, err) && (!whole || encode_draft(b, rows, err));
     };
     const auto front = [&](CommandBatch &b, ComputeError &err) {
         return encode_mtp_step(b, mode, err) && (!route || split || finish(b, err));
     };
-    DecodeTokenReport report;
-    if (!m.submit(0, split ? 1 : 0, false, front, report, why) ||
-        (split && !m.submit(0, 2, false, finish, report, why))) throw std::runtime_error("MTP projection: " + why);
+    const uint32_t last = whole ? 1 : 0;  // as score() numbers the batch with the head
+    if (!m.submit(split ? 0 : last, split ? 1 : 0, false, front, step_, why) ||
+        (split && !m.submit(last, 2, false, finish, step_, why))) throw std::runtime_error("MTP projection: " + why);
     if (!route) return;
     if (device && !m.read_parallel_blocks(0, 1, why)) {
         m.fail(0, "select", why, why);
@@ -226,6 +278,10 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     ComputeError err;
     auto &routes = m.routes_[0];
     const auto *logits = reinterpret_cast<const uint16_t *>(data(m.at(a.moe + m.layout_.moe.logits_bf16)));
+    if (whole) {
+        if (!std::all_of(logits, logits + s.experts, bf16_is_finite)) throw std::runtime_error("MTP router: a logit is not finite");
+        return;
+    }
     if (!select_routes(logits, m.moe_shape().routed, routes, nullptr, err))
         throw std::runtime_error("MTP router: " + err.format());
     if (!predict) config_.hint(position, std::vector<uint32_t>(routes.expert_ids, routes.expert_ids + routes.top_k));
@@ -253,6 +309,13 @@ void MtpDecoder::project_columns(size_t position, const int64_t *tokens, const u
 
 reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
     auto &m = layer_;
+    if (draft_) {
+        if (m.config_.kv_trace) {  // nothing was read
+            const auto bytes = m.stream_.cache().stats().read_bytes;
+            m.config_.kv_trace->experts("mtp_experts", m.position_, bytes, bytes);
+        }
+        return pick(rows);
+    }
     auto &slots = m.stream_.cache();
     const auto read_before = m.config_.kv_trace ? slots.stats().read_bytes : 0;
     const auto &routes = m.routes_[0];
@@ -282,14 +345,42 @@ reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
                (m.weights_.head ? m.weights_.head->encode(m.disp_, b, rows, 1, x, y, err)
                                 : encode_projection(m.disp_, b, rows, m.shape().hidden, m.head_, x, y, err));
     };
-    DecodeTokenReport report;
-    if (!m.submit(1, 0, true, encode, report, why) || !m.release_routes(why))
+    if (!m.submit(1, 0, true, encode, step_, why) || !m.release_routes(why))
         throw std::runtime_error("MTP routed head: " + why);
     if (m.config_.kv_trace)
         m.config_.kv_trace->experts("mtp_experts", m.position_, read_before, slots.stats().read_bytes);
-    auto result = reference::draft_top_two(static_cast<const uint16_t *>(m.logits_.contents()), rows);
-    if (result.token < 0) throw std::runtime_error("invalid MTP logits");
-    return result;
+    return pick(rows);
+}
+
+void MtpDecoder::head_row(uint32_t row, uint16_t *words) const {
+    const auto &m = layer_;
+    const uint64_t bytes = uint64_t{m.shape().hidden} * 2;
+    if (m.weights_.head) m.weights_.head->row(row, words);
+    else std::memcpy(words, data(m.head_) + row * bytes, bytes);
+}
+
+reference::DraftPrediction MtpDecoder::pick(uint32_t rows) const {
+    const auto &m = layer_;
+    const auto *logits = static_cast<const uint16_t *>(m.logits_.contents());
+    const auto checked = [](const reference::DraftPrediction &p) {
+        if (p.token < 0) throw std::runtime_error("invalid MTP logits");
+        return p;
+    };
+    if (!draft_) return checked(reference::draft_top_two(logits, rows));
+    // The 4-bit logits only name the candidates. The exact rows decide between them, so that the
+    // margins mean what the draft rule was fitted to.
+    uint32_t ids[kDraftCandidates];
+    const uint32_t n = draft_candidates(logits, rows, ids);
+    const auto *x = reinterpret_cast<const uint16_t *>(data(m.at(m.layout_.final_site.x)));
+    std::vector<uint16_t> words(m.shape().hidden);
+    uint16_t exact[kDraftCandidates];
+    for (uint32_t i = 0; i < n; ++i) {
+        head_row(ids[i], words.data());
+        gemv_bf16_ref(words.data(), 1, static_cast<int32_t>(words.size()), x, nullptr, &exact[i]);
+    }
+    auto p = checked(reference::draft_top_two(exact, n));
+    p.token = static_cast<int32_t>(ids[p.token]), p.alternate = static_cast<int32_t>(ids[p.alternate]);
+    return p;
 }
 
 void MtpDecoder::check_idle() const {
@@ -326,7 +417,7 @@ void MtpDecoder::flush(const std::vector<int64_t> &history, const uint16_t *stre
         const size_t block = !p ? 1 : config_.hint && left > 1 ? left - 1 : left;
         const uint32_t n = static_cast<uint32_t>(std::min<size_t>(width, block));
         if (n > 1) project_columns(p - 1, history.data() + p, streams, n);
-        else if (p) project(p - 1, static_cast<int>(history[p]), false, false);
+        else if (p) project(p - 1, static_cast<int>(history[p]), false, 0);
         if (p) {
             layer_.commit_kv(0, p - 1, n);
             if (layer_.config_.kv_trace) layer_.config_.kv_trace->event("mtp_commit", p - 1 + n, n);
@@ -365,8 +456,14 @@ std::vector<reference::DraftPrediction> MtpDecoder::draft(const std::vector<int6
     for (unsigned k = 0; k < limit; ++k) {
         if (price && !config_.rule.margin && !rule_.worth(round, 0, 0)) break;
         const double start = config_.now();
-        project(committed_ - 1 + k, token, k != 0, true);
+        const auto began = std::chrono::steady_clock::now();
+        project(committed_ - 1 + k, token, k != 0, rows);
         const auto p = score(rows);
+        ++stats_.computed;
+        stats_.batches += step_.batches;
+        stats_.gpu_us += step_.gpu_us;
+        stats_.batch_us += step_.batch_us;
+        stats_.wall_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
         if (price) {
             const double elapsed = config_.now() - start;
             if (!config_.rule.margin) rule_.observe(k, elapsed);
@@ -378,12 +475,17 @@ std::vector<reference::DraftPrediction> MtpDecoder::draft(const std::vector<int6
         if (round.last) break;
     }
     awaiting_verdict_ = price != nullptr;
+    if (price) {
+        ++stats_.rounds;
+        stats_.offered += out.size();
+    }
     return out;
 }
 
 void MtpDecoder::verdict(size_t keep, std::optional<size_t> matched) {
     if (!awaiting_verdict_) return;
     rule_.finish(margins_, keep, config_.now() - round_start_, matched);
+    stats_.accepted += matched.value_or(keep ? keep - 1 : 0);
     awaiting_verdict_ = false;
 }
 

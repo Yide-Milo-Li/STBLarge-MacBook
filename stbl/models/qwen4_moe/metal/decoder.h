@@ -93,6 +93,8 @@ struct Qwen4DecoderConfig {
     // In a forward after the prompt, read up to this many likely experts of the next layer while the device
     // works. They may evict. 0 turns it off. Needs a stream with a prefetch round of at least as many.
     uint32_t decode_guesses = 0;
+    // The draft layer scores with 4-bit weights (draft_weights.h). Needs the kernels of kDraftLibrary.
+    bool draft_q4 = false;
     KvSettings kv;
     std::shared_ptr<KvTrace> kv_trace;
     // Charge staging to the startup budget even if no query needs it yet.

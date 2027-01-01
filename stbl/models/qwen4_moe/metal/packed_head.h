@@ -30,6 +30,9 @@ public:
                 uint32_t columns, const stbl::metal::compute::DeviceSpan &input, const stbl::metal::compute::DeviceSpan &output,
                 stbl::metal::compute::ComputeError &err) const;
 
+    // The k BF16 words of row r.
+    void row(uint32_t r, uint16_t *words) const;
+
     uint64_t bytes() const { return buffer_.bytes(); }
     // The largest word without its sign.
     uint16_t maximum() const { return maximum_; }

@@ -27,6 +27,10 @@ static void test_capacity() {
     assert(expert_capacity(caps, 8192, 4096, 10496) == 4096);
     assert(expert_capacity(caps, 16385, 0, 10240) == 3840);
     assert(expert_capacity(caps, 32768, 0, 10496) == 3840);
+    // Other copies of weights lower the default, but neither a request nor a model that fits.
+    assert(expert_capacity(caps, 32768, 0, 10496, 66) == 3774);
+    assert(expert_capacity(caps, 32768, 3840, 10496, 66) == 3840);
+    assert(expert_capacity(caps, 32768, 0, 160, 66) == 160);
     assert(expert_capacity(caps, 65536, 0, 10496) == 3840);
     assert(expert_capacity(caps, 32768, 5120, 10496) == 5120);
     assert(expert_capacity(caps, 32768, 2048, 10240) == 2048);
@@ -319,6 +323,8 @@ int main(int argc, char **argv) {
         assert(b.step == 141637120.0 + 1017118720.0 && b.slope == 40.0 * 8 * 4374528);
         const auto fewer = draft_bytes(s, 4374528, 8192);
         assert(fewer.fixed == b.fixed && fewer.step == 141637120.0 + 8192 * 4096);
+        const auto q4 = draft_bytes(s, 4374528, s.vocab, uint64_t{s.vocab} * 1152, 1769472);
+        assert(q4.fixed == b.fixed && q4.slope == b.slope && q4.step == b.step - 8.0 * (4374528 - 1769472) - double(s.vocab) * (4096 - 1152));
         // The output head stays out of the forward's fixed part, as on CUDA.
         auto wide = s;
         wide.vocab *= 2;

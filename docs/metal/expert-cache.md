@@ -10,7 +10,7 @@ The cache does not know Qwen4 or Metal. It reaches the rest through three interf
 | `ByteSource` | the bytes | [PosixFiles](../../stbl/metal/cache/posix_files.h): `pread`, with `F_NOCACHE` and no read-ahead on macOS |
 | `SlotBinder` | validation and device binding of one block | `MetalSlotBinder`, which calls `Dispatcher::bind_f11_k_block` |
 
-A key is (group, layer, expert). Group 0 is the main layers. Group 1 is the draft (MTP) layer, and only a cache opened with it (`mtp_layers` above 0) takes its keys. A key of any other group is refused. Layers are numbered within their group.
+A key is (group, layer, expert). Group 0 is the main layers. Group 1 is the draft (MTP) layer, and only a cache opened with it (`mtp_layers` above 0) takes its keys. With [4-bit drafts](README.md#drafts-in-4-bits) the engine opens it without. A key of any other group is refused. Layers are numbered within their group.
 
 ## One layer
 
@@ -88,7 +88,7 @@ The next layer's router runs once more, on the streams as they are after this la
 
 A caller may keep two route sets pinned at once, so `pinned_routes` defaults to 2, and the cache refuses a capacity below `top_k × pinned_routes + mtp_pins + prefetch_round`. `top_k` is the most keys one `acquire` takes. `ExpertStream` sets it to the model's top-k times the positions of a forward, 64 for the engine library's eight. `mtp_pins` is zero unless the stream includes the draft layer, which then reserves the model's top-k slots for a draft lease held beside the main routes.
 
-The Qwen4 Metal library needs at least 128 slots, 136 with the draft layer. Prefetch on fill adds eight to either minimum, guesses in decode six.
+The Qwen4 Metal library needs at least 128 slots, 136 with the draft layer unless it keeps its experts [in 4 bits](README.md#drafts-in-4-bits). Prefetch on fill adds eight to either minimum, guesses in decode six.
 For [explicit limits](README.md#memory), the clients call `stbl_metal_open_with_limits`, which takes the same arguments as
 `stbl_open`. Older clients can set CUDA's server defaults even on a Mac, so the original entry point ignores those variables.
 Both entry points honor a positive fixed slot count.

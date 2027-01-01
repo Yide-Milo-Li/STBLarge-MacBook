@@ -2,7 +2,9 @@
 
 Metal kernels use the device's native FP32 arithmetic. The host reference keeps
 IEEE 754 gradual underflow. The following rules apply to projections, SwiGLU,
-the routed weighted sum and the shared expert's gate and final add.
+the routed weighted sum and the shared expert's gate and final add. They do not
+apply to [drafts in 4 bits](README.md#drafts-in-4-bits), which the main model
+verifies with the exact weights.
 
 ## What must match
 

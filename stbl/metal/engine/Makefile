@@ -20,13 +20,13 @@ ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 COLUMN_KERNELS := ../compute/kernels_columns.metal $(MODEL)/kernels_qwen4_columns.metal
 FORWARD_KERNELS := $(COLUMN_KERNELS) $(MODEL)/kernels_qwen4_gdn_columns.metal $(MODEL)/kernels_qwen4_mtp.metal \
-                   $(MODEL)/kernels_qwen4_tiered.metal $(MODEL)/kernels_qwen4_compact.metal
+                   $(MODEL)/kernels_qwen4_tiered.metal $(MODEL)/kernels_qwen4_compact.metal $(MODEL)/kernels_qwen4_draft.metal
 COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" \
     --column-library $(firstword $(COLUMN_KERNELS)) --qwen4-columns $(lastword $(COLUMN_KERNELS)))
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     gated_residual_columns.cpp gdn_columns.cpp qsa_columns.cpp ple_columns.cpp mtp_decoder.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
-DECODER += $(addprefix $(MODEL)/,expert_guess.cpp layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp qsa_compact.cpp)
+DECODER += $(addprefix $(MODEL)/,draft_weights.cpp expert_guess.cpp layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp qsa_compact.cpp)
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
@@ -285,6 +285,19 @@ test-mtp-store: $(BUILD)/test_api
 test-state: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --state-boundary
+
+# The same output, logits and sessions with 4-bit drafts as without, for resident and tiered KV, and what opening them can run into.
+.PHONY: test-draft-q4 test-draft-weights
+test-draft-q4: $(BUILD)/test_api
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	set -e; for part in 0 8 open; do STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --draft-q4 $$part; done
+
+# The format and the kernels of those drafts against the host, without a checkpoint.
+$(BUILD)/test_draft_weights: $(TEST)/test_draft_weights.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(FORWARD_KERNELS) Makefile | $(BUILD)
+	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"
+
+test-draft-weights: $(BUILD)/test_draft_weights
+	"$<" ../compute/kernels.metal
 
 test-server-entry: | $(BUILD)
 	python3 -B $(TEST)/test_server_entry.py
