@@ -145,6 +145,7 @@ struct DecodeLayout {
     // Optional block partials, one part per position of a forward and shared across
     // layers. Zero for the host selector.
     uint64_t qsa_workspace = 0;
+    bool qsa_compact = false;  // the workspace is that of qsa_compact.h
     uint64_t work_bytes = 0;
 
     std::vector<uint64_t> state;  // per layer, into the state buffer: gdn_state_layout or qsa_state_layout bytes
@@ -313,10 +314,10 @@ public:
     // The routes the last step took at a layer, and the entries of a QSA layer's block list.
     const RouteSelection &routes(uint32_t layer, uint32_t column = 0) const { return routes_[layer + layers_ * column]; }
     uint32_t qsa_entries(uint32_t layer, uint32_t column = 0) const { return qsa_entries_[layer][column]; }
-    // Whether a QSA layer selects and attends by block in one submission for these positions.
+    // Whether a QSA layer selects on the device and attends in one submission for these positions.
     bool parallel_qsa(uint32_t layer, uint64_t position, uint32_t count) const {
-        return weights_.shape.qsa[layer] && layout_.qsa_workspace && !gather_kv(layer) && parallel_qsa_position(position) &&
-               parallel_qsa_position(position + count - 1);
+        return weights_.shape.qsa[layer] && layout_.qsa_workspace && !gather_kv(layer) &&
+               (layout_.qsa_compact || (parallel_qsa_position(position) && parallel_qsa_position(position + count - 1)));
     }
     // With lookahead: layer + 1's router logits on layer's MoE input at the last step, shape().experts
     // BF16 words. Null for the last layer and without lookahead.

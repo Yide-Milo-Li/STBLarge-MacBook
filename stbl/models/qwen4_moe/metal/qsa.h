@@ -155,6 +155,23 @@ bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal:
                          const ModelShape &shape, const QsaView &view, const stbl::metal::compute::DeviceSpan &workspace,
                          stbl::metal::compute::ComputeError &err);
 
+// Loaded only with STBL_METAL_COMPACT_QSA=1. The index scores use it wherever it is loaded.
+inline constexpr char kCompactLibrary[] = "qwen4_compact";
+// A query's selected groups, its partial last group and two more that seven draft extensions can
+// open, rounded up to a multiple of 16 bytes.
+constexpr uint32_t kCompactGroups = 516;
+// Whether qsa_compact.h runs here: the library is loaded and the lists hold the index budget.
+bool supports_compact_qsa(const stbl::metal::compute::Dispatcher &d, const ModelShape &shape);
+
+// The scores of every complete group for 1 to 8 positions from `first` on. iq and scores are the
+// first column's, and `stride` bytes separate the scores of two columns. Only positions that
+// qsa_selects get scores. Needs kCompactLibrary.
+bool encode_compact_scores(const stbl::metal::compute::Dispatcher &d, stbl::metal::compute::CommandBatch &batch,
+                           const ModelShape &shape, uint64_t first, uint32_t columns,
+                           const stbl::metal::compute::DeviceSpan &iq, const stbl::metal::compute::DeviceSpan &pooled,
+                           const stbl::metal::compute::DeviceSpan &scores, uint64_t stride,
+                           stbl::metal::compute::ComputeError &err);
+
 // Where one position's parallel attention keeps its vectors. The fields match
 // QsaLayout, and workspace holds parallel_qsa_bytes of its own.
 struct ParallelQsaSpans {

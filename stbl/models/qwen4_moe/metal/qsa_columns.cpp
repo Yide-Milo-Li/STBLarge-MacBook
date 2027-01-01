@@ -142,6 +142,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
         return false;
     }
     const bool query = mode == QsaFront::kFull;
+    const bool compact = supports_compact_qsa(d, s);
     const QsaLayout &a = l.columns;
     const QsaWeights &w = v.weights;
     const uint32_t hd = s.head_dim, id = s.index_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
@@ -187,7 +188,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
                            at(v.state, l.state.pooled + uint64_t{groups - 1} * id * 2),
                            at(inv, (s.heads + s.kv_heads + s.index_heads) * 4), err)) return false;
         }
-        if (query && qsa_selects(s, pos)) {
+        if (query && !compact && qsa_selects(s, pos)) {
             const KernelBuffer args[] = {
                 kernel_arg(iq, s.index_heads * id * 2, false),
                 kernel_arg(at(v.state, l.state.pooled), uint64_t{groups} * id * 2, false),
@@ -201,7 +202,10 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
                 return false;
         }
     }
-    return true;
+    // One dispatch for every column, once the last of them has closed its group.
+    if (!query || !compact || !qsa_selects(s, v.position + columns - 1)) return true;
+    return encode_compact_scores(d, batch, s, v.position, columns, at(v.scratch, a.iq), at(v.state, l.state.pooled),
+                                 at(v.scratch, a.scores), l.selection_stride(), err);
 }
 
 bool qsa_write_column_blocks(const ModelShape &s, const QsaView &v, uint32_t columns,

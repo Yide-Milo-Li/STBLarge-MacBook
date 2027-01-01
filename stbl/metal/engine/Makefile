@@ -20,13 +20,13 @@ ROWS := row_reader.cpp $(MODEL)/token_rows.cpp ../cache/posix_files.cpp ../cache
 DENSE_KERNELS := ../compute/kernels.metal ../compute/kernels_dense.metal $(MODEL)/kernels_qwen4.metal
 COLUMN_KERNELS := ../compute/kernels_columns.metal $(MODEL)/kernels_qwen4_columns.metal
 FORWARD_KERNELS := $(COLUMN_KERNELS) $(MODEL)/kernels_qwen4_gdn_columns.metal $(MODEL)/kernels_qwen4_mtp.metal \
-                   $(MODEL)/kernels_qwen4_tiered.metal
+                   $(MODEL)/kernels_qwen4_tiered.metal $(MODEL)/kernels_qwen4_compact.metal
 COLUMN_ARGS = $(if $(filter command line,$(origin COLUMNS)),--columns "$(COLUMNS)" \
     --column-library $(firstword $(COLUMN_KERNELS)) --qwen4-columns $(lastword $(COLUMN_KERNELS)))
 DECODER := $(DECODE) $(addprefix $(MODEL)/,decoder.cpp forward.cpp gated_residual.cpp gdn.cpp qsa.cpp ple.cpp token_rows.cpp \
     gated_residual_columns.cpp gdn_columns.cpp qsa_columns.cpp ple_columns.cpp mtp_decoder.cpp \
     reference/dense_ref.cpp reference/host_decode.cpp) ../compute/dense.cpp row_reader.cpp ../cache/route_trace.cpp
-DECODER += $(addprefix $(MODEL)/,expert_guess.cpp layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp)
+DECODER += $(addprefix $(MODEL)/,expert_guess.cpp layer_prefill.cpp kv_store.cpp kv_cache.cpp kv_attention.cpp qsa_compact.cpp)
 
 .PHONY: test-host test-metal test-guards test-sanitize test-stage test-stage-sanitize converters test-reference \
     test-reference-sanitize test-reference-compare test-dense test-rows test-rows-sanitize decode test-faults faults-run \
@@ -250,7 +250,7 @@ test-attention-columns test-gdn-columns: $(DENSE_KERNELS) ../compute/kernels_col
 	    $(if $(MOCK_DISPATCHER),"$(MOCK_DISPATCHER)",../compute/dispatcher.mm -framework Foundation -framework Metal) \
 	    -o "$(BUILD)/$(subst -,_,$@)"
 	$(if $(MOCK_DISPATCHER),MOCK_KERNEL_SHA=1) "$(BUILD)/$(subst -,_,$@)" $(DENSE_KERNELS) ../compute/kernels_columns.metal \
-	    $(if $(filter test-gdn-columns,$@),$(MODEL)/kernels_qwen4_gdn_columns.metal)
+	    $(MODEL)/kernels_qwen4_$(if $(filter test-gdn-columns,$@),gdn_columns,compact).metal
 
 # Use the converted wide fixture for the restricted head and 128-key boundary.
 # A local CPU dispatcher can run the same check without the Apple frameworks.
@@ -332,6 +332,7 @@ include $(TEST)/forward_f11_columns.mk
 include $(TEST)/dense_host.mk
 include $(TEST)/prefill_trace.mk
 include $(TEST)/tiered_kv.mk
+include $(TEST)/compact_qsa.mk
 
 # Every check of this directory that needs only a host compiler, Python and NumPy.
 .PHONY: test-host-all

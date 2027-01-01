@@ -134,6 +134,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_METAL_PREFETCH_DECODE` * | [Guesses in decode](expert-cache.md#guesses-in-decode): after the prompt, reads the likely experts of the next layer while the GPU works. On for the 48 GiB M5 Pro from 1,024 slots |
 | `STBL_METAL_KEEP_WARM` * | Tiny submissions [keep the GPU awake](results.md#a-gpu-that-stays-awake) while a layer waits for expert reads |
+| `STBL_METAL_COMPACT_QSA=1` | QSA works on the selected groups of four positions alone and selects them on the GPU at any length, in the main layers and the draft layer |
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
 | `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
 | `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |

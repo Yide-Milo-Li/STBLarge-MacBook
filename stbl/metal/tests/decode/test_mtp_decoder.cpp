@@ -30,6 +30,8 @@ struct DecoderFaultTest {
     static uint64_t allocated(const MtpDecoder &d) {
         return allocated(d.layer_) + d.carry_.size() * sizeof(uint16_t);
     }
+
+    static bool has_workspace(const MtpDecoder &d) { return d.layer_.layout_.qsa_workspace; }
 };
 }  // namespace stbl::models::qwen4_moe::metal
 
@@ -269,6 +271,53 @@ void check_blocks(Qwen4Decoder &main, const weights::WeightStore &store, bool pe
         if (end == context || p % 32 == 0) block.draft(prefix(end), 7, nullptr);
     }
     match(block.draft(tokens, 7, nullptr), serial.draft(tokens, 7, nullptr));
+}
+
+// The drafts after each position of a sequence, and the state they leave.
+struct Drafted {
+    std::vector<std::vector<reference::DraftPrediction>> drafts;
+    std::vector<std::vector<uint8_t>> states;
+};
+
+Drafted draft_sequence(MtpDecoder &head, const ModelShape &s, size_t context) {
+    Drafted r;
+    std::vector<int64_t> history;
+    std::vector<uint16_t> streams(size_t{s.streams} * s.hidden);
+    uint32_t seed = 5;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    while (history.size() < context) {
+        for (auto &w : streams) w = static_cast<uint16_t>((next() >> 16 & 0x81ffu) + 0x3e00u);
+        history.push_back((next() >> 16) % 64);
+        head.flush(history, streams.data(), 1);
+        r.drafts.push_back(head.draft(history, 7, nullptr));
+        r.states.push_back(save(head, history));
+    }
+    return r;
+}
+
+// The compact kernels must draft the same as the serial one, for anchors and extensions.
+// The compact library stays loaded, so the checks after this one run with it.
+void check_attention_kernels(Qwen4Decoder &main, const weights::WeightStore &store, Dispatcher &d, const std::string &compact) {
+    const auto &s = main.shape();
+    const size_t context = main.config().context;
+    const auto compare = [&](const Drafted &got, const Drafted &want, const char *what) {
+        for (size_t i = 0; i < want.drafts.size(); ++i) {
+            try { match(got.drafts[i], want.drafts[i]); }
+            catch (const std::runtime_error &e) {
+                throw std::runtime_error(std::string(what) + ", anchor at position " + std::to_string(i) + ": " + e.what());
+            }
+        }
+        require(got.states == want.states, std::string("another state of the draft layer with ") + what);
+        std::cout << "PASS the draft layer with " << what << ", " << context << " positions\n";
+    };
+    MtpDecoder serial(main, store, {});
+    require(!DecoderFaultTest::has_workspace(serial), "the draft layer has a workspace without the compact kernels");
+    const Drafted expected = draft_sequence(serial, s, context);
+    ComputeError err;
+    require(d.load_library(kCompactLibrary, compact, err), err.format());
+    MtpDecoder small(main, store, {});
+    require(DecoderFaultTest::has_workspace(small), "the draft layer does not use the compact kernels");
+    compare(draft_sequence(small, s, context), expected, "compact attention");
 }
 
 void check_timing(Qwen4Decoder &main, const weights::WeightStore &store) {
@@ -564,6 +613,8 @@ int main(int argc, char **argv) try {
     check_timing(*main, *store);
     check_flush_charge(*main, *store);
     check_failed_row(*main, *store, faults);
+    const std::string qwen4 = argv[3];
+    check_attention_kernels(*main, *store, *d, qwen4.substr(0, qwen4.find_last_of('/') + 1) + "kernels_qwen4_compact.metal");
     check_completion(*main, *store, *stream);
     check_attached_failure(*main, *store, faults);
     std::cout << "PASS MTP draft parity, retries, block flushes, speculative isolation, restore, timing, fit, failure and quarantine\n";

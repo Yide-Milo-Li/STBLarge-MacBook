@@ -17,6 +17,7 @@
 #include "models/qwen4_moe/metal/gdn_columns.h"
 #include "models/qwen4_moe/metal/ple_columns.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
+#include "models/qwen4_moe/metal/qsa_compact.h"
 #include "models/qwen4_moe/metal/mtp_decoder.h"
 #include "models/qwen4_moe/metal/packed_head.h"
 
@@ -184,6 +185,7 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
         if (!r->layout_.qsa_workspace) return refuse(error, "the decoder's buffers: " + cerr.format());
         r->layout_.work_bytes = r->layout_.qsa_workspace;
         r->layout_.qsa_workspace = 0;
+        r->layout_.qsa_compact = false;
         if (!dispatcher.alloc_shared(r->layout_.work_bytes, r->work_, cerr))
             return refuse(error, "the decoder's buffers: " + cerr.format());
     }
@@ -378,8 +380,14 @@ static bool decoder_layout(const Dispatcher &dispatcher, const ModelShape &s, co
     layout.final_h = take(streams);
     layout.final_site = site(false);
     if (!mtp && config.decode_guesses) layout.guess_site = site(false);
-    // The draft layer selects its blocks on the host at every position (MtpDecoder::project).
-    if (!mtp && any_qsa && config.context > kFirstParallelQsaPosition && supports_parallel_qsa(dispatcher, s)) {
+    if (any_qsa && supports_compact_qsa(dispatcher, s)) {
+        // A ring with evicted rows still attends by block, through KvAttention.
+        const bool blocks = tiered && config.context > kFirstParallelQsaPosition && supports_parallel_qsa(dispatcher, s);
+        layout.qsa_compact = true;
+        layout.qsa_workspace = take(std::max(compact_qsa_layout(s, mtp ? 1 : width).total_bytes,
+                                             blocks ? kv_parallel_bytes(s, layout.qsa.max_entries) : 0));
+    } else if (!mtp && any_qsa && config.context > kFirstParallelQsaPosition && supports_parallel_qsa(dispatcher, s)) {
+        // Without the kernels above the draft layer selects its blocks on the host at every position.
         // A step uses only the start of the first position's part.
         layout.qsa_workspace = take(width * parallel_qsa_column_bytes(s, layout.qsa.max_entries));
     }
@@ -716,10 +724,13 @@ bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatc
         // selects, only the number of selected blocks limits the partials.
         DeviceSpan parallel;
         if (layout_.qsa_workspace && v.position >= kFirstParallelQsaPosition &&
-            kv_parallel_bytes(shape(), layout_.qsa.max_entries) <= layout_.work_bytes - layout_.qsa_workspace)
+            kv_parallel_bytes(shape(), layout_.qsa.max_entries) <= layout_.work_bytes - layout_.qsa_workspace &&
+            supports_parallel_qsa(disp_, shape()))
             parallel = at(layout_.qsa_workspace);
         return kv_attention_->encode(disp_, batch, shape(), v, *kv_[layer], columns_, counts, err, parallel, next_prefill_tile);
     }
+    if (layout_.qsa_compact)
+        return encode_compact_qsa(disp_, batch, shape(), v, columns_, counts, at(layout_.qsa_workspace), err);
     if (layout_.qsa_workspace) {
         const auto needed = resident_qsa_bytes(shape(), v, columns_, counts);
         if (needed && needed <= layout_.work_bytes - layout_.qsa_workspace)
@@ -731,6 +742,12 @@ bool Qwen4Decoder::encode_selected(uint32_t layer, const QsaView &v, CommandBatc
 
 bool Qwen4Decoder::read_parallel_blocks(uint32_t layer, uint32_t count, std::string &why) {
     const ModelShape &s = weights_.shape;
+    if (layout_.qsa_compact) {
+        ComputeError err;
+        if (read_compact_blocks(s, qsa_view(layer), columns_, at(layout_.qsa_workspace), qsa_entries_[layer].data(), err)) return true;
+        why = err.message;
+        return false;
+    }
     const auto *parts = static_cast<const uint8_t *>(work_.contents()) + layout_.qsa_workspace;
     const uint64_t stride = parallel_qsa_column_bytes(s, layout_.qsa.max_entries);
     for (uint32_t j = 0; j < count; ++j) {
@@ -760,11 +777,15 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
     if (columns_) {
         if (front && !encode_qsa_front_columns(disp_, batch, s, v, columns_, err)) return false;
         if (!back) return true;
+        if (parallel && layout_.qsa_compact)
+            return encode_compact_qsa(disp_, batch, s, v, columns_, nullptr, at(layout_.qsa_workspace), err);
         if (parallel) return encode_parallel_qsa_columns(disp_, batch, s, v, columns_, at(layout_.qsa_workspace), err);
         return encode_selected(layer, v, batch, err, next_prefill_tile);
     }
     if (front && !encode_qsa_front(disp_, batch, s, v, err)) return false;
     if (!back) return true;
+    if (parallel && layout_.qsa_compact)
+        return encode_compact_qsa(disp_, batch, s, v, columns_, nullptr, at(layout_.qsa_workspace), err);
     if (parallel) return encode_parallel_qsa(disp_, batch, s, v, at(layout_.qsa_workspace), err);
     // A split submission already has the list written by the host.
     if (front && !qsa_write_blocks(s, v, qsa_entries_[layer][0], err)) return false;

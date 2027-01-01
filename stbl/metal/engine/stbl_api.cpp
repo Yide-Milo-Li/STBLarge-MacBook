@@ -280,6 +280,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                                 root + "/models/qwen4_moe/metal/kernels_qwen4.metal", drafts, err)) {
         throw std::runtime_error("the Metal kernels under " + root + ": " + err.format());
     }
+    if (draft_option("STBL_METAL_COMPACT_QSA", 0) &&
+        !m->disp->load_library(kCompactLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_compact.metal", err))
+        throw std::runtime_error("the compact QSA kernels: " + err.format());
     weights::Error werr;
     DecodeWeights staged;
 #ifdef STBL_DECODE_FIXTURE

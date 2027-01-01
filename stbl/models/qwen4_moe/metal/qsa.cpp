@@ -264,6 +264,9 @@ bool encode_qsa_front(const Dispatcher &d, CommandBatch &batch, const ModelShape
         }
     }
     if (query && qsa_selects(s, pos)) {
+        if (supports_compact_qsa(d, s))
+            return encode_compact_scores(d, batch, s, pos, 1, at(view.scratch, lay.iq), at(view.state, keep.pooled),
+                                         at(view.scratch, lay.scores), 0, err);
         const uint32_t groups = static_cast<uint32_t>((pos + 1) / 4);
         const KernelBuffer score_args[3] = {
             kernel_arg(at(view.scratch, lay.iq), uint64_t{s.index_heads} * id * 2, false),
@@ -388,6 +391,31 @@ bool supports_parallel_qsa(const Dispatcher &d, const ModelShape &s) {
            settings.language_version == "MTLLanguageVersion3_2" && settings.math_mode == "MTLMathModeSafe" &&
            settings.math_floating_point_functions == "MTLMathFloatingPointFunctionsPrecise" &&
            !settings.fast_math_enabled && d.library_sha256(kQwen4Library) == measured;
+}
+
+bool supports_compact_qsa(const Dispatcher &d, const ModelShape &s) {
+    const auto &caps = d.device_caps();
+    ComputeError ignored;
+    return check_qsa_shape(s, ignored) && s.index_budget / 4 + 3 <= kCompactGroups && caps.has_unified_memory &&
+           caps.thread_execution_width == 32 && caps.max_total_threads_per_threadgroup >= 256 &&
+           !d.library_sha256(kCompactLibrary).empty();
+}
+
+bool encode_compact_scores(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, uint64_t first, uint32_t columns,
+                           const DeviceSpan &iq, const DeviceSpan &pooled, const DeviceSpan &scores, uint64_t stride, ComputeError &err) {
+    const uint64_t groups = (first + columns) / 4, id = s.index_dim;
+    const KernelBuffer args[3] = {
+        kernel_arg(iq, uint64_t{columns} * s.index_heads * id * 2, false),
+        kernel_arg(pooled, groups * id * 2, false),
+        kernel_arg(scores, (columns - 1) * stride + groups * 4, true),
+    };
+    const struct {
+        uint32_t columns, heads, dim, first, keep, stride;
+        float scale;
+    } params{columns, s.index_heads, s.index_dim, static_cast<uint32_t>(first), s.index_budget / 4, static_cast<uint32_t>(stride / 4),
+             1.0f / std::sqrt(static_cast<float>(id))};
+    return d.encode_kernel(batch, kCompactLibrary, "qw_compact_scores", args, 3, &params, sizeof params,
+                           one_thread_each(static_cast<uint32_t>(groups)), err);
 }
 
 uint64_t parallel_qsa_bytes(uint32_t max_entries) {

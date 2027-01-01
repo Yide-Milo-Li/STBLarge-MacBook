@@ -1,5 +1,6 @@
 // Compare columns and every possible fold with independent single-step batches.
-// Usage: test_attention_columns KERNELS DENSE QWEN4 COLUMNS
+// Usage: test_attention_columns KERNELS DENSE QWEN4 COLUMNS [COMPACT]
+//   COMPACT: also the index scores of kernels_qwen4_compact.metal, which must not change the output.
 #include <cstring>
 #include <deque>
 #include <iostream>
@@ -83,7 +84,7 @@ void refusals(Dispatcher &d, const ModelShape &s, QsaView q, PleView p, const Qs
     REQUIRE(!batch.dispatches());
 }
 
-void run(Dispatcher &d, uint32_t start, uint32_t n) {
+std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
     ComputeError err;
     ModelShape s;
     s.hidden = 256, s.streams = 4, s.lowrank = 32, s.eps = 1e-6f;
@@ -184,6 +185,7 @@ void run(Dispatcher &d, uint32_t start, uint32_t n) {
         same(at(p.out, keep * all), single_p.out, all, "PLE output", keep);
     }
     std::cout << "PASS start " << start << " columns " << n << " folds " << n + 1 << std::endl;
+    return {data(q.out), data(q.out) + n * hidden};
 }
 
 // Compare block-parallel columns with the serial ones on the same K/V, queries and
@@ -319,17 +321,27 @@ void parallel(Dispatcher &d) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-    if (argc != 5) return 2;
+    if (argc != 5 && argc != 6) return 2;
     ComputeError err;
     std::unique_ptr<Dispatcher> d;
     REQUIRE(Dispatcher::create(argv[1], "", d, err));
     REQUIRE(load_decode_libraries(*d, argv[2], argv[3], err));
     REQUIRE(d->load_library(kColumnsLibrary, argv[4], err));
     // The first selecting position is 11. Position 128 starts a new attention block.
-    for (uint32_t n = 1; n <= kForwardWidth; ++n) run(*d, 7 + n % 4, n);
-    run(*d, 0, kForwardWidth);
-    run(*d, 127, kForwardWidth);
+    const auto outputs = [&] {
+        std::vector<std::vector<uint8_t>> out;
+        for (uint32_t n = 1; n <= kForwardWidth; ++n) out.push_back(run(*d, 7 + n % 4, n));
+        out.push_back(run(*d, 0, kForwardWidth));
+        out.push_back(run(*d, 127, kForwardWidth));
+        return out;
+    };
+    const auto expected = outputs();
     parallel(*d);
+    if (argc == 6) {
+        REQUIRE(d->load_library(kCompactLibrary, argv[5], err));
+        if (outputs() != expected) throw std::runtime_error("the compact index scores change the attention output");
+        std::cout << "PASS compact index scores\n";
+    }
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";

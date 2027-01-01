@@ -200,10 +200,13 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     std::string why;
     const bool route = predict || config_.hint;
     const QsaFront mode = extension ? QsaFront::kExtendAnchor : route ? QsaFront::kFull : QsaFront::kCacheOnly;
-    const bool split = mode == QsaFront::kFull && qsa_selects(s, position);
+    // With a workspace the device selects for the anchor. Its list then serves the extensions.
+    const bool device = mode == QsaFront::kFull && m.parallel_qsa(0, position, 1);
+    const bool split = mode == QsaFront::kFull && !device && qsa_selects(s, position);
     const auto view = m.qsa_view(0);
     auto &entries = m.qsa_entries_[0][0];
     const auto finish = [&](CommandBatch &b, ComputeError &err) {
+        if (device) return m.encode_attention(0, false, true, b, err, true) && m.encode_exit(0, false, b, err);
         if (extension) extend_selection(view, m.layout_.qsa, entries);
         else if (!qsa_write_blocks(s, view, entries, err)) return false;
         return m.encode_selected(0, view, b, err) && m.encode_exit(0, false, b, err);
@@ -215,6 +218,10 @@ void MtpDecoder::project(size_t position, int token, bool extension, bool predic
     if (!m.submit(0, split ? 1 : 0, false, front, report, why) ||
         (split && !m.submit(0, 2, false, finish, report, why))) throw std::runtime_error("MTP projection: " + why);
     if (!route) return;
+    if (device && !m.read_parallel_blocks(0, 1, why)) {
+        m.fail(0, "select", why, why);
+        throw std::runtime_error("MTP projection: " + why);
+    }
     if (m.config_.kv_trace) m.trace_selection(extension ? "mtp_extend" : predict ? "mtp" : "mtp_hint", 0);
     ComputeError err;
     auto &routes = m.routes_[0];
