@@ -32,20 +32,24 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
-bool pipeline_enabled(const cache::CacheConfig &cfg, uint32_t pool) {
-    const char *flag = std::getenv("STBL_METAL_PREFILL_PIPELINE");
+// An unset switch takes the default that the library chose for the device.
+bool enabled(const char *name, bool fallback) {
+    const char *flag = std::getenv(name);
+    return flag && *flag ? !std::strcmp(flag, "1") : fallback;
+}
+
+bool pipeline_enabled(const cache::CacheConfig &cfg, uint32_t pool, bool by_default) {
     // ExpertCache reserves each route set in addition to MTP pins and a
     // prefetch round. Spare slots alone do not grant a second route set.
-    return flag && !std::strcmp(flag, "1") && cfg.pinned_routes >= 2 && pool >= 2;
+    return enabled("STBL_METAL_PREFILL_PIPELINE", by_default) && cfg.pinned_routes >= 2 && pool >= 2;
 }
 
 uint32_t group_width(const cache::CacheConfig &cfg, uint32_t pool, bool pipeline) {
     return std::min(cfg.top_k, pipeline ? pool / 2 : pool);
 }
 
-bool retention_enabled() {
-    const char *flag = std::getenv("STBL_METAL_PREFILL_RETAIN");
-    return flag && !std::strcmp(flag, "1");
+bool retention_enabled(bool by_default) {
+    return enabled("STBL_METAL_PREFILL_RETAIN", by_default);
 }
 
 uint64_t span_limit() {
@@ -66,27 +70,25 @@ PrefillStorage plan_span(const ModelShape &s, RoutedShape one, uint32_t count, u
     one.top_k = 1;
     RoutedScratchLayout rank;
     if (!routed_scratch_layout(one, kRoutedTraceNone, rank, err)) throw std::runtime_error(err.format());
-    const char *flag = std::getenv("STBL_METAL_PREFILL_BATCH_SWIGLU");
-    return plan_prefill_storage(s, rank, count, budget, flag && !std::strcmp(flag, "1"), balance, history);
+    return plan_prefill_storage(s, rank, count, budget, enabled("STBL_METAL_PREFILL_BATCH_SWIGLU", false), balance, history);
 }
 
 }  // namespace
 
-uint64_t layer_prefill_budget() {
-    const char *flag = std::getenv("STBL_METAL_LAYER_PREFILL");
-    return flag && !std::strcmp(flag, "1") ? span_limit() : 0;
+uint64_t layer_prefill_budget(bool by_default) {
+    return enabled("STBL_METAL_LAYER_PREFILL", by_default) ? span_limit() : 0;
 }
 
-uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context, bool balance) {
-    const uint64_t limit = layer_prefill_budget();
+uint64_t layer_prefill_max_bytes(const ModelShape &s, RoutedShape routed, uint32_t context, bool balance, bool by_default) {
+    const uint64_t limit = layer_prefill_budget(by_default);
     return limit && context > kForwardWidth ? plan_span(s, routed, context, limit, balance).max_bytes : 0;
 }
 
-uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t ranks, uint64_t span) {
-    if (!span || !retention_enabled()) return 0;
+uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t ranks, uint64_t span, bool by_default) {
+    if (!span || !retention_enabled(by_default)) return 0;
     const uint64_t limit = span_limit();
     if (span >= limit) return 0;
-    const bool pipeline = pipeline_enabled(cfg, cfg.experts);
+    const bool pipeline = pipeline_enabled(cfg, cfg.experts, by_default);
     const uint32_t width = group_width(cfg, cfg.experts, pipeline);
     if (!PrefillRetention::target_slots(cfg, ranks, width, pipeline)) return 0;
     // The context can cap span storage below the configured byte limit.
@@ -105,7 +107,7 @@ class LayerPrefill {
 public:
     LayerPrefill(Qwen4Decoder &decoder, DecodeTokenReport &report, uint32_t pool_slots)
         : d(decoder), s(d.shape()), cache_(d.stream_.cache()), stats(report),
-          pool(std::min(pool_slots, s.experts)), pipeline(pipeline_enabled(cache_.config(), pool)),
+          pool(std::min(pool_slots, s.experts)), pipeline(pipeline_enabled(cache_.config(), pool, d.config_.layer_prefill)),
           vec(uint64_t{s.hidden} * 2), streams(vec * s.streams), inj(uint64_t{s.streams} * 2) {}
 
     bool run(const int *tokens, uint32_t count, uint64_t budget, int &next);
@@ -155,7 +157,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     capacity = storage.capacity;
     if (!capacity) return false;
     // Even a single span can change which experts survive into decode.
-    if (retention_enabled() && !d.position_ && !d.pending_ &&
+    if (retention_enabled(d.config_.layer_prefill) && !d.position_ && !d.pending_ &&
         !d.config_.prefetch_on_fill && (!d.mtp_ || !d.mtp_->hints_enabled())) {
         const auto &cfg = cache_.config();
         const auto target = PrefillRetention::target_slots(cfg, s.top_k, lease_width(), pipeline);
