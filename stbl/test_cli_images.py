@@ -74,6 +74,8 @@ def child(args):
 
         def slowly(self, *a, **k):
             r = real_slow(self, *a, **k)
+            if os.path.isfile(mark):  # (the next message's are not slow)
+                return r
             open(mark, "a").write("x")
             t = time.monotonic()
             while time.monotonic() - t < 2:
@@ -942,6 +944,12 @@ def fds():
 
 
 LEAK = []
+WHOLE = {**{s: i for i, s in enumerate(TS.SPECIAL)}, **V.VSPECIAL}  # the strings that are one token each
+
+
+def encode(self, text, add_special_tokens=True, parts=re.compile("(" + "|".join(map(re.escape, WHOLE)) + ")")):
+    """FakeTokV.encode's tokens, the text between two of WHOLE in one step: tracemalloc makes a loop over each character of 200 turns slow"""
+    return [t for p in parts.split(text) for t in ((WHOLE[p],) if p in WHOLE else [TS.BASE + ord(x) for x in p])]
 
 
 def stress(clear_every=0, leak=False):
@@ -949,6 +957,9 @@ def stress(clear_every=0, leak=False):
     turns 50, 100, 150, 200"""
     e = engine(ctx=40000)
     c = new_chat(e, n=4)
+    e.tok.encode = types.MethodType(encode, e.tok)
+    logits = e.model.logits
+    e.model.logits = lambda ctx: logits(ctx[-64:])  # (the stand-in model's own work, not the code under test)
     pics = [put(f"r{i}.png", V.png(48, 48, 300 + i)) for i in range(5)]
     real_take = chat_cli.Pictures.take
     if leak:  # counter-example: each picture read kept, its file left open
@@ -1009,8 +1020,8 @@ spec.loader.exec_module(tcr)
 tcr.THIS = THIS  # Term runs this file's --child
 SO = os.path.join(OUT, "libstbl.so")
 open(SO, "wb").write(b"fake")
-base_env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_", "CLI_"))}
-base_env.update({"HOME": HOME, "TERM": "xterm", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "CLI_SO": SO})
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_", "CLI_", "PYTHONDONTWRITE"))}
+base_env.update({"HOME": HOME, "TERM": "xterm", "PYTHONPYCACHEPREFIX": os.path.join(OUT, "pycache"), "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "CLI_SO": SO})
 
 
 COPIES_OFF = {sw: "0" for s in model_registry.entry(model_registry.model_type(CK), CK).get("convert") or []  # no copy made or read
@@ -1091,7 +1102,7 @@ def ctrl_c_images(where, *args, n_keys=2, **env):
     mark = os.path.join(OUT, f"slow-{len(os.listdir(OUT))}")
     t = term(CK, "--verbose", *args, CLI_SLOW=f"{where}:{mark}", **env)
     t.expect(r">>> ")
-    t.wait_quiet(3)
+    t.ready()
     t.send(esc(P["a.png"]) + "describe\r")
     t0 = time.monotonic()
     while not os.path.isfile(mark) and time.monotonic() - t0 < 60:

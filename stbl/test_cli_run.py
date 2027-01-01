@@ -3,13 +3,16 @@
 directory (it logs every request and byte), the copies a stand-in converter of a test model (fakeconv: two steps, an
 intermediate one), each command a real `stblarge` process (this file's --child mode puts the stand-ins in and runs cli.py).
 
-usage: test_cli_run.py [CKPT_DIR] [--only pins,fetch,chat,pipe,trace] [--base TREE]
+usage: test_cli_run.py [CKPT_DIR] [--only GROUP,...] [--list] [--base TREE]
   CKPT_DIR: config.json (model_type qwen4_exp) and the checkpoint's chat_template.jinja (default STBL_QWEN or
             testdata/Qwen3.8-Flash-Next).
+  --list prints the groups; --only fetch runs every fetch.*
   pins   every model.json pins the Hugging Face revision the engine was checked with
-  fetch  where a model is found, fetched and converted (A-F), the free space and a directory that cannot be written: the run
-         without the copies and its notice (H, H2), serve while it prepares and without the copies (G)
-  chat   the chat in a pseudo-terminal: line editing, history, several lines, Ctrl+C, the / commands, /save and /load
+  fetch  .hub: where a model is found, fetched and converted (A-F); .copies: the free space and a directory that cannot be written:
+         the run without the copies and its notice (H-H3), serve while it prepares and without the copies (G)
+  chat   the chat in a pseudo-terminal. .keys: line editing, history, several lines, Ctrl+C (P1-P5); .commands: the / commands,
+         thinking, /save and /load (P6-P8); .prompts: a long prompt in one piece or several, Ctrl+C while it is read (P12, P13);
+         .load: the load's progress, a full context, the setup time (P9-P11)
   pipe   a prompt from stdin, alone and before PROMPT words
   trace  with --base: one prompt (-p) gives the same library calls and output as the tree TREE's cli.py
 Each check prints PASS / FAIL, each counter-example caught / NOT CAUGHT; exit 0 only when all pass and all are caught. One
@@ -103,6 +106,8 @@ def child(tree, argv):
     as the real library's prefill: Python runs no signal handler meanwhile), TOK_DELAY (seconds a tokenizer call takes),
     STDERR_LINE (a line the library writes to file descriptor 2 itself at its third verify forward, as the real one does), OPEN_FAIL (stbl_open writes a line to descriptor 2,
     then fails with this text)."""
+    off = time.time() - time.monotonic()
+    time.time = lambda: off + time.monotonic()  # serve's seconds: a system clock set meanwhile (a virtual machine's) is not in them
     sys.path.insert(0, os.path.join(tree, "stbl"))
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
     import cli
@@ -445,7 +450,7 @@ class World:
 
     def env(self, **kw):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "STUB_", "FAKE_", "XDG_"))}
-        e.update({"HOME": self.home, "PYTHONPATH": os.path.join(self.root, "stub"), "PYTHONDONTWRITEBYTECODE": "1",
+        e.update({"HOME": self.home, "PYTHONPATH": os.path.join(self.root, "stub"),
                   "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "STUB_REMOTE": self.remote, "STUB_REPO": REPO,
                   "STUB_REMOTE_REV": PIN, "STUB_PIN": PIN, "STUB_LOG": os.path.join(self.logs, "hub.jsonl"),
                   "FAKE_CONV_LOG": os.path.join(self.logs, "conv.jsonl"), "TERM": "xterm"})
@@ -468,19 +473,17 @@ class World:
                 os.replace(p, p + f".{time.monotonic_ns()}")  # kept, out of the way
 
     def run(self, args, timeout=120, stdin=b"", interrupt=None, **env):
-        """A child stblarge (pipes); interrupt: (a regex on stderr, then SIGINT to its PID)."""
-        p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", self.tree, *args], env=self.env(**env), cwd=self.root,
+        """A child stblarge (pipes); interrupt: a function, SIGINT to its PID once it is true."""
+        p = subprocess.Popen(["nice", "-n", "15", PY, THIS, "--child", self.tree, *args], env=self.env(**env), cwd=self.root,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if interrupt:
-            rx, delay = interrupt
             os.set_blocking(p.stderr.fileno(), False)
             p.stdin.close()
             p.stdin = None  # (communicate() flushes a stdin it still has: Python before 3.13 raises on a closed one)
             err, t0 = b"", time.monotonic()
-            while time.monotonic() - t0 < timeout and not re.search(rx.encode(), err) and p.poll() is None:
+            while time.monotonic() - t0 < timeout and not interrupt() and p.poll() is None:
                 select.select([p.stderr], [], [], 0.05)
                 err += p.stderr.read() or b""
-            time.sleep(delay)
             p.send_signal(signal.SIGINT)  # its own PID (nice execs python in place)
             out, e2 = p.communicate(timeout=timeout)
             return p.returncode, out.decode(), (err + e2).decode()
@@ -504,7 +507,7 @@ def tree_bytes(d):
     return res
 
 
-def check_fetch(ckpt, root):
+def check_fetch_hub(ckpt, root):
     cache = lambda w: os.path.join(w.home, ".cache", "huggingface", "hub")  # noqa: E731
     snap = lambda w, rev=PIN: os.path.join(cache(w), "models--test-org--FakeConv", "snapshots", rev)  # noqa: E731
     P = ["-p", "hi", "-n", "12"]
@@ -531,9 +534,11 @@ def check_fetch(ckpt, root):
     # A1: the chat names the model by its repo; /show info gives the snapshot directory (named by its revision) on its path line
     for broken in ("", "name"):
         t = Term(w.tree, ["run", REPO, "-n", "12"], w.env(FAKE_BROKEN=broken))
-        named = t.expect(re.escape(REPO) + r": send a message", 30) is not None
+        m = t.expect(r"stblarge: (\S+): send a message", 30)
+        named = m is not None and m[1] == REPO
         t.send("/show info\r")
-        info = t.expect(r"model +" + re.escape(REPO) + r" \([^)]*\)\s+path +" + re.escape(snap(w)) + r"\s", 10) is not None
+        m = t.expect(r"model +(\S+) \([^)]*\)\s+path +(\S+)\s", 10)
+        info = m is not None and m.groups() == (REPO, snap(w))
         t.send("/bye\r")
         rc = t.wait()
         if broken:
@@ -619,7 +624,8 @@ def check_fetch(ckpt, root):
     # E: a download stopped part of the way: the rerun fetches the rest only, the files are the source's bytes; a half copy is
     # not taken as made; a stopped conversion goes on with the layers it had not made; the copies equal a run in one go
     w = World(root, ckpt, "e", shard_kb=384)
-    rc, o, err = w.run(["run", REPO, *P], interrupt=(r"fetching", 0.6), STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.02")
+    blobs = os.path.join(cache(w), "models--test-org--FakeConv", "blobs")  # (with 4 files: the second shard has begun)
+    rc, o, err = w.run(["run", REPO, *P], interrupt=lambda: os.path.isdir(blobs) and len(os.listdir(blobs)) > 3, STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.05")
     part = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(cache(w)) for f in fs if not os.path.islink(os.path.join(r, f)))
     say("E.download_stopped", rc == 130 and "fetch the rest" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
     rc, o, err = w.run(["run", REPO, *P], HF_HUB_OFFLINE="1")
@@ -627,7 +633,8 @@ def check_fetch(ckpt, root):
     rc, o, err = w.run(["run", REPO, *P], FAKE_BROKEN="missing_files", HF_HUB_OFFLINE="1", FAKE_FREE_GB="0.0000001")  # (no room: no copy)
     caught("E.part_taken_as_whole_without_the_check", "is only partly here" not in err, f"rc {rc}")
     w.reset()
-    rc, o, err = w.run(["run", REPO, *P], interrupt=(r"making its copies", 1.0), FAKE_CONV_DELAY="0.6")
+    made = os.path.join(snap(w) + ".mid", "progress.tsv")  # (a line for each layer)
+    rc, o, err = w.run(["run", REPO, *P], interrupt=lambda: os.path.isfile(made) and os.path.getsize(made) > 0, FAKE_CONV_DELAY="1")
     dl, nb, cv, mi, conv = w.counts()
     total_e = sum(os.path.getsize(os.path.join(w.remote, f)) for f in os.listdir(w.remote))
     say("E.download_resumed", dl == 1 and 0 < nb < total_e and nb + part >= total_e and tree_bytes(snap(w)) == tree_bytes(w.remote),
@@ -655,6 +662,10 @@ def check_fetch(ckpt, root):
         rc, o, err = w.run(["run", REPO, *P], **env)
         dl, nb, cv, mi, _ = w.counts()
         say(f"F.offline_{name}", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}, requests {dl + mi}")
+
+
+def check_fetch_copies(ckpt, root):
+    P = ["-p", "hi", "-n", "12"]
 
     # H: not enough free space: said before any download or conversion, with how much is short
     w = World(root, ckpt, "h")
@@ -811,7 +822,7 @@ def check_fetch(ckpt, root):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w.tree, "serve", REPO, "--port", str(port), "--no-warm"],
+    p = subprocess.Popen(["nice", "-n", "15", PY, THIS, "--child", w.tree, "serve", REPO, "--port", str(port), "--no-warm"],
                          env=w.env(STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.01", FAKE_CONV_DELAY="0.3"), cwd=w.root,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     codes, t0, body, health = [], time.monotonic(), None, None
@@ -840,14 +851,14 @@ def check_fetch(ckpt, root):
     ok = "fetching test-org/FakeConv" in log and "making its copies now" in log and "listening on" in log
     say("G.serve_log_progress", ok, "" if ok else log.strip().splitlines()[-4:])
     w2 = World(root, ckpt, "g2")
-    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", w2.tree, "serve", REPO, "--port", str(port)],
+    r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", w2.tree, "serve", REPO, "--port", str(port)],
                        env=w2.env(HF_HUB_OFFLINE="1"), cwd=w2.root, capture_output=True, text=True, timeout=60)
     say("G.serve_offline_not_here_exits", r.returncode != 0 and "HF_HUB_OFFLINE is set" in r.stderr and w2.counts()[0] == 0,
         f"rc {r.returncode}; {r.stderr.strip().splitlines()[-1:]}")
     # G3: serve without the copies (H2's checkpoint, fin not made, too little room): the notice in the log, on /health and in the
     # "listening on" line
     w3, mine3 = h2
-    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w3.tree, "serve", mine3, "--port", str(port), "--no-warm"],
+    p = subprocess.Popen(["nice", "-n", "15", PY, THIS, "--child", w3.tree, "serve", mine3, "--port", str(port), "--no-warm"],
                          env=w3.env(FAKE_FREE_GB="30"), cwd=w3.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     t0, health = time.monotonic(), None
     while time.monotonic() - t0 < 60 and p.poll() is None and health is None:
@@ -864,7 +875,7 @@ def check_fetch(ckpt, root):
         and "about 70 GB short" in warn and warn in listen and w3.counts()[2] == 2, f"health {health}; {listen[:200]!r}")
     # G4: two reasons at once (H3's checkpoint: fin partly made, its switch 0): both, apart, on /health and in "listening on"
     w4, mine4 = h3
-    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w4.tree, "serve", mine4, "--port", str(port), "--no-warm"],
+    p = subprocess.Popen(["nice", "-n", "15", PY, THIS, "--child", w4.tree, "serve", mine4, "--port", str(port), "--no-warm"],
                          env=w4.env(FAKE_FREE_GB="200", STBL_FAKE_FIN="0"), cwd=w4.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     t0, health = time.monotonic(), None
@@ -894,7 +905,7 @@ class Term:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             try:
-                os.execve(PY, [PY, "-B", THIS, "--child", tree, *args], env)
+                os.execve(PY, [PY, THIS, "--child", tree, *args], env)
             finally:
                 os._exit(127)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
@@ -927,6 +938,13 @@ class Term:
                 return m
             if time.monotonic() - t0 > timeout or (not self.pump(0.1) and self.done()):
                 return None
+
+    def ready(self):
+        """Read the screen until the line editor has taken the terminal (at most 10 s). The prompt can show before that (editline), and
+        what is typed then is lost."""
+        t0 = time.monotonic()
+        while termios.tcgetattr(self.fd)[3] & termios.ICANON and time.monotonic() - t0 < 10 and not self.done():
+            self.pump(0.05)
 
     def wait_quiet(self, s):
         """Read the screen for s seconds."""
@@ -987,12 +1005,13 @@ class Expect:
         return res
 
 
-def check_chat(ckpt, root):
+def chat_setup(ckpt, root):
+    """What the chat's parts use: the answers to expect, a home and a state directory in root, term() and answered()."""
     X = Expect(ckpt)
     home = os.path.join(root, "chat-home")
-    os.makedirs(home)
+    os.makedirs(home, exist_ok=True)
     base_env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
-    base_env.update({"HOME": home, "TERM": "xterm", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+    base_env.update({"HOME": home, "TERM": "xterm", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
     tree = os.path.dirname(HERE)
     run = ["run", ckpt, "-n", "40", "--state-dir", os.path.join(root, "chat-state")]
 
@@ -1003,6 +1022,11 @@ def check_chat(ckpt, root):
         """The answer text shown (its first line at least) and the prompt back."""
         first = text.split("\n")[0][:30]
         return t.expect(re.escape(first), 30) is not None and t.expect(r">>> ", 30) is not None
+    return X, home, base_env, tree, run, term, answered
+
+
+def check_chat_keys(ckpt, root):
+    X, home, _, _, _, term, answered = chat_setup(ckpt, root)
 
     # P1: one message, Ctrl+D; the history file
     a_hello = X.conv(["hello"])[0]
@@ -1063,8 +1087,10 @@ def check_chat(ckpt, root):
     t.send("go on\r")
     ok_next = t.expect(r"generation \d+ tokens", 60) is not None and t.expect(r">>> ", 30) is not None
     stats = re.findall(r"generation (\d+) tokens .*?\((\d+) forwards\)", t.text)
+    t.wait_quiet(0.3)  # Python sees a Ctrl+C that comes between its prompt and its wait for a key only at the next key
     t.send("\x03")  # after an answer that ran to its end: a hint, then the second one exits
     hint = t.expect(r"Use Ctrl \+ c again, Ctrl \+ d or /bye to exit", 10) is not None and t.expect(r">>> ", 10) is not None
+    t.wait_quiet(0.3)
     t.send("\x03")
     rc = t.wait()
     ok_next = ok_next and hint
@@ -1082,6 +1108,7 @@ def check_chat(ckpt, root):
     t.send("\x03")
     t.expect(r"stopped \(Ctrl\+C\)", 10)
     t.expect(r">>> ", 10)
+    t.wait_quiet(0.3)
     t.send("\x03")  # the prompt right after a stopped answer: this one exits
     rc = t.wait()
     say("P4.stop_then_ctrl_c_on_the_empty_prompt_exits", rc == 0 and "Use Ctrl + c again" not in t.text, f"rc {rc}")
@@ -1102,7 +1129,7 @@ def check_chat(ckpt, root):
         mark = os.path.join(root, "p4b-prefill-calls-" + (env.get("FAKE_BROKEN") or "as-is"))  # in the run's directory
         t = term("--verbose", "-n", "400", FAKE_PREFILL_C="2", FAKE_PREFILL_MARK=mark, **env)
         t.expect(r">>> ")
-        t.wait_quiet(3)  # right after the prompt shows, editline has not taken the terminal yet: what is typed then is lost
+        t.ready()
         calls = lambda: open(mark).read().count("\n") if os.path.isfile(mark) else 0  # noqa: E731
         n0 = calls()
         t.send("tell me\r")
@@ -1133,9 +1160,9 @@ def check_chat(ckpt, root):
     def one_answer(*args, **env):
         t = term(*args, FAKE_STDERR_LINE=line, **env)
         t.expect(r">>> ")
-        t.wait_quiet(1)
+        t.ready()
         t.send("tell me\r")
-        ok = answered(t, ans, "quiet")
+        t.expect(r">>> ", 30)
         t.send("/bye\r")
         rc = t.wait()
         return t.text, rc, open(logf, errors="replace").read() if os.path.isfile(logf) else ""
@@ -1166,6 +1193,10 @@ def check_chat(ckpt, root):
     ok = ok and t.expect(r">>> ", 5) is not None and not t.done()
     t.send("/bye\r")
     say("P5.ctrl_c_drops_line", ok and t.wait() == 0, "")
+
+
+def check_chat_commands(ckpt, root):
+    X, _, _, _, _, term, answered = chat_setup(ckpt, root)
 
     # P6: the / commands
     t = term()
@@ -1262,6 +1293,10 @@ def check_chat(ckpt, root):
     caught("P8.load_without_the_state", m2 is not None and m2.group(2) != "resumed",
            f"prefilled {m2.group(1) if m2 else '?'} tokens ({m2.group(2) if m2 else '?'})")
 
+
+def check_chat_prompts(ckpt, root):
+    X, _, base_env, tree, _, _, _ = chat_setup(ckpt, root)
+
     # P12: a long prompt goes in one piece where --prefill-chunk-s is not given, on each model and with a second machine; a value
     # given is taken. (The history's last tokens are a call of their own: the checkpoint.)
     ds = X.ts.standin_ckpt(root, "deepseek_v41", X.ts.DS_ENCODING)
@@ -1274,7 +1309,7 @@ def check_chat(ckpt, root):
         tr = os.path.join(root, f"p12-{len(os.listdir(root))}.json")
         t = Term(tree, ["run", ck, "-n", "8", "--state-dir", os.path.join(root, "chat-state"), *args], {**base_env, "FAKE_TRACE": tr, **env})
         t.expect(r">>> ")
-        t.wait_quiet(1)
+        t.ready()
         t.send('"""\r')
         for x in long:
             t.expect(r"\.\.\. ", 10)
@@ -1301,7 +1336,7 @@ def check_chat(ckpt, root):
         t = Term(tree, ["run", ck, "-n", "40", "--verbose", "--state-dir", os.path.join(root, "chat-state"), *args],
                  {**base_env, "FAKE_PREFILL_C": "2", "FAKE_PREFILL_MARK": mark, **env})
         t.expect(r">>> ")
-        t.wait_quiet(3)
+        t.ready()
         calls = lambda: open(mark).read().count("\n") if os.path.isfile(mark) else 0  # noqa: E731
         n0 = calls()
         t.send("tell me\r")
@@ -1318,11 +1353,12 @@ def check_chat(ckpt, root):
         m = t.expect(r"generation (\d+) tokens .*?\((\d+) forwards\).*?stopped \(Ctrl\+C\)", 30)
         t.expect(r">>> ", 10)
         t.send("go on\r")
-        ok = t.expect(r"prefill (\d+) tokens in [\d.]+ s \([\d.]+ tok/s, (resumed[^)]*)\)", 60)
+        ok = t.expect(r"prefill (\d+) tokens in [\d.]+ s \([\d.]+ tok/s, ([^)]*)\)", 60)
+        after = (int(ok[1]), ok[2]) if ok and ok[2].startswith("resumed") else None
         t.expect(r">>> ", 10)
         t.send("/bye\r")
         rc = t.wait()
-        return {"said": said, "after_s": round(dt, 1), "tokens, forwards": m and (int(m[1]), int(m[2])), "next": ok and (int(ok[1]), ok[2]), "rc": rc,
+        return {"said": said, "after_s": round(dt, 1), "tokens, forwards": m and (int(m[1]), int(m[2])), "next": after, "rc": rc,
                 "times": t.text.count("stopping once"), "trace": "Traceback" in t.text}
     r = ctrl_c_whole(ds)  # (the stand-in encoding ends no answer with its end token: its next message is fed whole)
     say("P13.said_at_once_and_stops_when_read", r["said"] and r["after_s"] < 1.5 and r["tokens, forwards"] == (1, 0) and r["rc"] == 0 and r["times"] == 1
@@ -1333,6 +1369,10 @@ def check_chat(ckpt, root):
     say("P13.in_pieces_nothing_said", not r["said"] and r["times"] == 0 and r["next"] is not None and r["rc"] == 0, r)
     r = ctrl_c_whole(ds, FAKE_BROKEN="waits")
     caught("P13.nothing_said", not r["said"], r)
+
+
+def check_chat_load(ckpt, root):
+    _, _, base_env, tree, run, term, _ = chat_setup(ckpt, root)
 
     # P9: the load's progress line (in place, one line) and Ctrl+C while loading
     t = Term(tree, [*run, "hi"], {**base_env, "FAKE_OPEN_DELAY": "2.5"})
@@ -1411,22 +1451,22 @@ def check_chat(ckpt, root):
 def check_pipe(ckpt, root):
     X = Expect(ckpt)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
-    env.update({"HOME": os.path.join(root, "pipe-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    env.update({"HOME": os.path.join(root, "pipe-home"), "OMP_NUM_THREADS": "1"})
     tree = os.path.dirname(HERE)
     for stdin, words, want in ((b"hello", [], "hello"), (b"some data", ["sum", "it", "up"], "some data sum it up"),
                                (b"", ["hello"], "hello")):
-        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, *words, "-n", "40"], input=stdin,
+        r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", tree, "run", ckpt, *words, "-n", "40"], input=stdin,
                            capture_output=True, env=env, timeout=120)
         a = X.conv([want])[0]
         say(f"pipe {stdin[:9]!r} + {words}", r.returncode == 0 and r.stdout.decode() == a + "\n", f"rc {r.returncode}")
-    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40"], input=b"ignored",
+    r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40"], input=b"ignored",
                        capture_output=True, env=env, timeout=120)
     say("pipe: -p does not read stdin", r.returncode == 0 and r.stdout.decode() == X.conv(["hello"])[0] + "\n", "")
 
     def timed(delay, *args, **extra):
         """One prompt with a load of `delay` seconds and a second in each prefill call: its lines on stderr, and --verbose's
         setup, first token and prefill seconds and prefill speed."""
-        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40", *args], stdin=subprocess.DEVNULL,
+        r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40", *args], stdin=subprocess.DEVNULL,
                            capture_output=True, env={**env, "FAKE_OPEN_DELAY": str(delay), "FAKE_PREFILL_C": "1", **extra}, timeout=120)
         err = r.stderr.decode().splitlines()
         m = re.search(r"^stblarge: setup ([\d.]+) s; first token after ([\d.]+) s; prefill \d+ tokens in ([\d.]+) s "
@@ -1448,13 +1488,13 @@ def check_memlock(ckpt, root):
     are, without an error."""
     import resource
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
-    env.update({"HOME": os.path.join(root, "memlock-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    env.update({"HOME": os.path.join(root, "memlock-home"), "OMP_NUM_THREADS": "1"})
     tree, hard = os.path.dirname(HERE), resource.getrlimit(resource.RLIMIT_MEMLOCK)[1]
     low = 8 << 20
 
     def go(tag, **extra):
         out = os.path.join(root, f"memlock-{tag}.txt")
-        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "8"], capture_output=True,
+        r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "8"], capture_output=True,
                            env={**env, "FAKE_MEMLOCK_OUT": out, **extra}, timeout=120, stdin=subprocess.DEVNULL)
         seen = [json.loads(ln) for ln in open(out)] if os.path.isfile(out) else []
         return r.returncode, seen, r.stderr.decode()
@@ -1471,7 +1511,7 @@ def check_memlock(ckpt, root):
 def check_trace(ckpt, root, base):
     """-p: the base tree's cli.py and this one's, each in its own process: the same library calls and the same stdout."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
-    env.update({"HOME": os.path.join(root, "trace-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    env.update({"HOME": os.path.join(root, "trace-home"), "OMP_NUM_THREADS": "1"})
     res = {}
     cases = {"plain": ["-p", "trace this"], "system": ["-p", "trace this", "--system", "You answer in one word."],
              "thinking": ["-p", "think about it", "--think"], "json": ["-p", "trace this", "--format", "json"]}
@@ -1480,7 +1520,7 @@ def check_trace(ckpt, root, base):
             if tree_name == "base" and c == "json":
                 continue
             tr = os.path.join(root, f"trace-{tree_name}-{c}.json")
-            r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, *args, "-n", "60"],
+            r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", tree, "run", ckpt, *args, "-n", "60"],
                                capture_output=True, env={**env, "FAKE_TRACE": tr}, timeout=120, stdin=subprocess.DEVNULL)
             res[tree_name, c] = (r.returncode, r.stdout.decode(), json.load(open(tr)) if os.path.isfile(tr) else None, r.stderr.decode())
     for c in ("plain", "system", "thinking"):
@@ -1490,7 +1530,7 @@ def check_trace(ckpt, root, base):
         say(f"trace.{c}", b[0] == 0 and n[0] == 0 and same_calls and same_out,
             f"{len(n[2] or [])} library calls, equal {same_calls}; stdout equal {b[1] == n[1]}")
     tr = os.path.join(root, "trace-new-extra.json")  # counter-example: one library call more is a difference
-    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", os.path.dirname(HERE), "run", ckpt, *cases["thinking"], "-n", "60"],
+    r = subprocess.run(["nice", "-n", "15", PY, THIS, "--child", os.path.dirname(HERE), "run", ckpt, *cases["thinking"], "-n", "60"],
                        capture_output=True, env={**env, "FAKE_TRACE": tr, "FAKE_BROKEN": "extra_call"}, timeout=120, stdin=subprocess.DEVNULL)
     extra = json.load(open(tr)) if os.path.isfile(tr) else None
     caught("trace.extra_call", extra is not None and extra != res["base", "thinking"][2], f"{len(extra or [])} calls")
@@ -1873,6 +1913,9 @@ def check_load_part(ckpt, root):
     say("load_lost.others_saved", all(rows.values()), f"{rows}")
 
 
+GROUPS = ("pins", "fetch.hub", "fetch.copies", "chat.keys", "chat.commands", "chat.prompts", "chat.load", "pipe", "memlock", "trace", "resume")
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":
         # Background launchers can leave SIGINT ignored across exec, even
@@ -1882,22 +1925,40 @@ def main():
         return child(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
-    ap.add_argument("--only", default="pins,fetch,chat,pipe,memlock,trace,resume")
+    ap.add_argument("--only", default=",".join(GROUPS), help="the groups to run, separated by commas (chat: every chat.*)")
+    ap.add_argument("--list", action="store_true", help="print the groups' names and exit")
     ap.add_argument("--base", help="the tree whose cli.py -p is compared with (trace)")
     a = ap.parse_args()
+    if a.list:
+        return print("\n".join(g for g in GROUPS if g != "trace" or a.base))  # (trace without --base runs nothing)
+    only = []
+    for name in a.only.split(","):
+        some = [g for g in GROUPS if g == name or g.startswith(name + ".")]
+        if not some:
+            ap.error(f"--only: no group {name!r} (--list names them)")
+        only += some
     ckpt = os.path.join(tempfile.mkdtemp(prefix="stbl-cli-run-"), "Qwen-test")
     os.makedirs(ckpt)
     json.dump({"model_type": "qwen4_exp", "quantization_config": {"quant_method": "modelopt"}}, open(os.path.join(ckpt, "config.json"), "w"))
     shutil.copy(os.path.join(a.ckpt, "chat_template.jinja"), ckpt)
     root = os.path.dirname(ckpt)
     print(f"work: {root}", flush=True)
-    only = a.only.split(",")
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)  # a child reads the modules that one before it compiled, in this directory
+    os.environ["PYTHONPYCACHEPREFIX"] = os.path.join(root, "pycache")
     if "pins" in only:
         check_pins()
-    if "fetch" in only:
-        check_fetch(ckpt, root)
-    if "chat" in only:
-        check_chat(ckpt, root)
+    if "fetch.hub" in only:
+        check_fetch_hub(ckpt, root)
+    if "fetch.copies" in only:
+        check_fetch_copies(ckpt, root)
+    if "chat.keys" in only:
+        check_chat_keys(ckpt, root)
+    if "chat.commands" in only:
+        check_chat_commands(ckpt, root)
+    if "chat.prompts" in only:
+        check_chat_prompts(ckpt, root)
+    if "chat.load" in only:
+        check_chat_load(ckpt, root)
     if "pipe" in only:
         check_pipe(ckpt, root)
     if "memlock" in only:
