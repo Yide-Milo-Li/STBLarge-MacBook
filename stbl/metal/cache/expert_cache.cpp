@@ -78,7 +78,7 @@ struct FreeDelete {
 struct ExpertCache::Impl {
     Impl(const CacheConfig &c, uint8_t *b, uint8_t *s, const SlotCatalog &cat, ByteSource &src, SlotBinder &bind,
          std::unique_ptr<EvictionPolicy> p)
-        : cfg(c), buffer(b), side(s), catalog(cat), source(src), binder(bind), policy(std::move(p)) {}
+        : cfg(c), buffer(b), side(s), catalog(cat), source(src), binder(bind), policy(std::move(p)), segments(c.segments()) {}
 
     const CacheConfig cfg;
     uint8_t *const buffer;
@@ -91,6 +91,16 @@ struct ExpertCache::Impl {
     SlotBinder &binder;
     const std::unique_ptr<EvictionPolicy> policy;
 
+    // Where the slots of a segment are. Null: the segment is not there.
+    struct Memory { uint8_t *buffer = nullptr, *side = nullptr; };
+    std::vector<Memory> segments;
+    uint64_t offset(uint32_t slot) const { return static_cast<uint64_t>(cfg.place_of(slot)) * cfg.slot_bytes; }
+    // A slot's bytes and side area. They stay where they are while the slot is loading.
+    Memory memory(uint32_t slot) const {
+        const Memory m = slot < cfg.capacity ? Memory{buffer, side} : segments[cfg.segment_of(slot)];
+        return {m.buffer + offset(slot), m.side ? m.side + static_cast<uint64_t>(cfg.place_of(slot)) * cfg.side_bytes : nullptr};
+    }
+
     mutable std::mutex mu;
     std::condition_variable work_cv;  // the readers: a load was queued, or the cache is closing
     std::condition_variable done_cv;  // a load finished
@@ -102,6 +112,7 @@ struct ExpertCache::Impl {
     uint32_t demand_reads = 0;  // of them, those that a lookup waits for and whose bytes are still moving
     bool stop = false;
     CacheStats stats;
+    uint32_t protection = 0;  // the policy's ceiling, 0: off
     std::vector<uint32_t> *eviction_log = nullptr;
     std::vector<std::thread> threads;
 
@@ -163,12 +174,18 @@ struct ExpertCache::Impl {
         if (queued) work_cv.notify_all();
     }
 
+    // Up to three quarters of the slots may hold repeat hits.
+    uint32_t protectable() const { return static_cast<uint32_t>(uint64_t{table.capacity()} * 3 / 4); }
+    void slots_changed() {
+        if (protection) protection = policy->resize(protectable());
+    }
+
     void note_pins() { stats.peak_pinned_slots = std::max(stats.peak_pinned_slots, table.pinned_slots()); }
 
     // Whether one more guess leaves the slots create() counts for the pinned routes. A wasted guess
     // whose read is under way keeps its slot without a hold until it lands, so it counts as well.
     bool guess_fits() const {
-        const size_t spare = size_t{cfg.capacity} - size_t{cfg.top_k} * cfg.pinned_routes - cfg.mtp_pins;
+        const size_t spare = size_t{table.capacity()} - size_t{cfg.top_k} * cfg.pinned_routes - cfg.mtp_pins;
         size_t taken = pending.size();
         // Only a cache close to that floor has to look at its slots.
         if (taken + demand_q.size() + prefetch_q.size() + active < spare) return true;
@@ -184,7 +201,7 @@ struct ExpertCache::Impl {
         uint32_t victim = kNoSlot;
         if (!policy->pick([this](uint32_t s) { return table.evictable(s); }, victim)) {
             error = "no slot can be taken for the " + std::string(what) + " of " + key_text(key) + ": all " +
-                    std::to_string(cfg.capacity) + " are pinned, awaited, held, loading or quarantined";
+                    std::to_string(table.capacity()) + " are pinned, awaited, held, loading or quarantined";
             return false;
         }
         // Logged first, because growing the log may throw.
@@ -430,7 +447,8 @@ void ExpertCache::Impl::reader(uint32_t index) {
         load->started = load->reading = true;
         ++active;
         demand_reads += load->demand;
-        uint8_t *const dst = buffer + static_cast<uint64_t>(load->slot) * cfg.slot_bytes;
+        const Memory at = memory(load->slot);
+        uint8_t *const dst = at.buffer;
         const SlotSource src = load->source;
         lock.unlock();
 
@@ -474,7 +492,7 @@ void ExpertCache::Impl::reader(uint32_t index) {
         // The slot stays private until every part finishes. Judge in block order, even if a later part
         // finished first.
         run_parts(kSlotBlocks + (pages != nullptr), [&](size_t i) {
-            if (i == kSlotBlocks) placed = place_side(src.side, pages, side + static_cast<uint64_t>(load->slot) * cfg.side_bytes, side_why);
+            if (i == kSlotBlocks) placed = place_side(src.side, pages, at.side, side_why);
             else if (cfg.verify_crc) sums[i] = slot_crc32c(dst + src.blocks[i].offset, src.blocks[i].bytes);
         });
         for (uint32_t b = 0; b < kSlotBlocks && ok && cfg.verify_crc; ++b) {
@@ -499,7 +517,7 @@ void ExpertCache::Impl::reader(uint32_t index) {
             block.slot = load->slot;
             block.generation = load->generation;
             block.block = b;
-            block.buffer_offset = static_cast<uint64_t>(load->slot) * cfg.slot_bytes + src.blocks[b].offset;
+            block.buffer_offset = offset(load->slot) + src.blocks[b].offset;
             block.bytes = src.blocks[b].bytes;
             std::string why;
             if (binder.bind(block, why)) {
@@ -591,14 +609,19 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
                 " areas of " + std::to_string(config.side_bytes) + " bytes";
         return false;
     }
+    if (config.most > config.capacity && !config.segment) {
+        error = "a cache that grows from " + std::to_string(config.capacity) + " to " + std::to_string(config.most) +
+                " slots needs a segment size";
+        return false;
+    }
     if (!policy) {
         error = "the cache needs an eviction policy";
         return false;
     }
     auto impl = std::make_unique<Impl>(config, buffer, side, catalog, source, binder, std::move(policy));
-    if (!impl->table.init(config.capacity, keys, error)) return false;
-    impl->policy->reset(config.capacity);
-    impl->load_of.resize(config.capacity);
+    if (!impl->table.init(config.capacity, keys, error, config.segments() ? config.most : 0)) return false;
+    impl->policy->reset(impl->table.numbers());
+    impl->load_of.resize(impl->table.numbers());
     impl->pending.reserve(config.prefetch_round);
     if (config.side_bytes) {
         impl->side_pages.reset(static_cast<uint8_t *>(std::aligned_alloc(kPage, config.readers * impl->side_window())));
@@ -676,7 +699,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         const uint32_t s = m.table.find(m.index(keys[i]));
         if (s == kNoSlot) continue;
         const SlotInfo &info = m.table.at(s);
-        slots[i] = {keys[i], s, info.generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, true, prefetched[i] != 0};
+        slots[i] = {keys[i], s, info.generation, m.offset(s), true, prefetched[i] != 0};
         if (info.state == SlotState::kReady) {
             m.table.pin(s, info.generation, ignored);
             slots[i].ready = true;
@@ -704,7 +727,7 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
         m.policy->inserted(s);
         m.table.add_waiter(s, generation, ignored);
         loads[i] = m.start_load(keys[i], s, generation, sources[i], true);
-        slots[i] = {keys[i], s, generation, static_cast<uint64_t>(s) * m.cfg.slot_bytes, false, false};
+        slots[i] = {keys[i], s, generation, m.offset(s), false, false};
         ++m.stats.demand_misses;
         if (keys[i].group == 1) ++m.stats.draft_misses;
         if (hinted) ++m.stats.missed_guesses;
@@ -863,6 +886,65 @@ void ExpertCache::drain() {
 
 const CacheConfig &ExpertCache::config() const { return impl_->cfg; }
 
+uint32_t ExpertCache::capacity() const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return m.table.capacity();
+}
+
+CacheConfig ExpertCache::config_now() const {
+    CacheConfig now = impl_->cfg;
+    now.capacity = capacity();
+    return now;
+}
+
+bool ExpertCache::add_segment(uint32_t index, uint8_t *buffer, uint8_t *side, std::string &error) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    if (index >= m.segments.size() || !buffer || (m.cfg.side_bytes && !side) || m.segments[index].buffer) {
+        error = "segment " + std::to_string(index) + " of " + std::to_string(m.segments.size()) +
+                (index < m.segments.size() && m.segments[index].buffer ? " is there already" : " needs a number in range and memory");
+        return false;
+    }
+    m.segments[index] = {buffer, m.cfg.side_bytes ? side : nullptr};
+    m.table.add(m.cfg.segment_first(index), m.cfg.segment_slots(index));
+    m.slots_changed();
+    return true;
+}
+
+uint32_t ExpertCache::remove_segment(std::vector<uint32_t> &dropped) {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    // The policy's most valuable expert counts as many points as there are slots, the next one less.
+    std::vector<uint64_t> worth(m.segments.size());
+    uint64_t points = m.table.capacity();
+    m.policy->visit([&](uint32_t slot) {
+        if (slot >= m.cfg.capacity) worth[m.cfg.segment_of(slot)] += points;
+        --points;
+    });
+    uint32_t least = kNoSlot;
+    for (uint32_t i = 0; i < m.segments.size(); ++i) {
+        if (!m.segments[i].buffer || (least != kNoSlot && worth[i] >= worth[least])) continue;
+        if (m.table.removable(m.cfg.segment_first(i), m.cfg.segment_slots(i))) least = i;
+    }
+    if (least == kNoSlot) return kNoSlot;
+    const uint32_t first = m.cfg.segment_first(least), count = m.cfg.segment_slots(least);
+    // Room first: after this nothing throws.
+    for (auto *list : {&dropped, m.eviction_log})
+        if (list && list->capacity() - list->size() < count) list->reserve(std::max(list->size() + count, 2 * list->size()));
+    for (uint32_t s = first; s < first + count; ++s) {
+        if (m.table.at(s).state != SlotState::kReady) continue;
+        dropped.push_back(static_cast<uint32_t>(m.table.at(s).key));
+        if (m.eviction_log) m.eviction_log->push_back(dropped.back());
+        m.policy->removed(s);
+        ++m.stats.evictions;
+    }
+    m.table.remove(first, count);
+    m.segments[least] = {};
+    m.slots_changed();
+    return least;
+}
+
 CacheStats ExpertCache::stats() const {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);
@@ -874,8 +956,13 @@ CacheStats ExpertCache::stats() const {
 uint32_t ExpertCache::protect_decode(bool enabled, bool adaptive) {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);
-    const uint32_t n = enabled ? static_cast<uint32_t>(uint64_t{m.cfg.capacity} * 3 / 4) : 0;
-    return m.policy->protect(n, adaptive);
+    return m.protection = m.policy->protect(enabled ? m.protectable() : 0, adaptive);
+}
+
+uint32_t ExpertCache::protection() const {
+    Impl &m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mu);
+    return m.protection;
 }
 
 void ExpertCache::missing(uint32_t group, uint32_t layer, std::vector<uint8_t> &out) const {
@@ -908,12 +995,12 @@ uint32_t ExpertCache::manifest(uint64_t *keys, uint32_t capacity) const {
 bool ExpertCache::idle_order(std::vector<uint32_t> &keys) const {
     Impl &m = *impl_;
     keys.clear();
-    if (keys.capacity() < m.cfg.capacity) return false;
     std::lock_guard<std::mutex> lock(m.mu);
+    if (keys.capacity() < m.table.capacity()) return false;
     m.policy->visit([&](uint32_t slot) {
         if (m.table.evictable(slot)) keys.push_back(static_cast<uint32_t>(m.table.at(slot).key));
     });
-    if (keys.size() + m.table.free_slots() == m.cfg.capacity) return true;
+    if (keys.size() + m.table.free_slots() == m.table.capacity()) return true;
     keys.clear();
     return false;
 }
@@ -954,7 +1041,7 @@ int ExpertCache::warm(const uint64_t *keys, int count, std::string &error) {
 SlotInfo ExpertCache::slot(uint32_t slot) const {
     Impl &m = *impl_;
     std::lock_guard<std::mutex> lock(m.mu);
-    return slot < m.table.capacity() ? m.table.at(slot) : SlotInfo{};
+    return slot < m.table.numbers() ? m.table.at(slot) : SlotInfo{};
 }
 
 uint32_t ExpertCache::find(const ExpertKey &key) const {

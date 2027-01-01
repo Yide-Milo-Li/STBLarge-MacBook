@@ -14,6 +14,7 @@
 //   binding      the bytes landed; they are being checked and bound
 //   ready        every block is bound; lookups may pin it
 //   quarantined  withdrawn for good
+//   absent       a number without memory, in a table whose slots come and go
 //
 // Three counts keep a slot from being taken: pins (consumers of a ready slot), waiters (lookups
 // waiting for a load, which become pins when the slot is published) and holds (a prefetch round
@@ -38,6 +39,7 @@ enum class SlotState : uint8_t {
     kBinding = 2,
     kReady = 3,
     kQuarantined = 4,
+    kAbsent = 5,
 };
 
 const char *slot_state_name(SlotState s);
@@ -54,10 +56,13 @@ struct SlotInfo {
 
 class SlotTable {
 public:
-    // Refuses a capacity of 0, or of kNoSlot and above, and a key space of 0.
-    bool init(uint32_t capacity, uint64_t keys, std::string &error);
+    // Refuses a capacity of 0, or of kNoSlot and above, and a key space of 0. With `most` above
+    // capacity the numbers from capacity to most - 1 exist as well, absent until add().
+    bool init(uint32_t capacity, uint64_t keys, std::string &error, uint32_t most = 0);
 
-    uint32_t capacity() const { return static_cast<uint32_t>(slots_.size()); }
+    // The slots that have memory, the quarantined ones included, and all numbers.
+    uint32_t capacity() const { return static_cast<uint32_t>(slots_.size()) - absent_; }
+    uint32_t numbers() const { return static_cast<uint32_t>(slots_.size()); }
     uint64_t keys() const { return slot_of_.size(); }
     const SlotInfo &at(uint32_t slot) const { return slots_[slot]; }
     // The slot reading, binding or ready for key, or kNoSlot.
@@ -100,6 +105,14 @@ public:
     // ready -> quarantined. The key and every count are dropped; the slot is never free again.
     bool quarantine(uint32_t slot, uint64_t generation, std::string &error);
 
+    // Slots that come and go, `count` from `first`. Neither call allocates. add: absent -> free.
+    void add(uint32_t first, uint32_t count);
+    // Whether nobody depends on any of them: each is free or evictable.
+    bool removable(uint32_t first, uint32_t count) const;
+    // free or ready -> absent, if removable. The keys are dropped. Generations go on, so a stale pin
+    // stays refused after the slot has returned.
+    bool remove(uint32_t first, uint32_t count);
+
 private:
     bool current(uint32_t slot, uint64_t generation, const char *what, std::string &error) const;
     bool give(uint32_t slot, uint64_t key, uint64_t &generation);
@@ -108,6 +121,7 @@ private:
     std::vector<uint32_t> slot_of_;  // by key
     std::vector<uint32_t> free_;     // a stack; the top is taken first
     uint32_t quarantined_ = 0;
+    uint32_t absent_ = 0;
     uint32_t pinned_ = 0;            // slots with at least one pin
 };
 

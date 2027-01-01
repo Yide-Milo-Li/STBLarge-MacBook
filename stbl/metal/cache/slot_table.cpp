@@ -1,5 +1,7 @@
 #include "slot_table.h"
 
+#include <algorithm>
+
 namespace stbl::metal::cache {
 
 namespace {
@@ -21,23 +23,28 @@ const char *slot_state_name(SlotState s) {
     case SlotState::kBinding: return "binding";
     case SlotState::kReady: return "ready";
     case SlotState::kQuarantined: return "quarantined";
+    case SlotState::kAbsent: return "absent";
     }
     return "?";
 }
 
-bool SlotTable::init(uint32_t capacity, uint64_t keys, std::string &error) {
-    if (capacity == 0 || capacity >= kNoSlot) {
-        error = "a slot table needs 1.." + std::to_string(kNoSlot - 1) + " slots, not " + std::to_string(capacity);
+bool SlotTable::init(uint32_t capacity, uint64_t keys, std::string &error, uint32_t most) {
+    most = std::max(most, capacity);
+    if (capacity == 0 || most >= kNoSlot) {
+        error = "a slot table needs 1.." + std::to_string(kNoSlot - 1) + " slots, not " + std::to_string(capacity ? most : 0);
         return false;
     }
     if (keys == 0) {
         error = "a slot table needs at least one key";
         return false;
     }
-    slots_.assign(capacity, SlotInfo{});
+    slots_.assign(most, SlotInfo{});
     slot_of_.assign(keys, kNoSlot);
+    free_.reserve(most);
     free_.resize(capacity);
     for (uint32_t i = 0; i < capacity; ++i) free_[i] = capacity - 1 - i;
+    for (uint32_t s = capacity; s < most; ++s) slots_[s].state = SlotState::kAbsent;
+    absent_ = most - capacity;
     quarantined_ = pinned_ = 0;
     return true;
 }
@@ -235,6 +242,34 @@ bool SlotTable::quarantine(uint32_t slot, uint64_t generation, std::string &erro
     s.state = SlotState::kQuarantined;
     s.pins = s.waiters = s.holds = 0;
     ++quarantined_;
+    return true;
+}
+
+void SlotTable::add(uint32_t first, uint32_t count) {
+    for (uint32_t s = first + count; s-- > first;) {
+        if (s >= slots_.size() || slots_[s].state != SlotState::kAbsent) continue;
+        slots_[s].state = SlotState::kFree;
+        free_.push_back(s);  // within what init() reserved
+        --absent_;
+    }
+}
+
+bool SlotTable::removable(uint32_t first, uint32_t count) const {
+    if (first > slots_.size() || count > slots_.size() - first) return false;
+    for (uint32_t s = first; s < first + count; ++s)
+        if (slots_[s].state != SlotState::kFree && !evictable(s)) return false;
+    return true;
+}
+
+bool SlotTable::remove(uint32_t first, uint32_t count) {
+    if (!removable(first, count)) return false;
+    for (uint32_t s = first; s < first + count; ++s) {
+        if (slots_[s].state == SlotState::kReady) slot_of_[slots_[s].key] = kNoSlot;
+        slots_[s].state = SlotState::kAbsent;
+        slots_[s].bound = 0;
+    }
+    free_.erase(std::remove_if(free_.begin(), free_.end(), [&](uint32_t s) { return s - first < count; }), free_.end());
+    absent_ += count;
     return true;
 }
 

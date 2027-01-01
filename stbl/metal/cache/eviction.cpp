@@ -35,6 +35,15 @@ public:
         return ceiling_;
     }
 
+    // With `adaptive` a higher ceiling is reached by hits, as after misses.
+    uint32_t resize(uint32_t slots) override {
+        if (!ceiling_) return 0;
+        ceiling_ = slots;
+        limit_ = adaptive_ ? std::min(limit_, slots) : slots;
+        while (hot_ > limit_) demote_last();
+        return ceiling_;
+    }
+
     // Keep both segments in manifest order. A miss goes just behind the protected prefix.
     void inserted(uint32_t slot) override {
         unlink(slot);

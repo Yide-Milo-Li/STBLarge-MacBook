@@ -15,6 +15,9 @@
 //   prefetch(keys)  between acquire and the next layer's acquire: reads the guesses for a later
 //                   layer whenever no lookup waits for a read, and holds them until that layer's acquire
 //
+// A cache whose config names `most` can also gain and lose slots while it runs, a segment of them at a
+// time, each in a buffer of its own. A segment goes only while nobody depends on any of its slots.
+//
 // The order of evictions: a layer's cached routes become most recently used, its misses take slots
 // in rank order, and so do the routes that a prefetch has read for it. A prefetch that its layer did not
 // route becomes least recently used. A slot that is pinned, awaited, held or still loading is never taken.
@@ -37,6 +40,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,7 +108,7 @@ struct BlockBinding {
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t block = 0;
-    uint64_t buffer_offset = 0;  // of the block in the cache buffer
+    uint64_t buffer_offset = 0;  // of the block in the cache buffer, or in that of its slot's segment
     uint64_t bytes = 0;
 };
 
@@ -131,7 +135,15 @@ struct CacheConfig {
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
     uint32_t mtp_pins = 0;        // draft experts held alongside the main unions, independent of hints
     bool parallel_crc = false;  // On Apple platforms, check a slot's parts at once and read its side data beside it.
+    uint32_t most = 0;            // slots the cache may grow to; not above capacity: it stays as it is
+    uint32_t segment = 0;         // slots that come and go together, the last segment up to `most` may have fewer
 
+    // Segment i has segment_slots(i) slots from number segment_first(i) on.
+    uint32_t segments() const { return most > capacity && segment ? (most - capacity - 1) / segment + 1 : 0; }
+    uint32_t segment_first(uint32_t i) const { return capacity + i * segment; }
+    uint32_t segment_slots(uint32_t i) const { return std::min(segment, most - segment_first(i)); }
+    uint32_t segment_of(uint32_t slot) const { return (slot - capacity) / segment; }  // of a slot from `capacity` on
+    uint32_t place_of(uint32_t slot) const { return slot < capacity ? slot : (slot - capacity) % segment; }  // in its buffer
     uint64_t slot_cost() const { return slot_bytes + side_bytes; }  // memory a slot takes
     uint64_t pinned_slots() const { return uint64_t{top_k} * pinned_routes + mtp_pins; }
     uint64_t minimum_slots() const { return pinned_slots() + prefetch_round; }
@@ -165,7 +177,7 @@ struct LeasedSlot {
     ExpertKey key;
     uint32_t slot = kNoSlot;
     uint64_t generation = 0;
-    uint64_t buffer_offset = 0;  // of the slot in the cache buffer
+    uint64_t buffer_offset = 0;  // of the slot in the cache buffer, or in that of its segment
     bool cached = false;         // the key held a slot before the lookup
     bool prefetched = false;     // ... through the pending prefetch
     bool ready = false;          // the slot was ready when acquire returned: wait() has nothing to wait for on it
@@ -254,19 +266,33 @@ public:
     // Blocks until no load is queued or running.
     void drain();
 
+    // As created. Its capacity is the number of slots the cache opened with and never goes below.
     const CacheConfig &config() const;
+    // The slots now, and config() with that capacity for code that sizes something by it.
+    uint32_t capacity() const;
+    CacheConfig config_now() const;
+    // Adds the slots of a segment that is not there, in memory laid out as create()'s and with the
+    // same lifetime until remove_segment() names it. Does not touch the other slots.
+    bool add_segment(uint32_t index, uint8_t *buffer, uint8_t *side, std::string &error);
+    // Gives up one segment: of those in which every slot is free or evictable, the one whose experts are
+    // worth least to the eviction policy. Returns its number, or kNoSlot if there is none now. The cache
+    // does not touch its memory afterwards, and no lease can name its slots. The experts that lose
+    // their slots count as evictions and are appended to `dropped`, as in the eviction log.
+    uint32_t remove_segment(std::vector<uint32_t> &dropped);
     CacheStats stats() const;
     uint32_t free_slots() const;
     // When enabled, up to three quarters of the slots may hold repeat hits.
     // This changes victim preference only. A protected slot remains evictable.
     // Return the ceiling. `adaptive` shrinks the segment while misses are frequent.
     uint32_t protect_decode(bool enabled, bool adaptive = false);
+    // The ceiling now: it follows the number of slots.
+    uint32_t protection() const;
     // Manifest keys are layer << 32 | expert. Warming uses only free slots and
     // inserts at the cold end. Neither operation changes demand hit counters.
     uint32_t manifest(uint64_t *keys, uint32_t capacity) const;
     int warm(const uint64_t *keys, int count, std::string &error);
     // Like the eviction log, use layer ordinal * experts + expert. Requires
-    // space for capacity keys. A busy or quarantined slot invalidates the snapshot.
+    // space for capacity() keys. A busy or quarantined slot invalidates the snapshot.
     bool idle_order(std::vector<uint32_t> &keys) const;
     // The slot's state now.
     SlotInfo slot(uint32_t slot) const;

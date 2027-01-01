@@ -59,7 +59,7 @@ class PrefillRetention {
 public:
     static uint64_t bytes(const Config &cfg) {
         return (uint64_t{cfg.layers} + cfg.mtp_layers) * cfg.experts * sizeof(uint64_t) +
-               uint64_t{cfg.capacity} * sizeof(uint32_t);
+               uint64_t{std::max(cfg.capacity, cfg.most)} * sizeof(uint32_t);
     }
 
     // Only opt in if a whole position fits outside the live leases. In a
@@ -76,7 +76,7 @@ public:
     PrefillRetention(const Config &cfg, uint32_t ranks, uint32_t slots)
         : layers_(cfg.layers), experts_(cfg.experts), ranks_(ranks), slots_(slots),
           last_((size_t{cfg.layers} + cfg.mtp_layers) * cfg.experts) {
-        order_.reserve(cfg.capacity);
+        order_.reserve(std::max(cfg.capacity, cfg.most));
     }
 
     uint32_t slots() const { return slots_; }
@@ -134,6 +134,16 @@ public:
         }
     }
 
+    // Experts that the cache gave up together with their slots, between two layers.
+    void dropped(std::vector<uint32_t> &keys) {
+        if (keys.empty()) return;
+        std::sort(keys.begin(), keys.end());
+        order_.erase(std::remove_if(order_.begin(), order_.end(), [&](uint32_t id) {
+            return std::binary_search(keys.begin(), keys.end(), id);
+        }), order_.end());
+        std::make_heap(order_.begin(), order_.end(), newer());
+    }
+
     // Called after the GPU's last use, while the lease still pins these slots.
     void completed(const stbl::metal::cache::RouteLease &lease) {
         for (const auto &s : lease.slots()) {
@@ -146,20 +156,21 @@ public:
     // Leave gaps for decode to fill on demand. A missing cache entry should
     // never cause an extra disk read or I/O failure after computing the prompt.
     uint32_t restore(Cache &cache) {
-        const auto cutoff = target_cutoff(cache.config().capacity);
-        const auto expected = order_.size();
-        if (!cache.idle_order(order_) || order_.size() != expected)
+        const auto cutoff = target_cutoff(cache.capacity());
+        const auto targets = order_.size();
+        // Only slots that came or went during the prompt can leave fewer experts than the target has: what
+        // went with its slot was not read again, and a late slot may still be free.
+        if (!cache.idle_order(order_) || order_.size() > targets || (order_.size() < targets && !cache.config().segments()))
             throw std::logic_error("unexpected prefill cache occupancy");
         std::sort(order_.begin(), order_.end(), [&](auto a, auto b) { return last_[a] < last_[b]; });
-        // Equal set sizes mean each survivor older than the cutoff displaces
-        // exactly one missing target. Reorder survivors without probing misses.
-        uint32_t missing = 0;
+        // A target that no survivor is, is missing. Reorder survivors without probing misses.
+        uint32_t found = 0;
         for (auto id : order_) {
             if (!last_[id] || !cache.set_recency(key(id), Cache::Recency::kMostRecent))
                 throw std::logic_error("unexpected prefill cache occupancy");
-            missing += last_[id] < cutoff;
+            found += last_[id] >= cutoff;
         }
-        return missing;
+        return static_cast<uint32_t>(targets) - found;
     }
 };
 

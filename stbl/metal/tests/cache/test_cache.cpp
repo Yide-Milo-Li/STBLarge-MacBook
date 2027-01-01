@@ -320,7 +320,103 @@ struct Rig {
     uint32_t find(uint32_t layer, uint32_t expert) const { return cache->find({0, layer, expert}); }
 };
 
+// A cache whose slots come and go. Each segment has a buffer of its own, which is freed once the cache has
+// given the segment up, so a sanitizer sees whoever still uses it.
+struct ElasticRig final : SlotBinder {
+    ElasticRig(uint32_t layers, uint32_t experts) : store(layers, experts) {}
+
+    FakeStore store;
+    CacheConfig cfg;
+    std::vector<uint8_t> base;
+    std::vector<std::vector<uint8_t>> segments;
+    std::vector<uint32_t> evicted;
+    std::atomic<uint32_t> bad_binds{0};
+    std::unique_ptr<ExpertCache> cache;
+
+    void make(CacheConfig c, uint32_t most, uint32_t segment) {
+        c.slot_bytes = kSlot, c.layers = store.layers, c.experts = store.experts;
+        c.most = most, c.segment = segment;
+        cfg = c;
+        base.assign(size_t{c.capacity} * kSlot, 0xEE);
+        segments.resize(c.segments());
+        std::string error;
+        const bool ok = ExpertCache::create(c, base.data(), base.size(), store, store, *this, make_lru_policy(), cache, error);
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "create: %s\n", error.c_str());
+    }
+    const uint8_t *at(uint32_t slot) const {
+        return (slot < cfg.capacity ? base.data() : segments[cfg.segment_of(slot)].data()) + cfg.place_of(slot) * kSlot;
+    }
+    bool bind(const BlockBinding &b, std::string &) override {
+        const uint64_t from = b.block == 0 ? 0 : kBlock0;
+        bool same = b.buffer_offset == cfg.place_of(b.slot) * kSlot + from;
+        for (uint64_t i = 0; i < b.bytes && same; ++i) same = at(b.slot)[from + i] == pattern(store.key(b.key), from + i);
+        bad_binds += !same;
+        return true;
+    }
+    bool grow(uint32_t i) {
+        segments[i].assign(size_t{cfg.segment_slots(i)} * kSlot, 0xEE);
+        std::string error;
+        return cache->add_segment(i, segments[i].data(), nullptr, error);
+    }
+    uint32_t shrink(std::vector<uint32_t> &dropped) {
+        const uint32_t i = cache->remove_segment(dropped);
+        if (i != kNoSlot) std::vector<uint8_t>().swap(segments[i]);
+        return i;
+    }
+    bool lease(uint32_t layer, const std::vector<uint32_t> &experts, RouteLease &out) {
+        std::vector<ExpertKey> keys;
+        for (uint32_t e : experts) keys.push_back({0, layer, e});
+        std::string error;
+        return cache->acquire(keys.data(), static_cast<uint32_t>(keys.size()), out, error) &&
+               cache->wait(out, 5000, error) == WaitResult::kReady;
+    }
+    bool holds(const LeasedSlot &s) const {
+        const std::vector<uint8_t> v = slot_bytes(store.key(s.key));
+        return s.buffer_offset == cfg.place_of(s.slot) * kSlot && !memcmp(at(s.slot), v.data(), kSlot);
+    }
+    void touch(uint32_t layer, const std::vector<uint32_t> &experts) {
+        RouteLease l;
+        CHECK(lease(layer, experts, l));
+        for (const LeasedSlot &s : l.slots()) CHECK(holds(s));
+        cache->release(l);
+    }
+    uint32_t find(uint32_t layer, uint32_t expert) const { return cache->find({0, layer, expert}); }
+};
+
 // ---- the slot table ----
+
+void test_absent_slots() {
+    SlotTable t;
+    std::string error;
+    CHECK_REFUSED(t.init(4, 8, error, kNoSlot), error, "slots");
+    CHECK(t.init(2, 10, error, 7) && t.capacity() == 2 && t.numbers() == 7 && t.free_slots() == 2);
+    CHECK(t.at(2).state == SlotState::kAbsent && std::string(slot_state_name(SlotState::kAbsent)) == "absent");
+    CHECK(!t.evictable(2) && !t.removable(2, 1) && !t.remove(2, 1) && !t.removable(6, 2));
+    uint32_t s = kNoSlot;
+    uint64_t g = 0, unused = 0;
+    CHECK(t.place_free(0, s, unused, error) && s == 0 && t.place_free(1, s, unused, error) && s == 1);
+    CHECK_REFUSED(t.place_free(2, s, g, error), error, "no free slot");
+    t.add(2, 3);
+    CHECK(t.capacity() == 5 && t.free_slots() == 3);
+    t.add(2, 3);  // there already
+    CHECK(t.capacity() == 5 && t.free_slots() == 3);
+    CHECK(t.place_free(2, s, g, error) && s == 2);
+    // A slot that is being read, pinned or quarantined keeps its segment.
+    CHECK(!t.removable(2, 3) && !t.remove(2, 3) && t.capacity() == 5);
+    CHECK(t.landed(2, g, error) && !t.removable(2, 3));
+    CHECK(t.bound(2, g, 0, error) && t.bound(2, g, 1, error) && t.publish(2, g, error) && t.removable(2, 3));
+    CHECK(t.pin(2, g, error) && !t.remove(2, 3) && t.unpin(2, g, error));
+    CHECK(t.hold(2, g, error) && !t.remove(2, 3) && t.unhold(2, g));
+    CHECK(t.remove(2, 3) && t.capacity() == 2 && t.free_slots() == 0 && t.find(2) == kNoSlot && t.find(1) == 1);
+    CHECK_REFUSED(t.pin(2, g, error), error, "absent");
+    t.add(2, 3);
+    uint64_t again = 0;
+    CHECK(t.place_free(2, s, again, error) && s == 2 && again > g);
+    CHECK_REFUSED(t.pin(2, g, error), error, "stale");
+    CHECK(t.landed(2, again, error) && t.bound(2, again, 0, error) && t.bound(2, again, 1, error) && t.publish(2, again, error));
+    CHECK(t.quarantine(2, again, error) && !t.removable(2, 3) && t.capacity() == 5 && t.quarantined_slots() == 1);
+}
 
 void test_slot_table() {
     SlotTable t;
@@ -442,6 +538,33 @@ void test_lru_policy() {
     p->inserted(3);
     p->reset(4);
     CHECK(!p->pick(any, s));
+}
+
+void test_resized_protection() {
+    auto p = make_lru_policy();
+    const auto order = [&] {
+        std::vector<uint32_t> result;
+        p->visit([&](uint32_t slot) { result.push_back(slot); });
+        return result;
+    };
+    p->reset(8);
+    for (uint32_t i = 0; i < 6; ++i) p->inserted(i);
+    CHECK(p->resize(4) == 0);  // nothing is protected
+    CHECK(p->protect(4) == 4);
+    for (uint32_t i = 0; i < 4; ++i) p->used(i);
+    CHECK(p->resize(2) == 2);
+    CHECK(order() == std::vector<uint32_t>({3, 2, 1, 0, 5, 4}));
+    p->inserted(6);  // behind the two that are still protected
+    CHECK(order() == std::vector<uint32_t>({3, 2, 6, 1, 0, 5, 4}));
+    CHECK(p->resize(5) == 5);
+    p->used(6), p->used(1), p->inserted(7);
+    CHECK(order() == std::vector<uint32_t>({1, 6, 3, 2, 7, 0, 5, 4}));
+    // An adaptive limit reaches a higher ceiling by hits alone.
+    CHECK(p->protect(2, true) == 2);
+    p->used(0), p->used(5);
+    CHECK(p->resize(4) == 4);
+    p->inserted(4);  // lowers the limit to zero
+    CHECK(order().front() == 4);
 }
 
 void test_segmented_lru() {
@@ -1256,6 +1379,171 @@ void test_guesses_yield() {
     r.cache->release(l);
 }
 
+void test_segments() {
+    ElasticRig r(2, 16);
+    // Slots 0-3, then segments of three: 4-6, 7-9 and the single slot 10.
+    r.make(config(4, 2, 1, 2), 11, 3);
+    CHECK(r.cfg.segments() == 3 && r.cfg.segment_slots(1) == 3 && r.cfg.segment_slots(2) == 1);
+    std::vector<uint32_t> dropped;
+    r.cache->set_eviction_log(&r.evicted);
+    CHECK(r.cache->capacity() == 4 && r.cache->config_now().capacity == 4 && r.shrink(dropped) == kNoSlot);
+    r.touch(0, {0, 1}), r.touch(0, {2, 3});
+    CHECK(r.cache->protect_decode(true) == 3 && r.cache->protection() == 3);
+    CHECK(r.grow(1) && r.cache->capacity() == 7 && r.cache->config().capacity == 4 && r.cache->free_slots() == 3);
+    CHECK(r.cache->protection() == 5);
+    std::string error;
+    CHECK_REFUSED(r.cache->add_segment(1, r.segments[1].data(), nullptr, error), error, "there already");
+    CHECK_REFUSED(r.cache->add_segment(3, r.segments[1].data(), nullptr, error), error, "segment 3");
+    CHECK_REFUSED(r.cache->add_segment(0, nullptr, nullptr, error), error, "memory");
+    // The new slots are taken before anything is evicted, and hold their experts' bytes.
+    r.touch(0, {4, 5}), r.touch(0, {6, 7});
+    CHECK(r.find(0, 4) == 7 && r.find(0, 5) == 8 && r.find(0, 6) == 9 && r.find(0, 7) < 4 && r.evicted.size() == 1);
+    CHECK(r.grow(2) && r.grow(0) && r.cache->capacity() == 11 && r.cache->free_slots() == 4);
+    std::vector<uint32_t> order;
+    order.reserve(10);
+    CHECK(!r.cache->idle_order(order));
+    order.reserve(11);
+    CHECK(r.cache->idle_order(order) && order.size() == 7);
+    // An empty segment costs nothing, so it goes first.
+    CHECK(r.shrink(dropped) == 0 && dropped.empty() && r.cache->capacity() == 8);
+    r.touch(0, {8, 9});  // 8 to slot 10
+    CHECK(r.find(0, 8) == 10);
+    r.touch(0, {8, 9});
+    // Nobody depends on segment 1 alone: 8 is pinned.
+    RouteLease l;
+    CHECK(r.lease(0, {8}, l) && l.slots()[0].slot == 10 && l.slots()[0].buffer_offset == 0);
+    const uint64_t evictions = r.cache->stats().evictions;
+    const size_t logged = r.evicted.size();
+    CHECK(r.shrink(dropped) == 1 && r.cache->capacity() == 5 && r.cache->protection() == 3);
+    CHECK(!dropped.empty() && dropped == std::vector<uint32_t>(r.evicted.begin() + logged, r.evicted.end()));
+    CHECK(r.cache->stats().evictions == evictions + dropped.size());
+    for (uint32_t key : dropped) CHECK(r.find(0, key) == kNoSlot);
+    CHECK(r.shrink(dropped) == kNoSlot);
+    const LeasedSlot old = l.slots()[0];
+    r.cache->release(l);
+    CHECK(r.shrink(dropped) == 2 && r.cache->capacity() == 4);
+    CHECK_REFUSED(r.cache->pin(old.slot, old.generation, error), error, "absent");
+    CHECK(r.grow(2));
+    r.touch(1, {8, 9});
+    CHECK_REFUSED(r.cache->pin(old.slot, old.generation, error), error, "stale");
+    CHECK(r.cache->slot(10).state == SlotState::kReady && r.cache->slot(11).state == SlotState::kFree && !r.bad_binds);
+    // Of two segments the one goes whose experts were used longest ago.
+    ElasticRig age(1, 16);
+    age.make(config(2, 2), 6, 2);
+    CHECK(age.grow(0) && age.grow(1));
+    age.touch(0, {0, 1}), age.touch(0, {2, 3}), age.touch(0, {4, 5});
+    CHECK(age.find(0, 0) == 4 && age.find(0, 2) == 2);
+    age.touch(0, {0, 1});
+    dropped.clear();
+    CHECK(age.shrink(dropped) == 0 && dropped == std::vector<uint32_t>({2, 3}));
+    CHECK(age.find(0, 0) == 4 && age.find(0, 4) < 2);
+}
+
+// A segment with a guess that is queued, being read or held stays, and goes once the guess is settled.
+void test_segment_with_guesses() {
+    ElasticRig r(2, 8);
+    r.make(config(4, 2, 1, 2, 1), 6, 2);
+    std::string error;
+    std::vector<uint32_t> dropped;
+    r.touch(0, {0, 1}), r.touch(0, {2, 3});
+    CHECK(r.grow(0));
+    const uint64_t first = r.store.key({0, 1, 1});
+    r.store.gate(first);
+    const ExpertKey guesses[] = {{0, 1, 1}, {0, 1, 2}};
+    CHECK(r.cache->prefetch(guesses, 2, error));
+    r.store.wait_entered(first);
+    CHECK(r.find(1, 1) == 4 && r.find(1, 2) == 5);
+    CHECK(r.shrink(dropped) == kNoSlot);  // one is read, one queued
+    r.cache->drop_prefetch();
+    CHECK(r.find(1, 2) == kNoSlot && r.shrink(dropped) == kNoSlot);  // the reader still writes to slot 4
+    r.store.open_gate(first);
+    r.cache->drain();
+    CHECK(r.shrink(dropped) == 0 && dropped.empty() && r.cache->capacity() == 4);
+    CHECK(r.grow(0) && r.cache->prefetch(guesses, 2, error));
+    r.cache->drain();
+    CHECK(r.find(1, 1) != kNoSlot && r.shrink(dropped) == kNoSlot);  // both landed and are held
+    r.touch(1, {1, 3});  // 2 was wrong
+    CHECK(r.shrink(dropped) == 0 && r.find(0, 3) != kNoSlot && !r.bad_binds);
+    // Quarantined memory may still be read by the device and never goes.
+    CHECK(r.grow(0));
+    RouteLease l;
+    CHECK(r.lease(1, {5, 6}, l));
+    r.cache->quarantine(l);
+    CHECK(r.shrink(dropped) == kNoSlot && r.cache->capacity() == 6);
+}
+
+// Running out of memory leaves the segment where it was.
+void test_segment_without_memory() {
+    ElasticRig r(1, 16);
+    r.make(config(2, 2), 6, 4);
+    CHECK(r.grow(0));
+    r.touch(0, {0, 1}), r.touch(0, {2, 3}), r.touch(0, {4, 5});
+    r.cache->set_eviction_log(&r.evicted);
+    int failed = 0;
+    for (int64_t allowed = 0; r.cache->capacity() == 6; ++allowed) {
+        std::vector<uint32_t> dropped;
+        t_allocations_left = allowed;
+        try {
+            r.shrink(dropped);
+        } catch (const std::bad_alloc &) {
+            ++failed;
+        }
+        t_allocations_left = -1;
+        CHECK(r.cache->capacity() == (dropped.empty() ? 6u : 2u) && dropped.size() == r.evicted.size());
+        CHECK(r.cache->manifest(nullptr, 0) == r.cache->capacity());
+    }
+    CHECK(failed >= 2 && r.evicted.size() == 4);
+}
+
+// Segments come and go from another thread under leases and guesses, as with a helper that
+// does not know what the decoder is doing.
+void test_segment_storm() {
+    ElasticRig r(4, 32);
+    r.make(config(16, 4, 2, 4, 4), 41, 6);
+    CHECK(r.cache->protect_decode(true, true) == 12);
+    std::atomic<bool> done{false};
+    std::atomic<uint32_t> grown{0}, shrunk{0}, wrong{0};
+    std::thread helper([&] {
+        std::mt19937 rng(11);
+        std::vector<uint32_t> dropped;
+        std::vector<bool> there(r.segments.size());
+        while (!done || !shrunk) {
+            const uint32_t i = rng() % there.size();
+            if (rng() % 2 && !there[i]) {
+                wrong += !r.grow(i);
+                there[i] = true, ++grown;
+            } else if (const uint32_t gone = r.shrink(dropped); gone != kNoSlot) {
+                wrong += !there[gone];
+                there[gone] = false, ++shrunk;
+            }
+            std::this_thread::yield();
+        }
+    });
+    std::mt19937 rng(7);
+    std::string error;
+    for (int i = 0; i < 4000; ++i) {
+        std::set<uint32_t> experts, guesses;
+        while (experts.size() < 4) experts.insert(rng() % (rng() % 2 ? 8 : 32));
+        while (guesses.size() < 3) guesses.insert(rng() % (rng() % 2 ? 8 : 32));
+        std::vector<ExpertKey> keys, next;
+        for (uint32_t e : experts) keys.push_back({0, uint32_t(i) % 4, e});
+        for (uint32_t e : guesses) next.push_back({0, uint32_t(i + 1) % 4, e});
+        RouteLease l;
+        CHECK(r.cache->acquire(keys.data(), 4, l, error) && r.cache->prefetch(next.data(), 3, error));
+        CHECK(r.cache->wait(l, 5000, error) == WaitResult::kReady);
+        for (const LeasedSlot &s : l.slots()) CHECK(r.holds(s));
+        r.cache->release(l);
+    }
+    done = true;
+    helper.join();
+    r.cache->drop_prefetch();
+    r.cache->drain();
+    const uint32_t slots = r.cache->capacity();
+    CHECK(!wrong && grown > 20 && shrunk > 20 && r.cache->protection() == slots * 3 / 4);
+    CHECK(r.cache->manifest(nullptr, 0) + r.cache->free_slots() == slots);
+    CHECK(r.cache->stats().failed_loads == 0 && !r.bad_binds);
+}
+
 // Many short rounds of guesses, right, wrong and wanted again.
 void test_guess_storm() {
     Rig r(4, 32);
@@ -1879,8 +2167,10 @@ int main(int argc, char **argv) {
     }
     test_slot_crc();
     test_slot_table();
+    test_absent_slots();
     test_lru_policy();
     test_segmented_lru();
+    test_resized_protection();
     test_setup_refusals();
     test_load_and_hit();
     test_side_data();
@@ -1898,6 +2188,10 @@ int main(int argc, char **argv) {
     test_demand_before_prefetch();
     test_guesses_yield();
     test_guess_storm();
+    test_segments();
+    test_segment_with_guesses();
+    test_segment_without_memory();
+    test_segment_storm();
     test_prefetch_cancel();
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();

@@ -21,6 +21,9 @@ public:
     // limit. A zero limit restores normal eviction without changing order.
     // With `adaptive`, misses lower the limit and hits restore it.
     virtual uint32_t protect(uint32_t, bool = false) { return 0; }
+    // The cache has more or fewer slots now. Move the limit of protect() within the running
+    // interval and return it. Zero while nothing is protected.
+    virtual uint32_t resize(uint32_t) { return 0; }
     // The slot now holds an expert: most recent among unprotected slots.
     virtual void inserted(uint32_t slot) = 0;
     // The same for a prefetch. No route missed it, so it does not count as a miss.

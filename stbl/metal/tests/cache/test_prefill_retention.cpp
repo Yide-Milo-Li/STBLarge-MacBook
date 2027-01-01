@@ -4,7 +4,9 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <functional>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -24,6 +26,7 @@ using Recency = ExpertCache::Recency;
 
 constexpr uint32_t layers = 4, experts = 8, ranks = 2, capacity = 16, width = 4;
 constexpr uint32_t prompt = 41, span = 16, window = 128;
+constexpr uint32_t most = 27, segment = 4, segments = 3;  // of a cache whose slots come and go: 4, 4 and 3 more
 
 void check(bool ok, const char *why) {
     if (!ok) throw std::runtime_error(why);
@@ -57,6 +60,7 @@ bool seed_unchanged(PrefillRetention &policy, const ExpertCache &cache, bool exp
 
 struct Host final : SlotCatalog, ByteSource, SlotBinder {
     uint8_t bytes[capacity * 2] = {};
+    std::array<std::vector<uint8_t>, segments> extra;  // empty: not there
     std::atomic<uint32_t> corrupt{kNoSlot}, source_reads{0};
     std::vector<uint32_t> misses, victims;
     std::vector<uint64_t> chunked_order;
@@ -103,21 +107,43 @@ struct Host final : SlotCatalog, ByteSource, SlotBinder {
     }
     std::string name(uint32_t) const override { return "tiny store"; }
     bool bind(const BlockBinding &b, std::string &) override {
+        const uint8_t *buffer = b.slot < capacity ? bytes : extra[cache->config().segment_of(b.slot)].data();
         return (!probe_seed || rejects_seed()) && !cache->set_recency(b.key, Recency::kLeastRecent) &&
-               bytes[b.buffer_offset] == (b.block ? b.key.expert : b.key.ordinal(layers));
+               buffer[b.buffer_offset] == (b.block ? b.key.expert : b.key.ordinal(layers));
+    }
+
+    // One more segment, or one less with its experts told to the policy.
+    void grow() {
+        for (uint32_t i = 0; i < segments; ++i) {
+            if (!extra[i].empty()) continue;
+            extra[i].resize(2 * cache->config().segment_slots(i));
+            std::string why;
+            if (!cache->add_segment(i, extra[i].data(), nullptr, why)) throw std::runtime_error(why);
+            return;
+        }
+    }
+    uint32_t shrink(PrefillRetention &policy) {
+        std::vector<uint32_t> lost;
+        const uint32_t i = cache->remove_segment(lost);
+        if (i == kNoSlot) return 0;
+        std::vector<uint8_t>().swap(extra[i]);
+        const auto n = static_cast<uint32_t>(lost.size());
+        policy.dropped(lost);
+        return n;
     }
 
     void unpinned() const {
-        for (uint32_t i = 0; i < capacity; ++i) {
+        for (uint32_t i = 0; i < std::max(capacity, cache->config().most); ++i) {
             const auto s = cache->slot(i);
             check(!s.pins && !s.waiters && !s.holds, "leaked slot reference");
         }
     }
     std::vector<uint64_t> ready() const {
         unpinned();
-        std::vector<uint64_t> keys(capacity);
-        keys.resize(cache->manifest(keys.data(), capacity));
-        check(keys.size() + cache->free_slots() == capacity, "incomplete READY order");
+        const uint32_t slots = cache->capacity();
+        std::vector<uint64_t> keys(slots);
+        keys.resize(cache->manifest(keys.data(), slots));
+        check(keys.size() + cache->free_slots() == slots, "incomplete READY order");
         return keys;
     }
 };
@@ -138,7 +164,7 @@ struct Batch {
 };
 
 void replay(Host &h, uint32_t first, uint32_t count, uint32_t step,
-            PrefillRetention *retain = nullptr, bool pipeline = false) {
+            PrefillRetention *retain = nullptr, bool pipeline = false, const std::function<void()> &between = {}) {
     ModelShape s;
     s.qsa.resize(layers);
     s.experts = experts;
@@ -146,6 +172,7 @@ void replay(Host &h, uint32_t first, uint32_t count, uint32_t step,
     for (uint32_t p = first; p < first + count; p += step) {
         std::vector<RouteSelection> rows(std::min(step, first + count - p));
         for (uint32_t l = 0; l < layers; ++l) {
+            if (between) between();
             // Each full tile revisits experts in a different order from their
             // first touches. The final partial tile can change the survivor set.
             for (uint32_t j = 0; j < rows.size(); ++j)
@@ -241,6 +268,52 @@ void compare(bool pipeline) {
             check(retained.misses == chunked.misses && retained.victims == chunked.victims, "steady decode changed");
     }
     check(reads(retained) < reads(plain) && reads(retained) < reads(chunked), "decode erased prefill savings");
+}
+
+// Slots that come and go between the layers of a prompt. The policy must know at every moment which experts can be
+// evicted, and hand over what is left in the order of an unbounded LRU.
+void changing_slots(bool pipeline) {
+    auto cfg = config();
+    cfg.most = most, cfg.segment = segment;
+    uint32_t partial = 0, lost = 0, later = 0;
+    for (uint32_t seed = 0; seed < 200; ++seed) {
+        std::mt19937 random(seed);
+        Host chunked, h(cfg);
+        const uint32_t count = 1 + random() % prompt;
+        replay(chunked, 0, count, kForwardWidth);
+        for (uint32_t i = random() % (segments + 1); i; --i) h.grow();
+        PrefillRetention policy(h.cache->config_now(), ranks, width);
+        check(policy.seed(*h.cache), "empty elastic cache");
+        replay(h, 0, count, span, &policy, pipeline, [&] {
+            const auto what = random() % 3;
+            if (what == 1) h.grow();
+            if (what == 2) lost += h.shrink(policy);
+        });
+        if (random() % 2) h.grow();
+        const auto before = h.ready();
+        const auto lookups = h.cache->stats().lookups;
+        // The newest experts that the slots of this moment could hold.
+        const auto &order = chunked.chunked_order;
+        const std::vector<uint64_t> target(order.begin(), order.begin() + std::min<size_t>(order.size(), h.cache->capacity()));
+        std::vector<uint64_t> expected;
+        for (auto k : order)
+            if (std::find(before.begin(), before.end(), k) != before.end()) expected.push_back(k);
+        const auto missing = std::count_if(target.begin(), target.end(), [&](auto k) {
+            return std::find(before.begin(), before.end(), k) == before.end();
+        });
+        check(policy.restore(*h.cache) == missing && h.ready() == expected, "wrong handoff after slots came or went");
+        check(reads(h) == h.source_reads && h.cache->stats().lookups == lookups, "handoff issued an extra lookup");
+        partial += before.size() < target.size();
+        // The next prompt starts from what is there.
+        PrefillRetention next(h.cache->config_now(), ranks, width);
+        check(next.seed(*h.cache), "seed after slots came or went");
+        replay(h, 0, count, span, &next, pipeline, [&] {
+            if (random() % 2) h.grow();
+            else lost += h.shrink(next);
+        });
+        later += next.restore(*h.cache);
+    }
+    check(partial > 20 && lost > 100 && later, "the cases were too easy");
 }
 
 void warm(Host &h, const std::vector<uint64_t> &keys) {
@@ -531,6 +604,8 @@ int main() try {
     partial_cache();
     compare(false);
     compare(true);
+    changing_slots(false);
+    changing_slots(true);
     failure();
     std::puts("PASS prefill retention");
     return 0;
