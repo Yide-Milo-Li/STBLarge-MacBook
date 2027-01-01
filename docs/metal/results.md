@@ -353,25 +353,31 @@ Not compared here are more than 32,000 tokens, and more than 4,096 without draft
 
 ### Short prompts
 
-Through the HTTP server with the default slots and drafts, at `7625a27c`. Four servers, layer-wise, chunks, chunks, layer-wise, each took
-the same nine messages and gave the same replies of up to 48 tokens. New tokens are those that are not in the saved conversation yet.
+Through the HTTP server with the default slots and drafts, with the engine of `7625a27c`. Each row has two runs a setting, in the order layer-wise,
+chunks, chunks, layer-wise, with the same replies. New tokens are those that are not in the saved conversation yet. The expert cache was empty for
+the first message after a start. The others found the experts of the messages before them.
 
-| New tokens | Conversation | Chunks, s | Layer-wise, s | Change |
-| ---: | --- | ---: | ---: | ---: |
-| 60 | New, with an empty expert cache | 2.08 | 2.52 | +21% |
-| 46 | New | 1.07 | 0.99 | -7% |
-| 95 | New | 2.20 | 1.46 | -33% |
-| 204 | New | 4.25 | 2.37 | -44% |
-| 408 | New | 7.80 | 3.85 | -51% |
-| 36 | Continued | 0.70 | 0.81 | +16% |
-| 59 | Continued | 1.16 | 1.32 | +13% |
-| 63 | Continued | 1.22 | 1.40 | +14% |
-| 122 | Continued | 2.57 | 2.18 | -15% |
+| Message | New tokens | Chunks, s | Layer-wise, s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| First after a start | 29 | 1.41 | 1.67 | +19% |
+| | 57 | 2.07 | 2.38 | +15% |
+| | 69 | 2.52 | 2.52 | 0% |
+| | 82 | 2.82 | 2.74 | -3% |
+| Continues a conversation | 34 | 0.71 | 0.87 | +23% |
+| | 52 | 0.94 | 1.12 | +19% |
+| | 63 | 1.13 | 1.29 | +15% |
+| | 82 | 1.48 | 1.44 | -3% |
+| | 111 | 2.29 | 2.17 | -5% |
+| | 122 | 2.57 | 2.18 | -15% |
+| Starts a conversation | 43 | 0.92 | 0.90 | -2% |
+| | 58 | 1.33 | 1.14 | -14% |
+| | 95 | 2.13 | 1.44 | -32% |
+| | 204 | 4.25 | 2.37 | -44% |
+| | 408 | 7.80 | 3.85 | -51% |
 
-Layer-wise prefill loses 0.1 to 0.2 s on a message of up to about 60 tokens that continues a conversation, and 0.3 to 0.5 s on a first short
-message after the start. The replies to the continued messages also took up to 0.1 s longer. Two runs of a setting were within 0.02 s of each other,
-except layer-wise in the first row (2.62 and 2.42 s). These runs had no memory guard: macOS decompressed some memory and wrote four pages out,
-without swapping.
+So the default uses chunks for fewer than 64 new tokens if they continue a conversation or if more than half of the cache is empty. Not in the
+table are messages with similar results and two, of 51 and 75 tokens, where one of the four runs took 0.6 s longer. These runs had no memory
+guard. In the two of three sessions where it was counted, macOS compressed memory and wrote 13 pages out, without swapouts.
 
 ## Memory
 

@@ -961,7 +961,25 @@ int main(int argc, char **argv) try {
         check(stbl_metal_prefill_stats(prefix.m, spans, 5) == 5, "prefill statistics");
         const bool layered = spans[0];
         const char *flag = getenv("STBL_METAL_LAYER_PREFILL");
-        check(!flag || !*flag || layered == !strcmp(flag, "1"), "the prefill did not follow its switch");
+        const bool unset = !flag || !*flag;
+        check(unset || layered == !strcmp(flag, "1"), "the prefill did not follow its switch");
+        // One position less: where layers are only the default, chunks take a prompt that continues a sequence or
+        // finds most of the cache empty. The rounds are the first prompt after the open, a continued one and a new one.
+        {
+            constexpr int few = n - 1;
+            Opened brief(ckpt, n, 512);
+            for (const int before : {0, 1, 0}) {
+                stbl_reset(brief.m);
+                for (int i = 0; i < before; ++i) check(stbl_step(brief.m, prompt[i], nullptr) >= 0, "step before a short prefill");
+                const uint64_t free = stbl_cache_free_slots(brief.m);
+                check(stbl_prefill(brief.m, prompt.data() + before, few - before, actual.data()) == choices[few - 1] &&
+                          !memcmp(rows.data() + (few - 1) * row, actual.data(), row * sizeof(float)),
+                      "a short prefill changed the prediction or logits");
+                check(stbl_metal_prefill_stats(brief.m, spans, 5) == 5, "prefill statistics");
+                const bool chunks = unset && (before || free > spans[3] / 2);
+                check(bool(spans[0]) == (layered && !chunks), "a short prefill did not go the expected way");
+            }
+        }
         check(stbl_step(prefix.m, last, actual.data()) == continuation && !memcmp(reference.data(), actual.data(), row * sizeof(float)),
               "long prefill changed the next prediction or logits");
         uint64_t found = 0, loaded = 0;

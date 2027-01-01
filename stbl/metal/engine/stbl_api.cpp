@@ -26,7 +26,8 @@
 // decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
 // STBL_METAL_LAYER_PREFILL=1 takes a prompt through one layer at a time, and 0 eight positions through all
-// layers. Unset, the device decides, as for STBL_METAL_PREFILL_PIPELINE and STBL_METAL_PREFILL_RETAIN.
+// layers. Unset, the device decides, as for STBL_METAL_PREFILL_PIPELINE and STBL_METAL_PREFILL_RETAIN, and
+// short prompts can still go eight positions at a time.
 //
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
@@ -627,6 +628,13 @@ uint64_t prepare_kv(stbl_model *m, uint32_t n, bool prefill, uint64_t limit) {
     return limit;
 }
 
+// On the M5 Pro a prompt of fewer than 64 positions is faster in chunks if it continues a sequence or finds most of
+// the cache empty (docs/metal/results.md#short-prompts). Only the default follows this, not STBL_METAL_LAYER_PREFILL=1.
+bool faster_in_chunks(const stbl_model *m, int n) {
+    const auto &cache = m->stream->cache();
+    return n < 64 && (m->decoder->position() || cache.free_slots() > cache.config().capacity / 2);
+}
+
 void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
     const int rows = feed == Feed::Prefill ? 1 : n;
     if (!m->decoder) throw std::runtime_error("the model is not open");
@@ -636,8 +644,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
+    const bool by_default = m->decoder->config().layer_prefill && !faster_in_chunks(m, n);
     const auto limit = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
-                           ? std::min(m->prefill_limit, layer_prefill_budget(m->decoder->config().layer_prefill)) : 0;
+                           ? std::min(m->prefill_limit, layer_prefill_budget(by_default)) : 0;
     const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
     // With MTP, start at the first decode forward that finds the cache full.
     // This includes a loaded session, which has no prefill of its own.

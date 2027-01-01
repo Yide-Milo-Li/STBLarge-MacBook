@@ -5,9 +5,10 @@ longer span of the prompt through one layer, then through the next, and reads ea
 span. Tokens, logits and the saved state are the same, bit for bit. Prompts of up to eight tokens always run as one chunk.
 
 On the 48 GiB M5 Pro prompts run layer-wise, with the pipeline and the retention below, because that takes
-[about half the time](results.md#layer-wise-prefill-by-default). Only messages of up to about 60 new tokens can take
-[0.1 to 0.5 s longer](results.md#short-prompts). `STBL_METAL_LAYER_PREFILL=0` goes back to chunks. Other machines
-use chunks unless `STBL_METAL_LAYER_PREFILL=1` is set, and there the pipeline and the retention have to be turned on as well.
+[about half the time](results.md#layer-wise-prefill-by-default). The exception are fewer than 64 tokens that continue a sequence or
+find more than half of the expert cache empty. They run in chunks, which are [faster there](results.md#short-prompts).
+`STBL_METAL_LAYER_PREFILL=0` takes chunks for every prompt, and `1` has no such exception. Other machines use chunks unless
+`STBL_METAL_LAYER_PREFILL=1` is set, and there the pipeline and the retention have to be turned on as well.
 
 `STBL_METAL_LAYER_PREFILL_BYTES` is the extra memory a span may take. The default of 64 MiB holds 776 positions. If the budget does
 not hold more than eight positions, the prompt runs in chunks. The library reads the switches at each call.
