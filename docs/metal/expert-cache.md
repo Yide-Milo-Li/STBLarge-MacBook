@@ -129,10 +129,60 @@ space up to the configured prefill limit. An environment change after open canno
 It then deducts headroom and the host session allowance. The resulting slot buffer also has to fit the device's buffer
 limit, the requested cache maximum and the default capacity. Rounding down to whole slots keeps the buffer within budget.
 
+### Slots that come and go
+
+`STBL_METAL_ELASTIC_SLOTS=1` lets the cache grow while the Mac has free memory to spare and gives the memory back when it runs
+out. It is off by default, and the output is the same either way. It needs automatic sizing: with `--experts N` the cache keeps its N slots.
+It never goes below the slots it opened with. `STBL_METAL_ELASTIC_MAX=N` (5,120), `--cache-max-gib` and the number of experts bound it above.
+
+On the 48 GiB M5 Pro 4,608 slots decode code 7% to 12% faster than the 3,927 that it opens with, and 5,120 slots 10% to 15%. Whether
+they fit depends on the day. Runs that left 1.09 GiB of free memory or more compressed nothing. Runs that left 0.15 and 0.06 GiB made macOS
+compress 5,594 and up to 318,645 pages of other programs, although 13 GiB of cached files were there to drop. The pressure level stayed
+normal all the time. So [the policy](../../stbl/metal/engine/elastic_policy.h) looks at free memory without the file cache and at the count
+of compressed pages, once a second:
+
+| Sample | Slots |
+| --- | --- |
+| The cache is full and still misses, a step leaves 1.5 GiB free, and 1 GiB more than the reserve free or file-backed | 64 more, at most every two seconds |
+| Less than 1 GiB free, or free and file-backed memory below the reserve | back what is missing |
+| More than 1 MiB compressed, or a pressure warning | back half of the extra slots, or as much as was compressed |
+| Pages swapped out, or critical pressure | back all extra slots |
+
+The reserve is the engine's headroom with `--reserve`, the session allowance and what the engine's own buffers still have to fill. After slots
+went back, the cache does not grow for 30 seconds, and twice as long each further time, up to ten minutes. `STBL_METAL_ELASTIC_FREE_GIB`
+replaces the 1.5 GiB for measurements. 0 leaves the decision to the alarms.
+
+The opening slots stay one buffer. The others come in segments of 64, each with a buffer of its own for the slots and one for their exceptions, because
+Metal makes a whole buffer resident with its first use. `ExpertCache::remove_segment` gives up the segment whose experts are worth least to
+the eviction policy. It takes only one in which every slot is free or evictable. A segment with a slot that is pinned, awaited, held, loading or
+quarantined stays. Slots keep their generations while they are gone, so a stale pin is refused after they have come back. The protected
+segment of the LRU, retention and the checks of free slots follow the present count, `ExpertCache::capacity()`.
+
+[A helper thread](../../stbl/metal/engine/elastic_slots.h) takes the samples, allocates a segment, writes to each of its pages and frees what
+came back. The thread that runs the model only adds or removes segments between two forwards, and between two layers of a layer-wise prompt. While no
+call runs, the helper gives slots back by itself and sends one tiny batch, as macOS takes a released buffer's memory only with the next
+GPU work of the process.
+
+With `STBL_METAL_WAIT_STATS=1` one line at the end says what happened, and `stbl_metal_elastic_slots(model, uint64_t *out, int n)` gives
+the numbers during a run:
+
+```text
+[metal-elastic] slots N at open, N most, N at the end | segments of 64: added N returned N refused N late N, experts dropped N | returned for reserve N compression N pressure N swap N | ms between forwards T longest T, helper T
+```
+
+`refused` counts segments that got no memory, `late` the times a segment in use had to stay until a later call.
+
+`make -C stbl/metal/engine test-elastic-policy` needs no device. With a small converted checkpoint, `test-elastic-slots`,
+`test-elastic-decoder` and `test-elastic-output CKPT=FIXTURE IDS=FIXTURE/ids.txt` check the helper, failures while slots change, and the output
+bit for bit. `probe-slot-memory` shows how macOS treats the memory of such buffers.
+
+### Queries
+
 For diagnostics, `stbl_metal_cache_budget(model, uint64_t *out, size_t n)` returns 8 for an open model and writes up to
 `n` values in order. They are available bytes, pending bytes, headroom including the requested reserve, session allowance,
-bytes per slot with its exceptions, selected slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
-the three slot fields are set. The values describe the decision at open, even after the cache fills.
+bytes per slot with its exceptions, slots, minimum slots and the user cap in bytes (zero if unset). Without automatic limits only
+the three slot fields are set. The values describe the decision at open, even after the cache fills. Only the slots are those of the moment in
+a cache whose [slots come and go](#slots-that-come-and-go).
 
 The [eviction policy](../../stbl/metal/cache/eviction.h) uses LRU during prefill, and in decode without MTP unless asked otherwise. With [segmented LRU](prefill.md#segmented-lru-in-decode),
 hits move to a protected prefix of the same list and misses enter immediately behind it. At the limit, the oldest protected

@@ -98,7 +98,8 @@ On the 48 GiB M5 Pro the draft layer has [copies of weights in 4 bits](#drafts-i
 out of the default slots (169 fewer) and count as a buffer still to allocate where memory limits apply. `--experts N` keeps N slots, and
 the copies come on top. Without drafts there are no copies.
 
-The engine reports the budget and slot count at startup. It does not resize the cache later or guarantee that macOS
+The engine reports the budget and slot count at startup. Unless [the slots may come and go](expert-cache.md#slots-that-come-and-go), it
+does not resize the cache later. It cannot guarantee that macOS
 will keep that much memory free. Other applications and temporary allocations can still cause swapping.
 
 - `--reserve 0` keeps the default slots unless another limit is set. `STBL_GLOBAL_RESERVE_GIB` is the reserve of a command
@@ -143,6 +144,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
 | `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
 | `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |
+| `STBL_METAL_ELASTIC_SLOTS=1` | The expert cache [grows into free memory](expert-cache.md#slots-that-come-and-go) up to `STBL_METAL_ELASTIC_MAX` slots and gives it back when it runs out |
 | `STBL_METAL_WAIT_STATS=1` | Prints where the time between submissions went when the engine closes, and with drafts how many were computed, offered and accepted and what one cost |
 | `STBL_METAL_F11_HEAD` * | Keeps the [output head](results.md#output-head-in-f11) in F11. Needs the one above |
 | `STBL_METAL_DRAFT_Q4` * | Computes [drafts in 4 bits](#drafts-in-4-bits). On for the 48 GiB M5 Pro |
