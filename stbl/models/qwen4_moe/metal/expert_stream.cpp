@@ -220,8 +220,15 @@ bool MetalSlotBinder::bind(const cache::BlockBinding &block, std::string &error)
     const cache::BlockSpec &spec = e->source.blocks[block.block];
     // The block where the catalog puts it inside the slot the cache names: a binding at any other
     // offset would describe other bytes than the ones that were read and checked.
+    DeviceBuffer *slots = &slots_;
+    uint32_t at = block.slot;
+    if (segments_ && block.slot >= config_.capacity) {
+        if (block.slot >= config_.most) return refuse(error, "the cache has no slot " + std::to_string(block.slot));
+        slots = &(*segments_)[config_.segment_of(block.slot)].slots;
+        at = config_.place_of(block.slot);
+    }
     uint64_t slot_at = 0, want_at = 0;
-    if (!checked_mul_u64(block.slot, catalog_.slot_bytes(), slot_at) || !checked_add_u64(slot_at, spec.offset, want_at) ||
+    if (!checked_mul_u64(at, catalog_.slot_bytes(), slot_at) || !checked_add_u64(slot_at, spec.offset, want_at) ||
         block.buffer_offset != want_at || block.bytes != spec.bytes) {
         return refuse(error, "block " + std::to_string(block.block) + " of " + key_name(block.key) + " is " +
                                  std::to_string(block.bytes) + " bytes at " + std::to_string(block.buffer_offset) +
@@ -231,7 +238,7 @@ bool MetalSlotBinder::bind(const cache::BlockBinding &block, std::string &error)
     const StoreSlotCatalog::Block &b = e->blocks[block.block];
     const F11KBinding binding{block.buffer_offset, b.rows, b.k, b.exception_base, b.exception_length};
     ComputeError cerr;
-    if (!dispatcher_.bind_f11_k_block(slots_, binding, check_, cerr)) {
+    if (!dispatcher_.bind_f11_k_block(*slots, binding, check_, cerr)) {
         return refuse(error, cerr.format());
     }
     return true;
@@ -256,6 +263,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         return refuse(error, "forward width must be 1..8");
 
     std::unique_ptr<ExpertStream> s(new ExpertStream());
+    s->dispatcher_ = &dispatcher;
     s->config_ = config;
     if (!s->catalog_.load(store, config.shape, error, config.include_mtp)) return false;
     if (s->catalog_.experts() != config.shape.num_experts) {
@@ -311,6 +319,15 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         if (!budget->limit(cc, dispatcher.device_caps().max_buffer_length_bytes, error)) return false;
         s->config_.capacity = cc.capacity;
     }
+    if (config.most) {
+        uint64_t most = std::min<uint64_t>(config.most, (uint64_t{cc.layers} + cc.mtp_layers) * cc.experts);
+        if (config.most_bytes) most = std::min(most, config.most_bytes / cc.slot_cost());
+        if (most > cc.capacity) {
+            if (!config.segment) return refuse(error, "a stream that grows needs a segment size");
+            cc.most = static_cast<uint32_t>(most);
+            cc.segment = config.segment;
+        }
+    }
     if (!checked_mul_u64(cc.capacity, cc.slot_bytes, slot_total) ||
         (s->slot_exceptions_ && !checked_mul_u64(cc.capacity, cc.side_bytes, exception_total)))
         return refuse(error, "the cache buffer overflows uint64");
@@ -334,6 +351,10 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
 
     if (!s->files_.open(s->catalog_.file_paths(), config.uncached_reads, error)) return false;
     s->binder_.reset(new MetalSlotBinder(dispatcher, s->slots_, s->catalog_, config.block_check));
+    if (cc.segments()) {
+        s->segments_.resize(cc.segments());
+        s->binder_->use_segments(&s->segments_, cc);
+    }
 
     // Never off here: a bind by records relies on the bytes being the store's.
     cc.verify_crc = true;
@@ -357,12 +378,62 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     return true;
 }
 
+ExpertStream::Place ExpertStream::place(uint32_t slot) const {
+    const cache::CacheConfig &cc = cache_->config();
+    if (slot < cc.capacity) return {&slots_, &exceptions_, slot};
+    const SlotMemory &m = segments_[cc.segment_of(slot)];
+    return {&m.slots, slot_exceptions_ ? &m.exceptions : &exceptions_, cc.place_of(slot)};
+}
+
+uint64_t ExpertStream::segment_bytes() const {
+    const cache::CacheConfig &cc = cache_->config();
+    return (cache_->capacity() - cc.capacity) * cc.slot_cost();
+}
+
+bool ExpertStream::allocate_segment(uint32_t index, SlotMemory &out, std::string &error) const {
+    const cache::CacheConfig &cc = cache_->config();
+    if (index >= cc.segments()) return refuse(error, "the cache has no segment " + std::to_string(index));
+    SlotMemory memory;
+    ComputeError cerr;
+    const uint64_t count = cc.segment_slots(index);
+    if (!dispatcher_->alloc_shared(count * cc.slot_bytes, memory.slots, cerr) ||
+        (slot_exceptions_ && !dispatcher_->alloc_shared(count * cc.side_bytes, memory.exceptions, cerr)))
+        return refuse(error, "a segment of " + std::to_string(count) + " slots: " + cerr.format());
+    out = std::move(memory);
+    return true;
+}
+
+bool ExpertStream::add_segment(uint32_t index, SlotMemory &&memory, std::string &error) {
+    const cache::CacheConfig &cc = cache_->config();
+    if (index >= segments_.size() || segments_[index].slots.valid()) return refuse(error, "segment " + std::to_string(index) + " cannot be added");
+    const uint64_t count = cc.segment_slots(index);
+    if (memory.slots.bytes() != count * cc.slot_bytes || memory.exceptions.bytes() != (slot_exceptions_ ? count * cc.side_bytes : 0))
+        return refuse(error, "segment " + std::to_string(index) + " does not hold " + std::to_string(count) + " slots");
+    SlotMemory &m = segments_[index];
+    m = std::move(memory);
+    if (cache_->add_segment(index, static_cast<uint8_t *>(m.slots.contents()), static_cast<uint8_t *>(m.exceptions.contents()), error)) return true;
+    m = {};
+    return false;
+}
+
+uint32_t ExpertStream::remove_segment(SlotMemory &memory, std::vector<uint32_t> &dropped) {
+    const uint32_t index = cache_->remove_segment(dropped);
+    if (index == cache::kNoSlot) return index;
+    memory = std::move(segments_[index]);
+#ifdef STBL_DECODE_FIXTURE
+    // A test then notices a batch that still reads the slots, or one that is encoded against them.
+    memset(memory.slots.contents(), 0xEE, memory.slots.bytes());
+#endif
+    return index;
+}
+
 bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &out, std::string &error) const {
     const StoreSlotCatalog::Entry *e = catalog_.entry(leased.key);
     if (!e) return refuse(error, "the store has no slot for " + key_name(leased.key));
     const uint64_t key_index = leased.key.ordinal(catalog_.layers()) * catalog_.experts() + leased.key.expert;
     uint64_t slot_at = 0;
-    if (leased.slot >= config_.capacity || !checked_mul_u64(leased.slot, catalog_.slot_bytes(), slot_at) ||
+    const cache::CacheConfig &cc = cache_->config();
+    if (leased.slot >= std::max(cc.capacity, cc.most) || !checked_mul_u64(cc.place_of(leased.slot), catalog_.slot_bytes(), slot_at) ||
         leased.buffer_offset != slot_at) {
         return refuse(error, key_name(leased.key) + ": slot " + std::to_string(leased.slot) + " at offset " +
                                  std::to_string(leased.buffer_offset) + " is not a slot of this cache");
@@ -375,6 +446,8 @@ bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &
                                  cache::slot_state_name(info.state) + ", generation " + std::to_string(info.generation) +
                                  ", " + std::to_string(info.pins) + " pins)");
     }
+    // The pin keeps the slot's segment where it is.
+    const Place place = this->place(leased.slot);
     out = ReadyExpertSlot{};
     out.expert_id = leased.key.expert;
     out.physical_slot = leased.slot;
@@ -382,15 +455,15 @@ bool ExpertStream::ready_slot(const cache::LeasedSlot &leased, ReadyExpertSlot &
     for (uint32_t b = 0; b < cache::kSlotBlocks; ++b) {
         ReadyProjection &p = *projections[b];
         p.layout = WeightLayout::kF11K;
-        p.weights = &slots_;
-        p.weights_slice = slots_.slice(slot_at + e->source.blocks[b].offset, e->source.blocks[b].bytes);
-        p.exceptions = &exceptions_;
+        p.weights = place.slots;
+        p.weights_slice = place.slots->slice(slot_at + e->source.blocks[b].offset, e->source.blocks[b].bytes);
+        p.exceptions = place.exceptions;
         if (slot_exceptions_) {
             // The window runs to the next block's exceptions, or the end of the area.
             const uint64_t area = catalog_.side_bytes(), at = e->source.side.at[b];
             const uint64_t end = b + 1 < cache::kSlotBlocks ? e->source.side.at[b + 1] : area;
             p.exception_mode = ExceptionBindingMode::kBoundedWindow;
-            p.exceptions_slice = exceptions_.slice(leased.slot * area + at, end - at);
+            p.exceptions_slice = place.exceptions->slice(place.at * area + at, end - at);
         } else {
             p.exception_mode = ExceptionBindingMode::kGlobalList;
             p.exceptions_slice = exceptions_.slice(0, exceptions_.bytes());
@@ -423,8 +496,8 @@ bool ExpertStream::load_all(int64_t timeout_ms, LoadAllReport &report, std::stri
     report = LoadAllReport{};
     const uint32_t layers = catalog_.layers() + catalog_.mtp_layers(), experts = catalog_.experts(), top_k = config_.shape.top_k;
     const uint64_t all = static_cast<uint64_t>(layers) * experts;
-    if (config_.capacity < all) {
-        return refuse(error, "a cache of " + std::to_string(config_.capacity) + " slots does not hold the store's " +
+    if (const uint32_t slots = cache_->capacity(); slots < all) {
+        return refuse(error, "a cache of " + std::to_string(slots) + " slots does not hold the store's " +
                                  std::to_string(all) + " experts");
     }
     const auto start = std::chrono::steady_clock::now();

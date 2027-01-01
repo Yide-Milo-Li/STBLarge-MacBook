@@ -28,6 +28,11 @@
 // STBL_METAL_LAYER_PREFILL=1 takes a prompt through one layer at a time, and 0 eight positions through all
 // layers. Unset, the device decides, as for STBL_METAL_PREFILL_PIPELINE and STBL_METAL_PREFILL_RETAIN.
 //
+// STBL_METAL_ELASTIC_SLOTS=1 lets the expert cache grow while the machine has memory to spare and give it back
+// when memory gets tight, up to STBL_METAL_ELASTIC_MAX slots (5,120 by default) or STBL_CACHE_MAX_GIB and never
+// below the slots it opened with. It needs automatic sizing: expert_slots above 0 stays fixed. The output does not
+// change. STBL_METAL_ELASTIC_FREE_GIB is the free memory without the file cache that growth leaves (1.5).
+//
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
 // STBL_METAL_KV_HOT=N keeps the attention keys and values of the last N positions in memory, a multiple
@@ -64,6 +69,7 @@
 #include "metal/compute/dispatcher.h"
 #include "metal/compute/validate.h"
 #include "metal/engine/cache_limits.h"
+#include "metal/engine/elastic_slots.h"
 #include "metal/engine/kv_policy.h"
 #include "stbl.h"
 #include "metal/weights/store.h"
@@ -95,6 +101,10 @@ enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 
 // Decode reads up to six likely experts of the next layer ahead, by default only with room for many more.
 constexpr uint32_t kDecodeGuesses = 6, kGuessSlots = 1024;
 
+// An elastic cache may grow to the slots that other Macs open with. On the 48 GiB M5 Pro 4,608 slots decoded code
+// 7 to 12% faster than 3,927 and these 10 to 15%, where memory allowed it.
+constexpr uint32_t kElasticMost = 5120;
+
 // The fewest jobs (an expert for one position) worth a submission of their own during expert reads. On an
 // M5 Pro a job takes about 14 us of the GPU in decode with drafts, so fewer than these save less than
 // encoding and committing them is likely to cost. Other values have not been timed.
@@ -108,6 +118,7 @@ struct stbl_model {
     std::unique_ptr<Dispatcher> disp;
     std::unique_ptr<weights::WeightStore> store;
     std::unique_ptr<ExpertStream> stream;
+    std::unique_ptr<stbl::metal::engine::ElasticSlots> elastic;  // null: the cache keeps its slots
     std::unique_ptr<Qwen4Decoder> decoder;
     stbl::metal::cache::CacheBudget budget;
     stbl::metal::engine::KvPlan kv_plan;
@@ -236,6 +247,18 @@ KvSettings kv_settings(uint32_t hot) {
     return kv;
 }
 
+// The most slots an elastic cache may reach, 0 if it is off.
+uint32_t elastic_slots() {
+    if (!draft_option("STBL_METAL_ELASTIC_SLOTS", 0)) return 0;
+    const char *most = getenv("STBL_METAL_ELASTIC_MAX");
+    if (!most || !*most) return kElasticMost;
+    char *end = nullptr;
+    const unsigned long slots = strtoul(most, &end, 10);
+    if (*most < '0' || *most > '9' || *end || !slots || slots > UINT32_MAX - 1)
+        throw std::runtime_error("STBL_METAL_ELASTIC_MAX must be a number of slots above 0");
+    return static_cast<uint32_t>(slots);
+}
+
 void check_kv_disk(const ModelShape &s, const Qwen4DecoderConfig &config, bool drafts) {
     if (!config.tiered_kv()) return;
     const uint64_t groups = (config.context - config.kv.hot) / 4;
@@ -246,6 +269,30 @@ void check_kv_disk(const ModelShape &s, const Qwen4DecoderConfig &config, bool d
         (bytes && fs.f_bavail < (bytes - 1) / fs.f_frsize + 1))
         throw std::runtime_error("STBL_METAL_KV_DIR lacks space for the requested context");
 }
+
+#ifdef STBL_DECODE_FIXTURE
+// "memory:SEED" runs the helper on made-up samples, one every 10 ms that the policy takes for a second.
+// Anything else is ElasticOptions::script.
+void elastic_script(const std::string &script, stbl::metal::engine::ElasticOptions &options) {
+    const std::string kind = "memory:";
+    if (script.compare(0, kind.size(), kind)) {
+        options.script = script;
+        return;
+    }
+    options.interval = std::chrono::milliseconds(10);
+    options.time_scale = 100;
+    options.limits.reserve = 0;
+    options.sample = [random = std::mt19937(std::stoul(script.substr(kind.size()))), m = stbl::metal::engine::MemorySample()]
+        (stbl::metal::engine::MemorySample &out) mutable {
+        m.free = 64ull << 30;
+        m.pressure = 1;
+        if (random() % 300 == 0) m.compressions += 65 + random() % 5000;
+        if (random() % 1000 == 0) ++m.swapouts;
+        out = m;
+        return true;
+    };
+}
+#endif
 
 void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool with_limits) {
     if (!path || !path[0]) throw std::runtime_error("no checkpoint directory");
@@ -368,6 +415,19 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const auto draft_slots = static_cast<uint32_t>((draft_memory + kQwen4SlotBytes - 1) / kQwen4SlotBytes);
     stream_config.capacity = expert_capacity(m->disp->device_caps(), ctx, expert_slots, all, draft_slots);
     // The guesses need a drive that reads several slots during one layer, and a cache they do not crowd.
+    // A script stands in for the memory of a Mac, with a fixed number of slots as well.
+    const char *script = nullptr;
+#ifdef STBL_DECODE_FIXTURE
+    if (fixture) script = getenv("STBL_METAL_TEST_ELASTIC");
+#endif
+    stbl::metal::cache::CacheBudget elastic_limits;
+    if (const uint32_t most = elastic_slots(); most && (expert_slots <= 0 || script)) {
+        // These limits count here even if they do not size the cache at open.
+        stbl::metal::engine::read_cache_limits(ctx, elastic_limits, true);
+        stream_config.most = most;
+        stream_config.most_bytes = elastic_limits.cache_max;
+        if (fixture) stream_config.segment = 8;
+    }
     const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
                        !prefetch_on_fill && stream_config.capacity < all;
     config.decode_guesses = guess ? kDecodeGuesses : 0;
@@ -381,7 +441,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         stream_config.exceptions = draft_option("STBL_METAL_SLOT_EXCEPTIONS", 1) ? ExceptionPlace::kSlots : ExceptionPlace::kList;
     std::string why;
     uint64_t resident = 0, selected = 0;
-    const uint32_t depth = (limited || automatic) && drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
+    const uint32_t depth = (limited || automatic || stream_config.most) && drafts ? draft_option("STBL_MTP_DRAFTS", 7, 1, 7) : 0;
     const auto estimate = [&](uint32_t window) {
         auto candidate = config;
         candidate.kv.hot = window;
@@ -401,7 +461,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         config.kv = explicit_kv;
         check_kv_disk(s, config, drafts);
     }
-    if (automatic) m->kv_memory.footprint_at_open = physical_footprint();
+    const uint64_t footprint = physical_footprint();
+    if (automatic) m->kv_memory.footprint_at_open = footprint;
     if (limited) {
         const char *dump = getenv("STBL_DUMP"), *routes = getenv("STBL_DUMP_ROUTES");
         m->prefill_limit = (dump && *dump) || (routes && *routes) ? 0 :
@@ -493,6 +554,28 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     }
     if (stream_weights)
         fprintf(stderr, "stbl: uncached weight staging, %u expert slots, ctx %d\n", capacity, ctx);
+    if (m->stream->elastic()) {
+        const auto &cc = m->stream->cache().config();
+        stbl::metal::engine::ElasticOptions options;
+        options.limits.reserve = elastic_limits.headroom + elastic_limits.host_reserve;
+        if (const char *floor = getenv("STBL_METAL_ELASTIC_FREE_GIB"); floor && *floor)
+            options.limits.free_floor = stbl::metal::engine::limit_bytes("STBL_METAL_ELASTIC_FREE_GIB", floor);
+        // Everything that the engine allocates around now and touches later.
+        if (footprint)
+            options.planned = footprint + estimate(plan.hot) + cc.slot_cost() * capacity +
+                              (m->stream->slot_exceptions() ? 0 : m->stream->exceptions().bytes());
+        const char *stats = getenv("STBL_METAL_WAIT_STATS");
+        options.print = stats && !strcmp(stats, "1");
+#ifdef STBL_DECODE_FIXTURE
+        if (script) elastic_script(script, options);
+#endif
+        m->elastic = std::make_unique<stbl::metal::engine::ElasticSlots>(*m->stream, std::move(options));
+        m->stream->set_safe_point([m](std::vector<uint32_t> &dropped) { m->elastic->settle(dropped); });
+        fprintf(stderr, "stbl: elastic expert cache, %u to %u slots in steps of %u\n", cc.capacity, cc.most, cc.segment);
+    } else if (elastic_slots()) {
+        fprintf(stderr, "stbl: STBL_METAL_ELASTIC_SLOTS has no effect, the cache keeps its %u slots (%s)\n", capacity,
+                expert_slots > 0 ? "a fixed number" : "the limits or the number of experts leave no room for more");
+    }
     if (capacity == all) {
         LoadAllReport loaded;
         if (!m->stream->load_all(-1, loaded, why)) throw std::runtime_error("loading every expert: " + why);
@@ -590,14 +673,16 @@ uint64_t check_headroom(stbl_model *m, uint64_t requested, uint32_t length) {
     uint64_t need = 0;
     if (requested) {
         const auto &d = *m->decoder;
-        const auto &cc = m->stream->cache().config();
+        const auto cc = m->stream->cache().config_now();
         const bool by_default = d.config().layer_prefill;
         const uint64_t span = layer_prefill_max_bytes(d.shape(), m->stream->config().shape, length, d.config().balance_prefill, by_default);
         need = std::min(requested, span + layer_prefill_retention_bytes(cc, d.shape().top_k, span, by_default));
     }
     uint64_t room = 0;
     try {
-        room = mem.room(available_memory(m->fixture), physical_footprint(), mem.staged);
+        // The plan knows nothing of slots that came later.
+        const uint64_t footprint = physical_footprint(), extra = m->elastic ? m->stream->segment_bytes() : 0;
+        room = mem.room(available_memory(m->fixture), footprint - std::min(footprint, extra), mem.staged);
     } catch (const std::runtime_error &) {
         if (!mem.warned) fprintf(stderr, "stbl: automatic KV, VM sample unavailable, using chunked prefill\n");
         mem.warned = true;
@@ -636,6 +721,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; ++j) {
         if (tokens[j] < 0 || tokens[j] >= m->vocab) throw std::runtime_error("token out of range");
     }
+    std::unique_lock<std::mutex> busy;
+    std::vector<uint32_t> dropped;
+    if (m->elastic) busy = m->elastic->enter(), m->stream->safe_point(dropped);
     const auto limit = feed == Feed::Prefill && n > int(kForwardWidth) && !m->dump && !m->dump_routes
                            ? std::min(m->prefill_limit, layer_prefill_budget(m->decoder->config().layer_prefill)) : 0;
     const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
@@ -681,6 +769,7 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     for (int j = 0; j < n; j += kForwardWidth) {
         DecodeTokenReport report;
         std::string why;
+        if (m->elastic && j) m->stream->safe_point(dropped);
         const int count = std::min<int>(kForwardWidth, n - j);
         int64_t input[kForwardWidth];
         int32_t chosen[kForwardWidth];
@@ -763,6 +852,8 @@ int predict(stbl_model *m, int token, int *ids, float *conf, const VerifyPrice *
             throw std::runtime_error("draft requires a prefix, token and output buffers");
         if (price && (!std::isfinite(price->fixed) || !std::isfinite(price->slope) || !std::isfinite(price->draft)))
             throw std::runtime_error("invalid verify price");
+        std::unique_lock<std::mutex> busy;
+        if (m->elastic) busy = m->elastic->enter();
         prepare_kv(m, 0, false, 0);
         end_block(m);
         // A zero-draft decision or a failed projection can leave the hint
@@ -820,7 +911,7 @@ stbl_model *stbl_metal_open_with_limits(const char *path, int ctx, int expert_sl
 int stbl_metal_cache_budget(const stbl_model *m, uint64_t *out, size_t n) {
     if (!m || !m->stream) return 0;
     const auto &b = m->budget;
-    const auto &cc = m->stream->cache().config();
+    const auto cc = m->stream->cache().config_now();
     const uint64_t values[] = {b.available, b.pending, b.headroom, b.host_reserve, cc.slot_cost(),
                                cc.capacity, cc.minimum_slots(), b.cache_max};
     constexpr size_t count = sizeof values / sizeof values[0];
@@ -893,14 +984,25 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
 int stbl_metal_prefill_stats(const stbl_model *m, uint64_t *out, int n) {
     if (!m || !m->stream) return 0;
     const uint64_t values[] = {m->prefill_spans, m->span_capacity, m->span_bytes,
-                               m->stream->config().capacity, m->stream->parallel_crc()};
+                               m->stream->cache().capacity(), m->stream->parallel_crc()};
     constexpr int count = sizeof values / sizeof values[0];
     if (out && n > 0) std::copy_n(values, std::min(n, count), out);
     return count;
 }
 
 uint32_t stbl_metal_decode_protection_limit(const stbl_model *m) {
-    return m ? m->protection_limit : 0;
+    return m && m->protection_limit ? m->stream->cache().protection() : 0;
+}
+
+// An elastic cache: slots at open, now and at most, segments added and returned, experts dropped with them,
+// segments that got no memory, and the nanoseconds all this took between forwards. 0 if the slots are fixed.
+int stbl_metal_elastic_slots(const stbl_model *m, uint64_t *out, int n) {
+    if (!m || !m->elastic) return 0;
+    const auto s = m->elastic->stats();
+    const uint64_t values[] = {s.opened, s.now, s.most, s.added, s.removed, s.dropped, s.refused, static_cast<uint64_t>(s.settle_ms * 1e6)};
+    constexpr int count = sizeof values / sizeof values[0];
+    if (out && n > 0) std::copy_n(values, std::min(n, count), out);
+    return count;
 }
 
 // A slot's bytes without its exceptions, then the list of all experts' exceptions if there is one.

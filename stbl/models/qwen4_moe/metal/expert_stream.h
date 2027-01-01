@@ -18,6 +18,9 @@
 // Either way a zeroed guard follows them, which the dispatcher requires of every view of a block
 // bound by its records (f11_k_records_overrun_bytes, types.h).
 //
+// With ExpertStreamConfig::most the cache can gain slots while it runs and give them back, in segments
+// with buffers of their own. Who decides and when is not the stream's business (metal/engine/elastic_slots.h).
+//
 // One layer:
 //   cache().acquire(keys, n, lease, error)       the layer's routes, in rank order
 //   cache().wait(lease, timeout_ms, error)       until every slot is ready
@@ -31,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "metal/cache/cache_budget.h"
@@ -115,8 +119,13 @@ private:
     uint64_t side_bytes_ = 0;
 };
 
-// Binds the blocks of streamed slots in one cache buffer. Called from the cache's reader threads,
-// for several slots at once; the dispatcher serializes its own tables.
+// The memory of some slots: their blocks, and their exceptions unless one list holds all.
+struct SlotMemory {
+    stbl::metal::compute::DeviceBuffer slots, exceptions;
+};
+
+// Binds the blocks of streamed slots in the cache buffer and in those of the segments. Called from the cache's
+// reader threads, for several slots at once; the dispatcher serializes its own tables.
 class MetalSlotBinder final : public stbl::metal::cache::SlotBinder {
 public:
     // The dispatcher, the buffer and the catalog must outlive the binder.
@@ -124,6 +133,11 @@ public:
                     stbl::metal::compute::DeviceBuffer &slots,
                     const StoreSlotCatalog &catalog,
                     stbl::metal::compute::F11KBlockCheck check);
+    // From now on a slot that `config` counts to a segment lies in (*segments)[i].slots.
+    void use_segments(std::vector<SlotMemory> *segments, const stbl::metal::cache::CacheConfig &config) {
+        segments_ = segments;
+        config_ = config;
+    }
 
     // Refuses a block the catalog does not describe at that place (key, block number, size, offset
     // inside its slot), then binds it with the configured check.
@@ -134,6 +148,8 @@ private:
     stbl::metal::compute::DeviceBuffer &slots_;
     const StoreSlotCatalog &catalog_;
     stbl::metal::compute::F11KBlockCheck check_;
+    std::vector<SlotMemory> *segments_ = nullptr;
+    stbl::metal::cache::CacheConfig config_;
 };
 
 // Whether a reader runs the parts of a load one after the other or at once (macOS only): the read of
@@ -149,6 +165,11 @@ enum class ExceptionPlace : uint8_t { kAuto, kList, kSlots };
 struct ExpertStreamConfig {
     RoutedShape shape = kQwen4RoutedShape;
     uint32_t capacity = 0;        // enough for pinned unions and the prefetch round
+    // Slots the cache may grow to, `segment` at a time. 0, or what the store, the limit in bytes (0: none) or
+    // the opening capacity leave no room for: it keeps the slots it opens with.
+    uint32_t most = 0;
+    uint64_t most_bytes = 0;
+    uint32_t segment = 64;
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // 0 turns prefetch off
     bool prefetch_after_prompt = false;
@@ -205,6 +226,7 @@ public:
     const ExpertStreamConfig &config() const { return config_; }
     // What config().slot_crc came to on this device.
     bool parallel_crc() const { return parallel_crc_; }
+    // The slots the stream opened with. Those of a segment are only reached through ready_slot().
     const stbl::metal::compute::DeviceBuffer &slots() const { return slots_; }
     // Whether each slot has its own exceptions. Slot s then has catalog().side_bytes() bytes of
     // exceptions() from s times that on. Otherwise the buffer holds the enabled exception prefix,
@@ -226,6 +248,24 @@ public:
                      std::string &error,
                      bool at_acquire = false) const;
 
+    const stbl::metal::compute::Dispatcher &dispatcher() const { return *dispatcher_; }
+    // Whether slots may come and go, and the bytes of all that are there beyond config().capacity.
+    bool elastic() const { return cache_->config().segments() != 0; }
+    uint64_t segment_bytes() const;
+    // The memory of a segment: the part of growing that takes time. From any thread, and it changes nothing
+    // that the decoder uses.
+    bool allocate_segment(uint32_t index, SlotMemory &out, std::string &error) const;
+    // Adds and gives up slots as ExpertCache does. Only the thread that runs the decoder may call them, or
+    // another one while no call of the decoder runs. remove_segment() hands out memory that neither the cache
+    // nor a batch uses any more, and returns the segment's number, or kNoSlot if none can go now.
+    bool add_segment(uint32_t index, SlotMemory &&memory, std::string &error);
+    uint32_t remove_segment(SlotMemory &memory, std::vector<uint32_t> &dropped);
+    // The decoder's owner sets this to change the slots between forwards. Layer-wise prefill calls it before each
+    // layer, when it holds no lease. Experts that lost their slots are appended.
+    using SafePoint = std::function<void(std::vector<uint32_t> &dropped)>;
+    void set_safe_point(SafePoint call) { safe_point_ = std::move(call); }
+    void safe_point(std::vector<uint32_t> &dropped) { if (safe_point_) safe_point_(dropped); }
+
     // Loads every expert of the catalog, top_k of a layer at a time, and returns once all are ready.
     // With a cache that holds them all nothing is evicted afterwards, so no later lookup misses.
     // Refuses a capacity below the catalog's expert count. Fails on the first load that fails or takes
@@ -235,7 +275,12 @@ public:
 
 private:
     ExpertStream() = default;
+    // The buffers of a slot and its number in them.
+    struct Place { const stbl::metal::compute::DeviceBuffer *slots, *exceptions; uint32_t at; };
+    Place place(uint32_t slot) const;
 
+    const stbl::metal::compute::Dispatcher *dispatcher_ = nullptr;
+    SafePoint safe_point_;
     ExpertStreamConfig config_;
     bool parallel_crc_ = false;
     bool slot_exceptions_ = false;
@@ -243,6 +288,7 @@ private:
     stbl::metal::weights::VerifyReport sample_report_;
     stbl::metal::compute::DeviceBuffer slots_;
     stbl::metal::compute::DeviceBuffer exceptions_;
+    std::vector<SlotMemory> segments_;  // never resized once the readers run
     stbl::metal::cache::PosixFiles files_;
     std::unique_ptr<MetalSlotBinder> binder_;
     // Last, so it is destroyed first: its reader threads use everything above.

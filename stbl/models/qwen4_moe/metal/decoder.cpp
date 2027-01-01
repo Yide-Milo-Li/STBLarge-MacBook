@@ -1049,6 +1049,8 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
             e->overtaken += idle_us < 0.0;
             e->idle_us += std::max(idle_us, 0.0);
         }
+        // A finished batch still holds its buffers, those of slots that the cache gives back included.
+        if (stream_.elastic()) early_ = {};
     }
     submitted_ = false;
     if (reads_slots) lease_read_ = true;

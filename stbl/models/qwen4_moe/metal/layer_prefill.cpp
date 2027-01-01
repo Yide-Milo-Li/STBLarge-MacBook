@@ -129,8 +129,16 @@ private:
     std::vector<RouteSelection> routes;
     std::vector<reference::PrefillSlot> residents;
     std::vector<PrefillJob> jobs;
+    std::vector<uint32_t> lost;
     std::string why;
 
+    // Between two layers no expert is leased, so the cache may gain slots or give some up.
+    void safe_point() {
+        if (!d.stream_.elastic()) return;
+        lost.clear();
+        d.stream_.safe_point(lost);
+        if (retention) retention->dropped(lost);
+    }
     uint8_t *work(uint64_t at) { return static_cast<uint8_t *>(d.work_.contents()) + at; }
     uint8_t *data(uint64_t at) { return static_cast<uint8_t *>(span.contents()) + at; }
     bool reserve(uint32_t count, uint64_t budget);
@@ -159,7 +167,7 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     // Even a single span can change which experts survive into decode.
     if (retention_enabled(d.config_.layer_prefill) && !d.position_ && !d.pending_ &&
         !d.config_.prefetch_on_fill && (!d.mtp_ || !d.mtp_->hints_enabled())) {
-        const auto &cfg = cache_.config();
+        const auto cfg = cache_.config_now();
         const auto target = PrefillRetention::target_slots(cfg, s.top_k, lease_width(), pipeline);
         const auto extra = PrefillRetention::bytes(cfg);
         if (target && extra < budget) {
@@ -618,6 +626,7 @@ bool LayerPrefill::run(const int *tokens, uint32_t count, uint64_t budget, int &
             routes.resize(n);
             d.history_.insert(d.history_.end(), tokens, tokens + n);
             for (layer = 0; layer < d.layers_; ++layer) {
+                safe_point();
                 for (uint32_t first = 0; first < n; first += kForwardWidth) {
                     d.position_ = base + first;
                     d.columns_ = std::min(kForwardWidth, n - first);

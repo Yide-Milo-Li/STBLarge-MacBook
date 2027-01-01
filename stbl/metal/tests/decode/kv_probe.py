@@ -166,6 +166,17 @@ def read_protection(lib, model, policy, field):
         policy[field] = protection(model)
 
 
+def elastic_slots(lib, model):
+    """What an elastic expert cache has done so far, or None if the slots are fixed."""
+    get = getattr(lib, "stbl_metal_elastic_slots", None)
+    if get is None:
+        return None
+    get.argtypes, get.restype = [ct.c_void_p, ct.c_void_p, ct.c_int], ct.c_int
+    fields = ("opened", "now", "most", "segments_added", "segments_returned", "experts_dropped", "segments_refused", "settle_ns")
+    values = (ct.c_uint64 * len(fields))()
+    return dict(zip(fields, values, strict=True)) if get(model, values, len(fields)) else None
+
+
 def cache_policy(lib, model, slots, limited, kv):
     """Capture the policy after prefill, before a restore or reset can clear it."""
     policy = {}
@@ -176,7 +187,11 @@ def cache_policy(lib, model, slots, limited, kv):
         budget.argtypes, budget.restype = [ct.c_void_p, ct.c_void_p, ct.c_size_t], ct.c_int
         words = (ct.c_uint64 * 8)()
         require(budget(model, words, len(words)) == len(words), "incomplete cache budget")
-        require(words[5] == slots and bool(words[0]) == limited, "unexpected cache sizing policy")
+        elastic = elastic_slots(lib, model)
+        # The comparisons below are about the slots at open.
+        slots = elastic["opened"] if elastic else slots
+        require((words[5] == slots or elastic and slots <= words[5] <= elastic["most"]) and bool(words[0]) == limited,
+                "unexpected cache sizing policy")
         if kv is not None:
             require(kv["selected_slots"] == slots, "KV policy disagrees with the active expert cache")
             if limited:
@@ -345,6 +360,7 @@ def probe(a, prompt):
         report["cache_policy"] = cache_policy(lib, m, report["prefill"]["slots"], limited, selected)
         report["kv_prefill"] = kv_words(lib, m)
         report["experts_prefill"] = experts(lib, m)
+        report["elastic_prefill"] = elastic_slots(lib, m)
         after_prefill = work_counters(lib, m)
         report["prefill_work"] = delta(opened, after_prefill)
         decode_vm = vm()
@@ -360,6 +376,7 @@ def probe(a, prompt):
         report["output_sha256"] = fingerprint(out)
         report["kv_end"] = kv_words(lib, m)
         report["experts_end"] = experts(lib, m)
+        report["elastic_end"] = elastic_slots(lib, m)
         read_protection(lib, m, report["cache_policy"], "protected_slots_end")
         kv = report["kv_end"]
         for stats, positions in ((report["kv_open"], 0), (report["kv_prefill"], len(prompt)), (kv, len(prompt) + a.tokens)):

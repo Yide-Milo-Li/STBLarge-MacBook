@@ -239,7 +239,7 @@ test-resident: $(BUILD)/decode_fixture converters
 	$(FIXTURE_RUN) --tokens 3 --no-host --check-every 3 --routes "$(BUILD)/fixture/routes"
 	set -e; for f in read_error short_read flip; do \
 	    $(FIXTURE_RUN) --tokens 3 --no-host --preload --fault $$f:0:2 --fault-routes "$(BUILD)/fixture/routes"; done
-API := stbl_api.cpp $(DECODER)
+API := stbl_api.cpp elastic_slots.cpp $(DECODER)
 .PHONY: test-attention-columns test-gdn-columns
 test-attention-columns: COLUMN_SOURCES := $(MODEL)/qsa_columns.cpp $(MODEL)/ple_columns.cpp
 test-gdn-columns: COLUMN_SOURCES := $(MODEL)/gdn_columns.cpp
@@ -351,4 +351,4 @@ include $(TEST)/elastic.mk
 # Every check of this directory that needs only a host compiler, Python and NumPy.
 .PHONY: test-host-all
 test-host-all: test-host test-reference test-prefill test-prefill-batch test-prefill-trace test-dense-host test-draft-entry test-draft-outcome \
-    test-server-entry test-server-http test-suite-entry test-kv-host
+    test-server-entry test-server-http test-suite-entry test-kv-host test-elastic-policy
