@@ -258,6 +258,20 @@ draft rule follows measured times. One of the two was in a group that other proc
 All runs of a text gave the same tokens, and the runs at 64K and of the first table had no compression, pageouts or swap activity. Waits for
 expert reads are the largest part again: 46% at 64K, 48% for code and 33% for prose.
 
+The finished commits with their defaults against the commit before them, in a later session with the same inputs:
+
+| Input | Slots, before and now | Before | Now | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 64K | 2,943 and 2,778 | 26.2 (3) | 42.0 (3) | +60% |
+| Code, 4K | 3,100 and 2,935 | 25.9 (2) | 31.2 (2) | +20% |
+| Prose, 4K | 3,100 and 2,935 | 25.8 (2) | 31.1 (2) | +21% |
+| Code, 4K, default slots | 4,096 and 3,927 | 30.7 (2) | 41.4 (2) | +35% |
+| Prose, 4K, 512 tokens without drafts | 3,100 and 3,100 | 20.6 (2) | 20.9 (3) | +1% |
+
+With the default slots the process has a footprint of 22.1 GiB before and now. A run that began with 22.7 GiB of free memory compressed
+some of it and is not in the table, those that began with 25 GiB or more did not. The five runs without drafts come from two groups that
+ended early when the Mac lost external power. The run that was cut short is left out.
+
 ### QSA over the selected groups
 
 A query attends to at most 512 groups of four positions. At 64K they can lie in 512 blocks of 128 positions, and the earlier kernels work on
