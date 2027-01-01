@@ -349,7 +349,29 @@ the footprint of the process rose from 22.00 to 22.07 GiB.
 
 The groups of the first session ran the code of `e07b8d89` with the switches set. The one with 32,000 tokens and the later ones with 4,096
 tokens of code ran `5c10da8e`, where the pipeline and retention are on without a switch. A group of code with 32,000 tokens did not finish.
-Not compared here are prompts through the HTTP server, more than 32,000 tokens, and more than 4,096 without drafts.
+Not compared here are more than 32,000 tokens, and more than 4,096 without drafts.
+
+### Short prompts
+
+Through the HTTP server with the default slots and drafts, at `7625a27c`. Four servers, layer-wise, chunks, chunks, layer-wise, each took
+the same nine messages and gave the same replies of up to 48 tokens. New tokens are those that are not in the saved conversation yet.
+
+| New tokens | Conversation | Chunks, s | Layer-wise, s | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 60 | New, with an empty expert cache | 2.08 | 2.52 | +21% |
+| 46 | New | 1.07 | 0.99 | -7% |
+| 95 | New | 2.20 | 1.46 | -33% |
+| 204 | New | 4.25 | 2.37 | -44% |
+| 408 | New | 7.80 | 3.85 | -51% |
+| 36 | Continued | 0.70 | 0.81 | +16% |
+| 59 | Continued | 1.16 | 1.32 | +13% |
+| 63 | Continued | 1.22 | 1.40 | +14% |
+| 122 | Continued | 2.57 | 2.18 | -15% |
+
+Layer-wise prefill loses 0.1 to 0.2 s on a message of up to about 60 tokens that continues a conversation, and 0.3 to 0.5 s on a first short
+message after the start. The replies to the continued messages also took up to 0.1 s longer. Two runs of a setting were within 0.02 s of each other,
+except layer-wise in the first row (2.62 and 2.42 s). These runs had no memory guard: macOS decompressed some memory and wrote four pages out,
+without swapping.
 
 ## Memory
 
