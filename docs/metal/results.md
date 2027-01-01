@@ -312,6 +312,45 @@ after the wait are shorter, so the [guesses](#guesses-in-decode) have less time 
 - **The neural accelerators of the GPU**: Metal's `matmul2d` took 179 µs for eight columns of an 8,192 x 2,048 BF16 matrix. The
   [tile kernel](#shared-weight-reads) takes 125 µs, which is 268 GB/s of weights, near the 307 GB/s of the memory.
 
+## Layer-wise prefill by default
+
+[Layer-wise prefill](prefill.md) with the pipeline and retention is the default on the 48 GiB M5 Pro. It replaced prefill in chunks of
+eight positions. Each run is a fresh process with resident KV that reads a prompt and generates 512 tokens, with drafts unless the row
+says otherwise. At equal memory the chunks have 15 more expert slots, which is the 64 MiB of a span. Rows show chunks → layer-wise as
+the means of two runs each, in mirrored order. The row of code with 4,096 tokens has the medians of six runs each, and the one with
+32,000 tokens has one run each.
+
+| Input, tokens | Prefill, s | Change | First 128, tok/s | Next 128, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Code, 512 | 10.4 → 5.7 | -45% | 30.3 → 30.0 | 32.3 → 32.4 |
+| Prose, 4,096 | 85.4 → 36.5 | -57% | 27.9 → 27.9 | 27.3 → 28.4 |
+| Code, 4,096 | 83.8 → 38.4 | -54% | 30.1 → 29.9 | 30.9 → 30.6 |
+| Prose, 4,096, no drafts | 78.1 → 36.3 | -54% | 21.2 → 21.0 | 21.5 → 21.4 |
+| Code, 4,096, no drafts | 78.5 → 37.8 | -52% | 17.6 → 17.6 | 18.2 → 18.2 |
+| Prose, 8,192 | 168.1 → 72.2 | -57% | 26.0 → 25.7 | 36.5 → 39.5 * |
+| Code, 8,192 | 171.6 → 74.9 | -56% | 36.3 → 36.4 | 47.6 → 47.0 |
+| Prose, 32,000 | 702.6 → 282.9 | -60% | 24.9 → 24.8 | 23.6 → 28.1 |
+| Prose, 3,072, then 1,024 appended | 85.3 → 38.3 | -55% | 28.0 → 26.0 | 28.4 → 28.7 |
+| Code, 4,032, then 64 appended | 84.6 → 39.7 | -53% | 28.5 → 31.0 * | 27.4 → 30.7 * |
+| Code, 4,096, default slots | 63.8 → 37.9 | -41% | 36.6 → 39.7 | 35.3 → 35.0 |
+
+All runs of a prompt gave the same tokens, and none had compression, pageouts or swap activity. With the default 3,927 slots on both sides
+the footprint of the process rose from 22.00 to 22.07 GiB.
+
+- **Appended text costs a little decode speed.** Retention only works for a prompt that starts at position zero. After the 1,024 appended
+  tokens the first 128 tokens took 0.35 s longer in both pairs. The appended tokens themselves took 10.7 s instead of 19.6 s.
+- **Some runs were slow for a while.** In nine of the 54 runs one or more windows were at least 9% slower than in the fastest run with the same
+  settings, five times with chunks and four times layer-wise. They read about as many experts and waited longer for them. The rows with a star
+  have such a run with chunks. In the groups of code with 4,096 tokens it hit the first 128 tokens of two layer-wise runs (19.3 and
+  20.8 tok/s) and of one with chunks (24.8), so the means there are 29.3 and 26.6 tok/s.
+- **The slow runs may come from the reads before them.** In chunks a prompt of 4,096 tokens of code reads 650 GB of experts, layer-wise 143 GB.
+  Four layer-wise runs in a row, without chunks between them, had no slow window: 29.9 to 30.0 tok/s in the first 128 tokens and 30.6 to 30.7 in
+  the next. That is one group, so it does not prove the cause.
+
+The groups of the first session ran the code of `e07b8d89` with the switches set. The one with 32,000 tokens and the later ones with 4,096
+tokens of code ran `5c10da8e`, where the pipeline and retention are on without a switch. A group of code with 32,000 tokens did not finish.
+Not compared here are prompts through the HTTP server, more than 32,000 tokens, and more than 4,096 without drafts.
+
 ## Memory
 
 Each run fills its context, one mode after the other. A run passes if macOS swaps nothing and compresses nothing after the first 60

@@ -129,10 +129,10 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 
 | Variable | Effect |
 | --- | --- |
-| `STBL_METAL_LAYER_PREFILL=1` | [Layer-wise prefill](prefill.md) |
+| `STBL_METAL_LAYER_PREFILL` * | [Layer-wise prefill](prefill.md). This switch and the next two are on for the 48 GiB M5 Pro |
 | `STBL_METAL_LAYER_PREFILL_BYTES=N` | Its extra memory in bytes, 64 MiB when unset |
-| `STBL_METAL_PREFILL_PIPELINE=1` | With it: reads the next experts while the GPU works |
-| `STBL_METAL_PREFILL_RETAIN=1` | With layer-wise prefill, keeps recently routed experts across spans and into decode |
+| `STBL_METAL_PREFILL_PIPELINE` * | With it: reads the next experts while the GPU works |
+| `STBL_METAL_PREFILL_RETAIN` * | With layer-wise prefill, keeps recently routed experts across spans and into decode |
 | `STBL_METAL_DECODE_SLRU` | [Segmented LRU](prefill.md#segmented-lru-in-decode): on by default in decode with MTP. Without MTP, `1` turns it on after a single retained prefill. Needs `STBL_METAL_PREFETCH_FILL` off |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
