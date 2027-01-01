@@ -86,10 +86,11 @@ The next layer's router runs once more, on the streams as they are after this la
 
 ## Ready experts first
 
-With `STBL_METAL_EARLY_EXPERTS=1` a layer that waits for reads does not leave the GPU idle. Right after `acquire`, the decoder commits
+A layer that waits for reads does not leave the GPU idle. Right after `acquire`, the decoder commits
 an early batch with the gate/up projections, the SwiGLU and the down projections of the experts that were `ready`, for every position
 that routes to them. The layer's next batch has the same for the other experts, then the weighted sums and the rest as usual. The
-draft layer does the same. It is off by default.
+draft layer does the same. This is on for the 48 GiB M5 Pro, and `STBL_METAL_EARLY_EXPERTS` turns it on (`1`) or off (`0`) elsewhere.
+[Measured](results.md#ready-experts-first) alone it gains 3% to 7%.
 
 Every rank writes its own part of the scratch, and the sums read the parts in the router's order. The split therefore does not show in
 any bit of the output, and no expert is computed twice.

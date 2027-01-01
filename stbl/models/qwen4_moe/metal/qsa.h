@@ -155,7 +155,7 @@ bool encode_parallel_qsa(const stbl::metal::compute::Dispatcher &d, stbl::metal:
                          const ModelShape &shape, const QsaView &view, const stbl::metal::compute::DeviceSpan &workspace,
                          stbl::metal::compute::ComputeError &err);
 
-// Loaded only with STBL_METAL_COMPACT_QSA=1. The index scores use it wherever it is loaded.
+// Loaded unless STBL_METAL_COMPACT_QSA is off. The index scores use it wherever it is loaded.
 inline constexpr char kCompactLibrary[] = "qwen4_compact";
 // A query's selected groups, its partial last group and two more that seven draft extensions can
 // open, rounded up to a multiple of 16 bytes.

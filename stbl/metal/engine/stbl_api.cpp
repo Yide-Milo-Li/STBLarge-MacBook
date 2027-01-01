@@ -22,7 +22,8 @@
 // predicted experts to occupy free cache slots. It can increase I/O.
 // STBL_METAL_PREFETCH_DECODE=1 reads the likely experts of the next layer after the prompt, also in
 // place of cached ones, and 0 does not. Unset, the device and the slots decide.
-// STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights. The output does not change.
+// STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights, and 0 does not. Unset, the device
+// decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
@@ -91,9 +92,9 @@ enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 
 // Decode reads up to six likely experts of the next layer ahead, by default only with room for many more.
 constexpr uint32_t kDecodeGuesses = 6, kGuessSlots = 1024;
 
-// The fewest jobs (an expert for one position) worth a submission of their own during expert reads. Not
-// tuned: on an M5 Pro a job takes about 14 us of the GPU in decode with drafts, and fewer than these save
-// less than encoding and committing them is likely to cost.
+// The fewest jobs (an expert for one position) worth a submission of their own during expert reads. On an
+// M5 Pro a job takes about 14 us of the GPU in decode with drafts, so fewer than these save less than
+// encoding and committing them is likely to cost. Other values have not been timed.
 constexpr uint32_t kMinEarlyJobs = 4;
 
 }  // namespace
@@ -260,7 +261,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
         throw std::runtime_error("STBL_METAL_PREFETCH_FILL must be 0 or 1");
     const bool prefetch_on_fill = fill && !strcmp(fill, "1");
     const bool drafts = draft_option("STBL_DSPARK", 0);
-    const bool draft_q4 = draft_option("STBL_METAL_DRAFT_Q4", 0) && drafts;
     // On by default with drafts, where the limit adapts to misses.
     m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", drafts) && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
@@ -292,7 +292,10 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                                 root + "/models/qwen4_moe/metal/kernels_qwen4.metal", drafts, err)) {
         throw std::runtime_error("the Metal kernels under " + root + ": " + err.format());
     }
-    if (draft_option("STBL_METAL_COMPACT_QSA", 0) &&
+    // Every default that was only measured on this device depends on it.
+    const bool stream_weights = m5_pro_48g(m->disp->device_caps());
+    const bool draft_q4 = draft_option("STBL_METAL_DRAFT_Q4", stream_weights) && drafts;
+    if (draft_option("STBL_METAL_COMPACT_QSA", stream_weights) &&
         !m->disp->load_library(kCompactLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_compact.metal", err))
         throw std::runtime_error("the compact QSA kernels: " + err.format());
     if (draft_q4 && !m->disp->load_library(kDraftLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_draft.metal", err))
@@ -309,7 +312,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     if (!weights::WeightStore::open(ckpt, weights::StorePaths{ckpt + ".f11", ckpt + ".f11res"}, spec, m->store, werr)) {
         throw std::runtime_error("the weight store of " + ckpt + ": " + werr.format());
     }
-    const bool stream_weights = m5_pro_48g(m->disp->device_caps());
     if (stream_weights && !m->store->use_uncached_reads(werr))
         throw std::runtime_error("the weight store: " + werr.format());
     if (fixture) {
@@ -366,7 +368,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
                        !prefetch_on_fill && stream_config.capacity < all;
     config.decode_guesses = guess ? kDecodeGuesses : 0;
     // The small model routes only four experts a position, so there the smallest batch will do.
-    config.early_jobs = draft_option("STBL_METAL_EARLY_EXPERTS", 0) ? (fixture ? 1 : kMinEarlyJobs) : 0;
+    config.early_jobs = draft_option("STBL_METAL_EARLY_EXPERTS", stream_weights) ? (fixture ? 1 : kMinEarlyJobs) : 0;
     stream_config.prefetch_round = prefetch_on_fill ? s.top_k : config.decode_guesses;
     stream_config.prefetch_after_prompt = guess;
     const bool warm = draft_option("STBL_METAL_KEEP_WARM", stream_weights);

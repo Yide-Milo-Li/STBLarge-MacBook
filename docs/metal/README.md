@@ -70,8 +70,8 @@ The experts share one buffer with 4,374,528 bytes per slot, and a second one wit
 
 | Machine | Context | Slots | Buffer |
 | --- | --- | ---: | ---: |
-| M5 Pro, 48 GiB | up to 16,384 positions | 4,096 | 17.9 GB |
-| M5 Pro, 48 GiB | above | 3,840 | 16.8 GB |
+| M5 Pro, 48 GiB | up to 16,384 positions | 4,096, with drafts 3,927 | 17.9 and 17.2 GB |
+| M5 Pro, 48 GiB | above | 3,840, with drafts 3,671 | 16.8 and 16.1 GB |
 | Others | any | 5,120 | 22.4 GB |
 
 Use `--reserve GIB` to leave more memory in the startup budget for other applications. For example,
@@ -94,7 +94,7 @@ context, and at about 10 GiB for one prompt at 16,384 or 32,768 positions. A sma
 With `--reserve 12`, one prompt had 3,551 slots at 16,384 positions and 3,432 at 32,768. When other applications
 already hold memory, the cache shrinks at a smaller reserve.
 
-`STBL_METAL_DRAFT_Q4=1` gives the draft layer [copies of weights in 4 bits](#drafts-in-4-bits). They take 739,049,536 bytes, which come
+On the 48 GiB M5 Pro the draft layer has [copies of weights in 4 bits](#drafts-in-4-bits). They take 739,049,536 bytes, which come
 out of the default slots (169 fewer) and count as a buffer still to allocate where memory limits apply. `--experts N` keeps N slots, and
 the copies come on top. Without drafts there are no copies.
 
@@ -138,19 +138,20 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_METAL_PREFETCH_DECODE` * | [Guesses in decode](expert-cache.md#guesses-in-decode): after the prompt, reads the likely experts of the next layer while the GPU works. On for the 48 GiB M5 Pro from 1,024 slots |
 | `STBL_METAL_KEEP_WARM` * | Tiny submissions [keep the GPU awake](results.md#a-gpu-that-stays-awake) while a layer waits for expert reads |
-| `STBL_METAL_COMPACT_QSA=1` | QSA works on the selected groups of four positions alone and selects them on the GPU at any length, in the main layers and the draft layer |
-| `STBL_METAL_EARLY_EXPERTS=1` | The GPU computes a layer's [ready experts](expert-cache.md#ready-experts-first) while the others are read |
+| `STBL_METAL_COMPACT_QSA` * | [QSA over the selected groups](results.md#qsa-over-the-selected-groups): works on the selected groups of four positions alone and selects them on the GPU at any length, in the main layers and the draft layer |
+| `STBL_METAL_EARLY_EXPERTS` * | The GPU computes a layer's [ready experts](expert-cache.md#ready-experts-first) while the others are read |
 | `STBL_DRAFT_RETRY=1` | Offers a draft again some rounds after the draft rule stopped drafting |
 | `STBL_METAL_BF16_TILES` * | [Shared weight reads](results.md#shared-weight-reads): each weight of a large BF16 matrix is read once for up to eight positions |
 | `STBL_METAL_F11_COLUMNS` * | Positions that route to the same expert share one dispatch |
 | `STBL_METAL_WAIT_STATS=1` | Prints where the time between submissions went when the engine closes, and with drafts how many were computed, offered and accepted and what one cost |
 | `STBL_METAL_F11_HEAD` * | Keeps the [output head](results.md#output-head-in-f11) in F11. Needs the one above |
-| `STBL_METAL_DRAFT_Q4=1` | Computes [drafts in 4 bits](#drafts-in-4-bits) |
+| `STBL_METAL_DRAFT_Q4` * | Computes [drafts in 4 bits](#drafts-in-4-bits). On for the 48 GiB M5 Pro |
 
 ### Drafts in 4 bits
 
 The main model verifies every draft with the exact weights. So a draft can use less precise ones without a change of the output: only
-the share of drafts that are right can change. With `STBL_METAL_DRAFT_Q4=1` the engine makes these copies when it opens:
+the share of drafts that are right can change. On the 48 GiB M5 Pro, or with `STBL_METAL_DRAFT_Q4=1`, the engine
+makes these copies when it opens, in less than a second:
 
 - The output head, 1,152 bytes a token instead of 2,832 in F11. Its logits only name eight candidates. The CPU scores those again with
   the exact rows, so the [draft rule](../../stbl/metal/engine/draft_rule.h) learns from exact margins.
@@ -158,13 +159,13 @@ the share of drafts that are right can change. With `STBL_METAL_DRAFT_Q4=1` the 
   if an expert cannot be read or has another CRC32C.
 
 After that a draft reads nothing but its embedding row from the drive. The GPU chooses the eight experts itself, so a draft is one batch.
-The first draft of a round needs a second one where the indexer selects key groups on the CPU. The [expert cache](expert-cache.md) holds
+The first draft of a round needs a second one where the indexer selects key groups on the CPU (`STBL_METAL_COMPACT_QSA=0`). The [expert cache](expert-cache.md) holds
 main experts only, and `stbl_draft_stats` counts no lookups.
 
 Every 32 neighbouring values of a row share one BF16 scale, an eighth of the largest of them, and keep 4 bits each
-([draft_weights.h](../../stbl/models/qwen4_moe/metal/draft_weights.h)). Saved sessions do not depend on the setting. It is off by
-default and was tested only with small models on a CPU stand-in for Metal. `STBL_METAL_WAIT_STATS=1` prints what a draft costs and how many
-were right.
+([draft_weights.h](../../stbl/models/qwen4_moe/metal/draft_weights.h)). Saved sessions do not depend on the setting. As many drafts
+were right as with the exact weights ([measured](results.md#drafts-in-4-bits)). `STBL_METAL_WAIT_STATS=1` prints what a draft costs and how
+many were right.
 
 ## What this engine does not have
 
