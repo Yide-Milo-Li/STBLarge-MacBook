@@ -54,7 +54,7 @@ class H(serve.Handler):
 httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
 httpd.daemon_threads = True
 port = httpd.server_address[1]
-threading.Thread(target=httpd.serve_forever, daemon=True).start()
+threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()  # (shutdown() waits for one poll)
 J = {"Content-Type": "application/json"}
 body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
 say("serve: a plain request passes the gate", ask(port, "POST", "/v1/chat/completions", body, J)[0] == 503)

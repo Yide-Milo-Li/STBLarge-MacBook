@@ -4,14 +4,17 @@ way the engine does (prefill, step_n with a leaf column, rollback_path, state sa
 function of the whole sequence: a position's logits are drawn from a hash of every token before it, so any token fed out of
 place changes what follows. The tokenizer is one id per character (the special tokens one id each).
 
-usage: test_serve.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja; default STBL_QWEN or testdata/Qwen3.8-Flash-Next)
+usage: test_serve.py [--only GROUP,...] [CHECKPOINT_DIR]   (config.json and chat_template.jinja; default STBL_QWEN or
+  testdata/Qwen3.8-Flash-Next; --list: the groups)
 Each check prints PASS / FAIL; a counter-example (the old code or a broken variant) must make its check fail ("caught").
 Exit status 0 only when every check passes and every counter-example is caught.
 """
 
 import argparse
 import contextlib
+import copy
 import ctypes
+import functools
 import json
 import os
 import re
@@ -64,6 +67,11 @@ class FakeTok:
         return None if t < BASE else chr(t - BASE).encode("utf-8", "surrogatepass")  # (a model's whole vocabulary: surrogates in it)
 
 
+@functools.lru_cache(1 << 15)  # (a draft's position and its verify forward ask for the same)
+def drawn(h, n):
+    return np.random.default_rng(h).normal(0.0, 2.0, n).astype(np.float32)
+
+
 class Model:
     """The stand-in model: logits of the next token after a context. Random mode: drawn from a hash of the whole context
     over printable ASCII and the end token. Script mode (script set): the script's next token (counted from the end of the
@@ -79,12 +87,18 @@ class Model:
         self.calls += 1
         h = zlib.crc32(np.asarray(ctx, np.int64).tobytes())
         z = np.full(VOCAB, -30.0, np.float32)
-        z[self.allowed] = np.random.default_rng(h).normal(0.0, 2.0, len(self.allowed)).astype(np.float32) + self.bias
+        z[self.allowed] = drawn(h, len(self.allowed)) + self.bias
         if self.script is not None:
             i = len(ctx) - self.base
             if 0 <= i < len(self.script):
                 z[self.script[i]] = 40.0
         return z
+
+
+def ranked(z):
+    """The tokens the model draws from, best first, the lower id first of equals (the rest, all at the lowest logit, left out)."""
+    i = np.flatnonzero(z > z.min())
+    return i[np.argsort(-z[i], kind="stable")]
 
 
 class FakeLib:
@@ -151,7 +165,8 @@ class FakeLib:
         if n < 1:
             return self._fail("bad position count")
         ids = [arr[k] for k in range(n)]
-        time.sleep(self.prefill_delay)
+        if self.prefill_delay:
+            time.sleep(self.prefill_delay)
         self.prefills.append(ids)
         self.seq += ids
         self.M.base = len(self.seq)
@@ -168,7 +183,7 @@ class FakeLib:
         ctx, out = self.seq + [token], []
         for j in range(nd):
             z = self.M.logits(ctx)
-            top = np.argsort(-z, kind="stable")
+            top = ranked(z)
             t = int(top[self.miss_rank] if (pos + j) % 4 == 3 else top[0])
             out.append(t)
             ctx = ctx + [t]
@@ -178,7 +193,7 @@ class FakeLib:
         self.leaf = None
         if self.leaf_every and nd >= 1 and self.rounds % self.leaf_every == 0:
             z = self.M.logits(self.seq + [token])
-            top = np.argsort(-z, kind="stable")
+            top = ranked(z)
             r = self.leaf_rank
             alt = int(top[r + 1]) if int(top[r]) == out[0] else int(top[r])
             self.leaf = (pos, 1, alt, nd + 1)  # p0, depth, token, column
@@ -194,7 +209,8 @@ class FakeLib:
         if self.batch or n > 8 or n < 1:
             return self._fail("step_n: bad batch")
         toks, p0 = [arr[k] for k in range(n)], len(self.seq)
-        time.sleep(self.step_delay)
+        if self.step_delay:  # (a sleep of 0 s takes longer than the forward)
+            time.sleep(self.step_delay)
         leaf = self.leaf if self.leaf and self.leaf[0] == p0 and self.leaf[3] == n - 1 else None
         rows = []
         for j in range(n):
@@ -301,7 +317,7 @@ class FakeLib:
         if b[:8] != b"FAKESES1":
             return self._fail("state of another model or format")
         k = int.from_bytes(b[8:16], "little")
-        self.seq, self.batch, self.leaf = list(np.frombuffer(b[16:16 + 4 * k], np.int32).astype(int)), None, None
+        self.seq, self.batch, self.leaf = np.frombuffer(b[16:16 + 4 * k], np.int32).tolist(), None, None
         return 0
 
     def stbl_cache_keys(self, m, k, n):
@@ -701,7 +717,7 @@ def check_sampling(ckpt):
 
     def fit(T, k, p, L, n):
         """Chi-square of the first L sampled tokens against the model's distribution, token by token (the target's joint)."""
-        ee = make_engine(ckpt)
+        ee = make_engine(ckpt, budget_gib=2 ** -16)  # (room for some of the n conversations: each request looks through all that are kept)
         ee.fake.leaf_every = 2
         P = FakeTok().encode(ee.enc(m, "chat"))
         joint = {(): 1.0}
@@ -786,7 +802,7 @@ def check_sample_gpu(ckpt):
     say("sample_gpu.host_cases", calls == [0, 0, 0, 0, 0], f"logprobs, json_object, draft_accept_ratio, top_p alone, top_k 200: stbl_sample_gpu calls {calls}")
 
     def fit(T, k, p, L, n):
-        ee = make_engine(ckpt, sgpu=True)
+        ee = make_engine(ckpt, sgpu=True, budget_gib=2 ** -16)  # (as check_sampling's)
         ee.fake.leaf_every = 2
         P = FakeTok().encode(ee.enc(m, "chat"))
         joint = {(): 1.0}
@@ -1268,30 +1284,46 @@ class Http:
         import threading
         import serve
         serve.Handler.eng = eng
-        self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        self.ended = ended = {}
+
+        class Handler(serve.Handler):
+            def finish(self):
+                try:
+                    super().finish()
+                finally:
+                    if (n := getattr(self, "headers", None) and self.headers.get("X-Request")) in ended:
+                        ended[n].set()
+        self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()  # (close() waits for one poll)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
-    def post(self, path, body, raw=False, headers=None):
+    def ask(self, path, body=None, headers=None, method=None):
+        """(code, the reply's text), once the server is through with the request. It lets go of the engine after the reply's last byte: a
+        stream asked for before that has to wait, so it starts with a keep-alive line, and with a 200 even if it is then refused."""
+        import threading
         import urllib.error
         import urllib.request
-        req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json", **(headers or {})})
+        n, done = os.urandom(8).hex(), threading.Event()
+        self.ended[n] = done
+        req = urllib.request.Request(self.url + path, body, {**(headers or {}), "X-Request": n}, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                t = r.read().decode()
-                return r.status, (t if raw else json.loads(t))
+            r = urllib.request.urlopen(req, timeout=60)
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read().decode())
+            r = e
+        with r:
+            code, text = r.status, r.read().decode()
+        done.wait(10)
+        del self.ended[n]
+        return code, text
+
+    def post(self, path, body, raw=False, headers=None):
+        c, t = self.ask(path, json.dumps(body).encode(), {"Content-Type": "application/json", **(headers or {})})
+        return c, (t if raw and c < 300 else json.loads(t))
 
     def get(self, path, method="GET"):
-        import urllib.error
-        import urllib.request
-        try:
-            with urllib.request.urlopen(urllib.request.Request(self.url + path, method=method), timeout=60) as r:
-                return r.status, json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read().decode())
+        c, t = self.ask(path, method=method)
+        return c, json.loads(t)
 
     def delete(self, path):
         return self.get(path, "DELETE")
@@ -3195,8 +3227,8 @@ def on_each_format(checks, ckpt):
             sys.modules["encoding"] = encoding
 
 
-def check_reasoning(ckpt):
-    on_each_format(reasoning_checks, ckpt)
+def check_reasoning(ckpt, part):
+    on_each_format(lambda engs: reasoning_checks(engs, part), ckpt)
 
 
 def format_engines(ckpt):
@@ -3222,7 +3254,7 @@ def format_engines(ckpt):
     return engs
 
 
-def reasoning_checks(engs):
+def reasoning_checks(engs, part):
     """A tool call, a tag, an end token or the start of one written in the reasoning is the reasoning's text: the reply and its stream have
     the whole reasoning, the answer and the calls after it, on each model's format and on the three APIs; the tokens do not change."""
     import serve
@@ -3235,10 +3267,11 @@ def reasoning_checks(engs):
         return rows
     n = {t: len(x) for t, x in differ(quoting_cases).items()}
     each = lambda: differ(lambda e: quoting_differ(e, quoting_cases(e)) + quoting_differ(e, quoting_cases(e), (3, 7, 2)))  # noqa: E731
-    rows = each()
-    say("reasoning.each_format", not any(rows.values()), f"{n} replies; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
-    rows = differ(lambda e: quoting_random(e, 300, 11))
-    say("reasoning.random", not any(rows.values()), f"300 replies each; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
+    if part == "replies":
+        rows = each()
+        say("reasoning.each_format", not any(rows.values()), f"{n} replies; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
+        rows = differ(lambda e: quoting_random(e, 300, 11))
+        say("reasoning.random", not any(rows.values()), f"300 replies each; differ: {[(t, len(x), x[0]) for t, x in rows.items() if x][:2]}")
     four = [t for t in engs if t not in ("inkling2", "glm5_next")]
 
     def apis():
@@ -3270,8 +3303,10 @@ def reasoning_checks(engs):
                     script(e, None)
                     h.close()
         return bad, n
-    bad, n = apis()
-    say("reasoning.three_apis", not bad, f"{n} replies, {len(four)} formats; differ: {len(bad)} {bad[:2]}")
+    if part == "replies":
+        bad, n = apis()
+        say("reasoning.three_apis", not bad, f"{n} replies, {len(four)} formats; differ: {len(bad)} {bad[:2]}")
+        return
     # counter-examples: calls looked for in the reasoning, the reasoning ended by a tag or an end token, a reply refused for its reasoning
     real = serve.sections
 
@@ -3284,11 +3319,13 @@ def reasoning_checks(engs):
     def ended_by(E, text, how, *a, **k):
         r, over, parts = real(E, text, how, *a, **k)
         return r[:min((k for x in (*E.tool_stops, E.eos_token) if (k := r.find(x)) >= 0), default=None)], over, parts
-    for name, fn, hit in (("calls_in_the_reasoning", looked_for, set(engs) - {"inkling2"}), ("ended_by_a_tag", ended_by, set(engs))):
+    for name, fn, hit in (x for x in (("calls_in_the_reasoning", looked_for, set(engs) - {"inkling2"}), ("ended_by_a_tag", ended_by, set(engs))) if x[0] == part):
         with put(serve, sections=fn):
             rows = each()
             more = {x[2] for x in apis()[0]}
             caught(f"reasoning.{name}", {t for t, x in rows.items() if x} == hit and more >= {"chat", "responses"}, f"{({t: len(x) for t, x in rows.items()})}; APIs {sorted(more)}")
+    if part == "calls_in_the_reasoning":
+        return
     with put(serve.Engine, parse=refused_whole(serve.Engine.parse)):
         rows = each()
         caught("reasoning.refused_whole", [t for t, x in rows.items() if x] == ["deepseek_v41"], f"{({t: len(x) for t, x in rows.items()})}")
@@ -3348,14 +3385,21 @@ ROME, OSLO, NOW = ("get_weather", {"city": "Rome", "days": 3}), ("get_weather", 
 CALL_ENDS = {"qwen4_exp": "</function>", "qwen4_moe": "</function>", "hy_v4_flash": "</tool_call:opensource>", "deepseek_v41": "</|DSML|invoke>", "inkling2": "<|end_message|>"}
 
 
-def played(e, out, think, on=True, req=(), steps=(1,)):
-    """(what stopped it, the tokens kept, the message and the stream as (reasoning, content, calls)) of an output, as a request gives it."""
+def played(e, out, think, on=True, req=(), steps=(1,), been=None):
+    """(what stopped it, the tokens kept, the message and the stream as (reasoning, content, calls)) of an output, as a request gives it.
+    been: a dict that the cuts of one output share, so that a cut's stream goes on from where the one before it was (without a stop string)."""
     import serve
     req, mode = dict(req), "thinking" if think else "chat"
     after = e.stops_after(req, mode)
     s, s2 = (serve.Stopper.of(req, e.tok, after) for _ in range(2))
     sm, k, j, ds = serve.Streamer(e, mode, TOOLS, on, s2, edges=True), 0, 0, []
+    share = been is not None and not s
+    if share and steps in been and been[steps][0] == out[:len(been[steps][0])] != out:
+        read, sm, ds, j = been[steps]
+        k = len(read)
     while k < len(out) and not (s and s.hit is not None) and not (k and out[k - 1] in e.eos_ids):
+        if share:
+            been[steps] = out[:k], copy.deepcopy(sm, {id(e): e}), ds[:], j
         new = out[k:k + steps[j % len(steps)]]
         new = new[:next((i + 1 for i, t in enumerate(new) if t in e.eos_ids), len(new))]
         k, j = k + ((s.cut(out[:k], new) if s else None) or len(new)), j + 1
@@ -3385,8 +3429,9 @@ def calls_cut(e):
             opens = start + w.index("{") if t == "inkling2" else start  # (Inkling's: a stop string counts from the call's arguments on)
             begin = text.rindex(content, 0, start) if content else opens
             stops = [next((text[k:q] for q in range(k + 1, len(text) + 1) if text.find(text[k:q], begin) == k), None) for k in range(opens, len(text))]
+            been = {}
             for req, out in [((), ids[:k]) for k in range(1, len(ids) + 1)] + [({"stop": [z]}, ids + [e.eos]) for z in stops if z and not z.startswith("\n")]:
-                hit, kept, m, s = played(e, out, think, True, req)
+                hit, kept, m, s = played(e, out, think, True, req, been=been)
                 n += 1
                 seen = text[:text.index(hit, begin)] if hit else e.tok.decode(out[:kept])
                 whole = calls[:seen[start:].count(CALL_ENDS[t])]
@@ -3466,8 +3511,9 @@ def calls_quoted(e):
         calls = [ROME, ("write_file", {"path": "a.md", "text": value}), OSLO]
         text, ids = answer_text(e, "Look.", calls), e.tok.encode(answer_text(e, "Look.", calls))
         stops = [next((text[k:q] for q in range(k + 1, len(text) + 1) if text.find(text[k:q]) == k), None) for k in range(5, len(text), 4)]
+        been = {}
         for req, out in [((), ids + [e.eos])] + [((), ids[:k]) for k in range(1, len(ids) + 1)] + [((), ids[:k] + [e.eos]) for k in range(1, len(ids), 5)] + [({"stop": [z]}, ids + [e.eos]) for z in stops if z and not z.startswith("\n")]:
-            _, _, m, s = played(e, out, False, True, req, (1,) if len(out) % 2 else (3, 2))
+            _, _, m, s = played(e, out, False, True, req, (1,) if len(out) % 2 else (3, 2), been)
             n += 1
             flat = lambda x: "".join(x.split())  # noqa: E731
             if m != s or any(c not in calls for c in m[2]) or len(m[2]) > len(calls) or not req and out == ids + [e.eos] and (
@@ -3476,11 +3522,11 @@ def calls_quoted(e):
     return bad, n
 
 
-def check_calls(ckpt):
-    on_each_format(calls_checks, ckpt)
+def check_calls(ckpt, part):
+    on_each_format(lambda engs: calls_checks(engs, part), ckpt)
 
 
-def calls_checks(engs):
+def calls_checks(engs, part):
     from unittest import mock
     import serve
     import tool_calls
@@ -3498,8 +3544,9 @@ def calls_checks(engs):
         bad, n = calls_cut(e)
         count[0] += n
         return bad
-    bad = differ(cut)
-    say("calls.cut_anywhere", not bad and count[0] > 5000, f"{count[0]} outputs, {len(FIVE)} formats; differ: {len(bad)} {bad[:1]}")
+    if part == "cut_anywhere":
+        bad = differ(cut)
+        say("calls.cut_anywhere", not bad and count[0] > 5000, f"{count[0]} outputs, {len(FIVE)} formats; differ: {len(bad)} {bad[:1]}")
     four = [t for t in FIVE if t != "inkling2"]
     count[0] = 0
 
@@ -3507,16 +3554,20 @@ def calls_checks(engs):
         bad, n = calls_quoted(e)
         count[0] += n
         return bad
-    bad = differ(quoted, four)
-    say("calls.markers_in_an_argument", not bad and count[0] > 3000, f"{count[0]} outputs, {len(four)} formats; differ: {len(bad)} {bad[:1]}")
-    # counter-examples: an argument ends at the first closing marker; Qwen4-35B-A3B's calls taken without a look at their arguments
-    first = lambda text, at, mark, deep=1: next((m.end() for m in mark.finditer(text, at) if not m[1]), None)  # noqa: E731
-    with put(tool_calls, closing=first, example=lambda *a: None):
+    if part == "markers":
         bad = differ(quoted, four)
-        caught("calls.argument_ended_by_an_example", {b[0] for b in bad} == set(four), f"{len(bad)} differ: {bad[:1]}")
-    with mock.patch.dict(type(engs["qwen4_moe"][0].E.tools).call_at.__globals__, VALUE_END=re.compile("")):
-        bad = differ(quoted, ["qwen4_moe"])
-        caught("calls.argument_not_finished", {b[1] for b in bad} >= {"an_end", "an_example"}, f"{len(bad)} differ: {bad[:1]}")
+        say("calls.markers_in_an_argument", not bad and count[0] > 3000, f"{count[0]} outputs, {len(four)} formats; differ: {len(bad)} {bad[:1]}")
+    if part == "markers_counter":
+        # counter-examples: an argument ends at the first closing marker; Qwen4-35B-A3B's calls taken without a look at their arguments
+        first = lambda text, at, mark, deep=1: next((m.end() for m in mark.finditer(text, at) if not m[1]), None)  # noqa: E731
+        with put(tool_calls, closing=first, example=lambda *a: None):
+            bad = differ(quoted, four)
+            caught("calls.argument_ended_by_an_example", {b[0] for b in bad} == set(four), f"{len(bad)} differ: {bad[:1]}")
+        with mock.patch.dict(type(engs["qwen4_moe"][0].E.tools).call_at.__globals__, VALUE_END=re.compile("")):
+            bad = differ(quoted, ["qwen4_moe"])
+            caught("calls.argument_not_finished", {b[1] for b in bad} >= {"an_end", "an_example"}, f"{len(bad)} differ: {bad[:1]}")
+    if part != "apis":
+        return
     bad = differ(calls_said)
     say("calls.mentioned", not bad, f"{len(calls_mentioned(engs['qwen4_exp'][0]))} answers each; differ: {len(bad)} {bad[:1]}")
     bad = differ(lambda e: calls_random(e, 1200, 5))
@@ -5303,11 +5354,17 @@ def check_pfchunk(ckpt):
         serve.Engine.chat, serve.Engine.turn = real_chat, real_turn
     caught("pfchunk.flag_left_by_the_last_chat", not all(pieced == stream for _, stream, _, pieced, _ in bad),
            "; ".join(f"{ep} {'stream' if st else 'not'}: {'pieces' if pc else 'one call'}" for ep, st, _, pc, _ in bad))
-    f = engine(0.05)
-    f.fake.prefill_delay = 0.02  # each call 20 ms: the rate the first piece measures sizes the next for about 50 ms
-    f.chat(req(msgs1), "s", None, True, lambda: True)
+    f, now = engine(0.05), [float(int(time.time()))]  # on a clock of its own each call takes 1/64 s: the first piece's rate sizes the next for 50 ms
+    real_prefill = f.lib.stbl_prefill
+
+    def prefill(*a):
+        now[0] += 1 / 64
+        return real_prefill(*a)
+    f.lib.stbl_prefill = prefill
+    with put(serve, time=types.SimpleNamespace(**{**vars(time), "time": lambda: now[0]})):
+        f.chat(req(msgs1), "s", None, True, lambda: True)
     nf = [n for n, _ in f.rec]
-    say("pfchunk.piece_from_rate", len(nf) >= 3 and nf[0] == probe and nf[1] > probe and nf[1] % 8 == 0,
+    say("pfchunk.piece_from_rate", len(nf) >= 3 and nf[0] == probe and nf[1] == int(probe * 64 * 0.05) // 8 * 8,
         f"pieces {nf} (the rate after the first: {f.pf_rate and round(f.pf_rate)} tokens/s)")
     k = [0]
 
@@ -11002,7 +11059,8 @@ def suffix_checks(engs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
-    ap.add_argument("--only", help="comma-separated check groups (default: all)")
+    ap.add_argument("--only", help="comma-separated check groups (calls: every calls.*; default: all)")
+    ap.add_argument("--list", action="store_true", help="print the names of the groups")
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
     groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io, "hangup": check_hangup,
@@ -11026,9 +11084,16 @@ def main():
               "prefill_mode": check_prefill_mode, "no_fast_prefill": check_no_fast_prefill, "prefill_start": check_prefill_start,
               "sums": check_checksums, "run_spec": check_run_spec, "body": check_body, "bad_request": check_bad_request,
               "reasoning_name": check_reasoning_name, "lp_bytes": check_lp_bytes, "regex_names": check_regex_names, "server_tools": check_server_tools, "file_parts": check_file_parts, "switches": check_switches, "goes_on": check_goes_on, "json_goes_on": check_json_goes_on, "json_or_call": check_json_or_call, "echo": check_echo, "suffix": check_suffix, "dev_mode": check_dev_mode, "turn_gone": check_turn_gone, "many_connections": check_many_connections, "give_back": check_give_back, "time_parts": check_time_parts, "one_prefill": check_one_prefill}
+    parts = {"reasoning": ("replies", "calls_in_the_reasoning", "ended_by_a_tag"), "calls": ("cut_anywhere", "markers", "markers_counter", "apis")}  # a long group's, each run on its own
+    groups = {f"{name}.{p}" if p else name: functools.partial(fn, part=p) if p else fn for name, fn in groups.items() for p in parts.get(name, ("",))}
+    if a.list:
+        return print(*groups, sep="\n")
+    only = {n: [g for g in groups if f"{g}.".startswith(f"{n}.")] for n in a.only.split(",")} if a.only else {"": groups}
+    if unknown := [n for n, runs in only.items() if not runs]:
+        ap.error(f"--only: no group {', '.join(map(repr, unknown))} (--list names them)")
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
-            if not a.only or name in a.only.split(","):
+            if any(name in runs for runs in only.values()):
                 fn(a.ckpt)
     print(f"test_serve: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")
     sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
