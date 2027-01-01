@@ -221,6 +221,83 @@ thread 1% to 3% of one core. Alone, without guesses, they gained 6.0% for prose 
 
 All runs of a text gave the same tokens, and none had compression, pageouts or swap activity.
 
+## Attention, drafts and ready experts
+
+Three changes to decode, each with a switch: [QSA over the selected groups](#qsa-over-the-selected-groups),
+[drafts in 4 bits](#drafts-in-4-bits) and [ready experts first](#ready-experts-first). Before them the decode time of the 48 GiB M5 Pro, with the
+GPU time split by stage, was:
+
+| Share of decode | 64K | Code, 4K |
+| --- | ---: | ---: |
+| QSA, main and draft layers | 30% | 10% |
+| Waits for expert reads | 27% | 36% |
+| Routed experts | 13% | 14% |
+| Output head | 4% | 10% |
+| Other GPU work | 11% | 16% |
+| Between batches, outside the GPU time | 5% | 5% |
+| Work of the CPU | 10% | 9% |
+
+Each run is a fresh process with the inputs of [Guesses in decode](#speed-1), resident KV and equal memory: 2,943 slots at 64K and 3,100 at 4K,
+165 fewer with 4-bit drafts. All tok/s, means with the number of runs:
+
+| Input | Before | All three | Change |
+| --- | ---: | ---: | ---: |
+| 64K | 26.3 (5) | 42.9 (5), 41.4 to 43.9 | +63% |
+| Code, 4K | 25.5 (2) | 31.4 (2) | +23% |
+| Prose, 4K | 26.3 (2) | 31.2 (2) | +19% |
+
+| Alone | 64K | Prose, 4K | Code, 4K |
+| --- | ---: | ---: | ---: |
+| QSA over the selected groups | 36.4 (+38%) | 27.0 (+2%) | 26.4 (+2%) |
+| Ready experts first | 28.0 (+6%) | 28.2 (+7%) | 26.7 (+3%) |
+| Drafts in 4 bits | 26.6 (+1%) | 27.9 (+6%) | 27.9 (+7%) |
+
+The second table has two runs at 64K, one for prose and two for code. Two runs of code with the same settings differ by up to 8%, since the
+draft rule follows measured times. One of the two was in a group that other processes disturbed.
+
+All runs of a text gave the same tokens, and the runs at 64K and of the first table had no compression, pageouts or swap activity. Waits for
+expert reads are the largest part again: 46% at 64K, 48% for code and 33% for prose.
+
+### QSA over the selected groups
+
+A query attends to at most 512 groups of four positions. At 64K they can lie in 512 blocks of 128 positions, and the earlier kernels work on
+whole blocks. The draft layer used the serial kernel, which took 5.1 ms for a draft at 64K where the main layers took 0.8 ms for one
+position. The new kernels take a list of the selected groups, serve all positions of a forward at once and select on the GPU at any length,
+which saves a submission for each QSA layer above 32,768 positions. `make -C stbl/metal/engine bench-compact-qsa` compares them, GPU time
+in ms:
+
+| Selected groups | Positions of a forward | 4K, before | 4K, now | 64K, before | 64K, now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scattered | 1 | 0.19 | 0.26 | 1.59 | 0.39 |
+| Scattered | 4 | 0.65 | 0.39 | 6.16 | 0.52 |
+| Scattered | 8 | 1.27 | 0.63 | 12.34 | 0.77 |
+| The most recent | 1 | 0.19 | 0.26 | 0.17 | 0.33 |
+| The most recent | 4 | 0.61 | 0.39 | 0.66 | 0.45 |
+| The most recent | 8 | 1.17 | 0.64 | 1.31 | 0.71 |
+| Draft after the first | 1 | 1.07 | 0.25 | 8.15 | 0.28 |
+
+Real selections lie between the two: eight positions took 4.2 ms at 64K before. A single position is slower where the selection is dense, as
+in short contexts without drafts. The output of every case has the same bits. The workspace shrank from 51.9 to 2.0 MB.
+
+### Drafts in 4 bits
+
+A draft took 6.3 ms for code and 4.7 ms for prose at 4K. With [4-bit weights](README.md#drafts-in-4-bits) it takes 3.3 and 2.8 ms, and 2.3 and
+1.8 ms with the new QSA as well. As many of the offered drafts were right as before: 88% instead of 89% for code and 83% instead of 82% for
+prose. Making the copies takes 0.85 s at open.
+
+### Ready experts first
+
+83% to 86% of the experts of a layer are ready when its wait begins. They need 14 µs of GPU time for each position that uses one, 1.0 s in a
+64K run and 3.8 s for code, and [now run during the wait](expert-cache.md#ready-experts-first). The gain is smaller than that time. The batches
+after the wait are shorter, so the [guesses](#guesses-in-decode) have less time to read and each miss costs 5% to 12% more.
+
+### Not in the engine
+
+- **Drafts copied from the context**: where the newest tokens occurred before, the tokens that followed there were drafts without the MTP
+  layer. With the three changes above this gave 42.4 tok/s at 64K, 31.4 for code and 30.6 for prose, no better than without.
+- **The neural accelerators of the GPU**: Metal's `matmul2d` took 179 µs for eight columns of an 8,192 x 2,048 BF16 matrix. The
+  [tile kernel](#shared-weight-reads) takes 125 µs, which is 268 GB/s of weights, near the 307 GB/s of the memory.
+
 ## Memory
 
 Each run fills its context, one mode after the other. A run passes if macOS swaps nothing and compresses nothing after the first 60
