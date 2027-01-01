@@ -102,6 +102,8 @@ These need no GPU, no weights, and no download. Run them from the top of the rep
 python3 stbl/test_all.py
 ```
 
+It runs several at a time (`--jobs 1`: one after the other) and prints the output of those that fail, with the command that runs each of them again. The longest ones are split into groups: `--list` prints the groups of `test_serve.py`, `test_serve_conc.py` or `test_cli_run.py`, and `--only GROUP` runs one.
+
 Or run them individually:
 
 ```bash
