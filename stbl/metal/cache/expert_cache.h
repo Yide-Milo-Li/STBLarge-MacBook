@@ -13,7 +13,8 @@
 //   ... encode, commit and wait for the batch that reads the slots ...
 //   release(lease)  ends the pins; quarantine(lease) instead if the batch's completion is uncertain
 //   prefetch(keys)  between acquire and the next layer's acquire: reads the guesses for a later
-//                   layer whenever no lookup waits for a read, and holds them until that layer's acquire
+//                   layer whenever no lookup waits for a read, and holds them until that layer's acquire.
+//                   With guess_readers a read starts only if it ends in time, see expect_lookup
 //
 // The order of evictions: a layer's cached routes become most recently used, its misses take slots
 // in rank order, and so do the routes that a prefetch has read for it. A prefetch that its layer did not
@@ -38,6 +39,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -127,6 +129,7 @@ struct CacheConfig {
     uint32_t pinned_routes = 2;   // route sets that may be pinned at once
     uint32_t prefetch_round = 0;  // the most prefetch guesses outstanding at once; 0 turns prefetch off
     bool prefetch_after_prompt = false;  // no guess is outstanding while a prompt is read
+    uint32_t guess_readers = 0;  // the most guesses read at once, each only if it ends in time for the next lookup; 0: no such gate
     uint32_t readers = 8;         // reader threads, the read queue depth
     bool verify_crc = true;
     uint32_t mtp_layers = 0;      // zero keeps main-only caches and manifests unchanged
@@ -242,8 +245,13 @@ public:
     // kFreeOnly skips the whole hint without holding or evicting anything
     // unless count slots are free at admission. Invalid hints still fail.
     enum class Admission { kAllowEviction, kFreeOnly };
+    // chances[i] says how likely keys[i] is routed, for the gate of guess_readers. Without it a guess counts as unlikely.
     bool prefetch(const ExpertKey *keys, uint32_t count, std::string &error,
-                  Admission admission = Admission::kAllowEviction);
+                  Admission admission = Admission::kAllowEviction, const float *chances = nullptr);
+    // With guess_readers: when the next lookup is expected, which decides what guesses may still start. That is `at`, and
+    // not before `after` from any moment until the next call, for a caller that still waits for reads. Before the first
+    // call, and with time_point::max(), no lookup is near.
+    void expect_lookup(std::chrono::steady_clock::time_point at, std::chrono::microseconds after = {});
     // Settles every outstanding guess as not routed.
     void drop_prefetch();
 
@@ -252,7 +260,7 @@ public:
     bool pin(uint32_t slot, uint64_t generation, std::string &error);
     bool unpin(uint32_t slot, uint64_t generation, std::string &error);
 
-    // Blocks until no load is queued or running.
+    // Blocks until no load is queued or running. Opens the gate of guess_readers until the next expect_lookup().
     void drain();
 
     const CacheConfig &config() const;

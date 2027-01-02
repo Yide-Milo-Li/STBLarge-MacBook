@@ -91,8 +91,10 @@ struct Qwen4DecoderConfig {
     // An explicit RouteGuess takes precedence. Independent of full route capture.
     bool prefetch_on_fill = false;
     // In a forward after the prompt, read up to this many likely experts of the next layer while the device
-    // works. They may evict. 0 turns it off. Needs a stream with a prefetch round of at least as many.
+    // works. They may evict. 0 turns it off. Needs a stream with a prefetch round of at least as many. With the
+    // stream's guess_readers the guesses are also timed, and they learn what the guessed logits lack.
     uint32_t decode_guesses = 0;
+    double guess_least = 0.25;  // the lowest chance worth a guess
     // The draft layer scores with 4-bit weights (draft_weights.h). Needs the kernels of kDraftLibrary.
     bool draft_q4 = false;
     KvSettings kv;
@@ -453,6 +455,12 @@ private:
     void abandon_rows(uint64_t ticket);
     // Hints the likely experts of `layer`, from the logits the batch of the layer before left behind.
     bool prefetch_likely(uint32_t layer, uint32_t columns, DecodeTokenReport &report, std::string &why);
+    // How long the lookup of `layer` usually comes after the end of the wait before it, or for layer 0 after the start of
+    // the forward. Zero until one was noted.
+    std::chrono::microseconds usual_span(uint32_t columns, uint32_t layer) const;
+    void note_span(uint32_t columns, uint32_t layer, std::chrono::steady_clock::duration span);
+    // What the guesses learn from a layer that was looked up. submit() calls it while the device works.
+    void learn_later() noexcept;
     // Makes a failed decoder's buffers safe to write again. Its sequence stays unusable.
     bool recover(std::string &error);
 
@@ -511,6 +519,11 @@ private:
     RouteGuess guess_;
     std::unique_ptr<ExpertGuess> likely_;  // with decode_guesses
     std::vector<uint8_t> missing_;
+    struct Later {
+        uint32_t layer = UINT32_MAX, columns = 0;
+        const uint16_t *logits = nullptr;  // of the layer's router, in work_ until the next forward
+    } later_;
+    std::vector<float> spans_;  // in us, by width of the forward and layer. Row 0: the last one at any width
     WaitFault wait_fault_;
     DeviceFault device_fault_;
     ForwardProfile *forward_profile_ = nullptr;  // borrowed by the diagnostic driver only

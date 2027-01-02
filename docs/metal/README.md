@@ -142,6 +142,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_PREFILL_READS_AHEAD` * | With it: [reads a layer's experts](prefill.md#work-ahead) as soon as its first positions are routed |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_METAL_PREFETCH_DECODE` * | [Guesses in decode](expert-cache.md#guesses-in-decode): after the prompt, reads the likely experts of the next layer while the GPU works. On for the 48 GiB M5 Pro from 1,024 slots |
+| `STBL_METAL_GUESS_GATE=1` | With them: starts a guess only if its read ends [before the next lookup](expert-cache.md#guesses-in-decode), reads less likely experts, and learns for each expert what the guessed logits lack |
 | `STBL_METAL_KEEP_WARM` * | Tiny submissions [keep the GPU awake](results.md#a-gpu-that-stays-awake) while a layer waits for expert reads |
 | `STBL_METAL_COMPACT_QSA` * | [QSA over the selected groups](results.md#qsa-over-the-selected-groups): works on the selected groups of four positions alone and selects them on the GPU at any length, in the main layers and the draft layer |
 | `STBL_METAL_EARLY_EXPERTS` * | The GPU computes a layer's [ready experts](expert-cache.md#ready-experts-first) while the others are read |

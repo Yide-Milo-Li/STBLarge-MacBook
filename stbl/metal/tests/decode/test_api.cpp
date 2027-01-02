@@ -754,7 +754,7 @@ int main(int argc, char **argv) try {
         {"STBL_METAL_PREFILL_BATCH_SWIGLU", "yes"}, {"STBL_METAL_DECODE_SLRU", "bad"},
         {"STBL_METAL_PREFILL_DENSE_AHEAD", "true"}, {"STBL_METAL_PREFILL_WIDE", "16"},
         {"STBL_METAL_PREFILL_EXPERTS_AHEAD", "2"}, {"STBL_METAL_PREFILL_READS_AHEAD", "on"},
-        {"STBL_METAL_PREFETCH_DECODE", "x"}, {"STBL_METAL_KEEP_WARM", "2"},
+        {"STBL_METAL_PREFETCH_DECODE", "x"}, {"STBL_METAL_GUESS_GATE", "on"}, {"STBL_METAL_KEEP_WARM", "2"},
         {"STBL_METAL_COMPACT_QSA", "2"},
         {"STBL_METAL_DECODE_FADE", "on"},
         {"STBL_METAL_DRAFT_Q4", "2"}, {"STBL_METAL_EARLY_EXPERTS", "2"}};
@@ -1000,9 +1000,11 @@ int main(int argc, char **argv) try {
     }
 
     // Guesses in decode evict and read ahead. They must not show in the output.
-    for (const char *on : {"0", "1"}) {
-        setenv("STBL_METAL_PREFETCH_DECODE", on, 1);
+    for (const char *on : {"0", "1", "1 with the gate"}) {
+        setenv("STBL_METAL_PREFETCH_DECODE", std::string(on, 1).c_str(), 1);
+        setenv("STBL_METAL_GUESS_GATE", on[1] ? "1" : "0", 1);
         Opened c(ckpt, ctx, slots);
+        unsetenv("STBL_METAL_GUESS_GATE");
         unsetenv("STBL_METAL_PREFETCH_DECODE");
         std::vector<float> guessed(all.size());
         std::vector<int> tokens(ctx, -1);

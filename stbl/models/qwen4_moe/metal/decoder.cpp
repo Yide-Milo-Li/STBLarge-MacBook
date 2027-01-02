@@ -157,7 +157,9 @@ bool Qwen4Decoder::open(const Dispatcher &dispatcher,
         if (config.decode_guesses > stream.config().prefetch_round)
             return refuse(error, "the prefetch round is below the guesses for a layer");
         r->likely_ = std::make_unique<ExpertGuess>(
-            ExpertGuess::Config{r->layers_, s.experts, s.top_k, config.decode_guesses});
+            ExpertGuess::Config{r->layers_, s.experts, s.top_k, config.decode_guesses, config.guess_least,
+                                stream.config().guess_readers != 0});
+        r->spans_.assign(size_t{kForwardWidth + 1} * r->layers_, 0.0f);
     }
     if (config.context == 0) return refuse(error, "a context of no positions");
     if (config.row_threads == 0) return refuse(error, "the row reader needs a thread");
@@ -937,6 +939,7 @@ void Qwen4Decoder::end_sequence(bool uncertain) {
     uncertain_ |= uncertain;
     // A failed step has no next acquire to retire its speculative holds.
     if (guess_ || likely_ || config_.prefetch_on_fill) stream_.cache().drop_prefetch();
+    if (likely_) stream_.cache().expect_lookup(Clock::time_point::max());
     if (!lease_.empty()) {
         // Only a batch that did not report its completion may still read the slots.
         if (uncertain) stream_.cache().quarantine(lease_);
@@ -959,7 +962,26 @@ bool Qwen4Decoder::prefetch_likely(uint32_t layer, uint32_t columns, DecodeToken
     std::vector<cache::ExpertKey> keys;
     for (uint32_t e : experts) keys.push_back({0, layer, e});
     report.guesses += static_cast<uint32_t>(keys.size());
-    return slots.prefetch(keys.data(), static_cast<uint32_t>(keys.size()), why);
+    return slots.prefetch(keys.data(), static_cast<uint32_t>(keys.size()), why, cache::ExpertCache::Admission::kAllowEviction,
+                          likely_->chances().data());
+}
+
+std::chrono::microseconds Qwen4Decoder::usual_span(uint32_t columns, uint32_t layer) const {
+    const float own = spans_[size_t{columns} * layers_ + layer];
+    return std::chrono::microseconds(static_cast<int64_t>(own > 0.0f ? own : spans_[layer]));
+}
+
+void Qwen4Decoder::note_span(uint32_t columns, uint32_t layer, Clock::duration span) {
+    const float us = std::chrono::duration<float, std::micro>(span).count();
+    float &own = spans_[size_t{columns} * layers_ + layer];
+    own += own > 0.0f ? (us - own) / 4 : us;
+    spans_[layer] = us;
+}
+
+void Qwen4Decoder::learn_later() noexcept {
+    if (later_.layer == UINT32_MAX) return;
+    likely_->learn_offset(later_.layer, later_.logits, later_.columns);
+    later_ = {};
 }
 
 void Qwen4Decoder::count_uses(const uint16_t *logits, uint32_t columns) {
@@ -1060,6 +1082,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     GemvTiming timing;
     const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
     STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now());
+    learn_later();
     if (!complete(batch, layer, timing, error)) return false;
     STBL_PREFILL_OBSERVE(trace->completed(batch, timing.dispatches, timing.gpu_seconds * 1e6, timing.end_seconds * 1e6));
     if (forward_profile_) {
@@ -1158,6 +1181,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (tokens[j] < 0 || tokens[j] >= s.vocab) return refuse(error, "token outside the vocabulary");
     if (forward_profile_) forward_profile_->reset(layers_);
     const bool likely = likely_ && !prefix && !guess_;
+    later_ = {};
     if (likely) likely_->begin();
     const Clock::time_point token_start = token_start_ = Clock::now();
     if (!prepare_fold(error)) return false;
@@ -1167,6 +1191,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
     columns_ = columns ? count : 0;
     pending_ = 0;
     cache::ExpertCache &slots_cache = stream_.cache();
+    const bool gated = likely && slots_cache.config().guess_readers;
+    Clock::time_point since = token_start;  // where the time to the next lookup counts from
+    if (gated) slots_cache.expect_lookup(since + usual_span(count, 0));
     const uint64_t read_before = config_.kv_trace ? slots_cache.stats().read_bytes : 0;
     const char *phase = trace_feed_ ? trace_feed_ : prefix ? "prefill" : columns ? "verify" : "main";
     uint8_t *work = static_cast<uint8_t *>(work_.contents());
@@ -1281,6 +1308,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         STBL_PREFILL_OBSERVE(trace->routes(layer, selected, count, s.experts));
 
         start = Clock::now();
+        if (gated) note_span(count, layer, start - since);
         cache::ExpertKey keys[kForwardWidth * kMaxRoutedExperts];
         const uint32_t unique = columns ? static_cast<uint32_t>(union_.size()) : s.top_k;
         for (uint32_t i = 0; i < unique; ++i) keys[i] = {0, layer, columns ? union_[i].id : selected[0].expert_ids[i]};
@@ -1289,6 +1317,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
             uint32_t routed[kForwardWidth * kMaxRoutedExperts];
             for (uint32_t i = 0; i < unique; ++i) routed[i] = keys[i].expert;
             likely_->learn(layer, routed, unique);
+            later_ = {layer, count, logits};
         }
         lease_position_ = position_;
         lease_layer_ = layer, lease_read_ = false;
@@ -1307,6 +1336,14 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         if (!submit_early(layer, report, error)) return false;
         start = Clock::now();
         count_uses(logits, count);  // before a guess looks for a victim
+        const bool more = layer + 1 < layers_;
+        const auto span = gated && more ? usual_span(count, layer + 1) : std::chrono::microseconds{0};
+        // The guesses below start by this. After the last lookup of the forward there is time for any.
+        if (gated) {
+            if (!more) slots_cache.expect_lookup(Clock::time_point::max());
+            else if (stalled) slots_cache.expect_lookup({}, span);
+            else slots_cache.expect_lookup(start + span);
+        }
         // Demand may have taken the last free slots. Never evict for a guess.
         // A prediction is only a hint. The next layer selects its own ranks.
         if (fill && slots_cache.free_slots() >= round) {
@@ -1333,8 +1370,9 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         start = Clock::now();
         if (stalled) disp_.keep_warm(true);
         const cache::WaitResult waited = slots_cache.wait(lease_, config_.slot_wait_ms, why);
-        loaded_at_ = Clock::now();
+        loaded_at_ = since = Clock::now();
         if (stalled) disp_.keep_warm(false);
+        if (gated && more) slots_cache.expect_lookup(since + span);
         report.read_wait_us += us_since(start);
         if (waited != cache::WaitResult::kReady) {
             return fail(layer, "load", waited == cache::WaitResult::kTimedOut ? "timed out: " + why : why, error);

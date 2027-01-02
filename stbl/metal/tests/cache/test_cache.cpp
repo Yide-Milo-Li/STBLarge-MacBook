@@ -1667,10 +1667,96 @@ void test_guesses_yield() {
     r.cache->release(l);
 }
 
+// With guess_readers a guess starts only if it ends in time for the next lookup, and only a few run at once.
+void test_guess_gate() {
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::hours;
+    using std::chrono::microseconds;
+    const float chances[] = {0.1f, 0.9f, 0.2f, 0.3f, 0.4f, 0.5f};
+    std::string error;
+    const auto make = [&](Rig &r, uint32_t readers) {
+        CacheConfig c = config(12, 2, 1, 6, 6);
+        c.guess_readers = readers;
+        r.must_make(c);
+    };
+    const auto hint = [&](Rig &r, uint32_t layer, std::vector<uint32_t> experts) {
+        std::vector<ExpertKey> keys;
+        for (uint32_t e : experts) keys.push_back({0, layer, e});
+        CHECK(r.cache->prefetch(keys.data(), static_cast<uint32_t>(keys.size()), error, ExpertCache::Admission::kAllowEviction, chances));
+    };
+    // Time for a read that should not come to begin after all.
+    const auto reads = [&](Rig &r, size_t n) {
+        const auto until = Clock::now() + std::chrono::seconds(5);
+        while (r.store.read_order().size() < n && Clock::now() < until) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return r.store.read_order().size() == n;
+    };
+    {
+        // Six readers, but two guesses at a time, in their order.
+        Rig r(2, 8);
+        make(r, 2);
+        for (uint32_t e = 0; e < 6; ++e) r.store.gate(r.store.key({0, 1, e}));
+        hint(r, 1, {0, 1, 2, 3, 4, 5});
+        for (uint32_t e = 0; e < 5; ++e) {
+            CHECK(reads(r, e + 2));
+            r.store.open_gate(r.store.key({0, 1, e}));
+        }
+        r.store.open_gate(r.store.key({0, 1, 5}));
+        CHECK(reads(r, 6));
+        r.cache->drain();
+        r.cache->drop_prefetch();
+        // A guess that a lookup waits for is no guess any more: two others could run beside it.
+        r.store.gate(r.store.key({0, 0, 1}));
+        hint(r, 0, {1});
+        CHECK(reads(r, 7));
+        ExpertKey late[1] = {{0, 0, 1}};
+        RouteLease l;
+        CHECK(r.cache->acquire(late, 1, l, error) && l.slots()[0].prefetched && !l.slots()[0].ready);
+        hint(r, 1, {6, 7});
+        CHECK(reads(r, 7));
+        r.store.open_gate(r.store.key({0, 0, 1}));
+        CHECK(r.cache->wait(l, -1, error) == WaitResult::kReady && reads(r, 9));
+        r.cache->release(l);
+    }
+    {
+        // Right before a lookup only the likely guess starts, the second one. Once there is time the others follow.
+        Rig r(2, 8);
+        make(r, 4);
+        r.cache->expect_lookup(Clock::now());
+        hint(r, 1, {1, 2, 3});
+        CHECK(reads(r, 1) && r.store.read_order()[0] == r.store.key({0, 1, 2}));
+        r.cache->expect_lookup({}, microseconds(100));
+        CHECK(reads(r, 1));
+        r.cache->expect_lookup({}, hours(1));
+        CHECK(reads(r, 3));
+        r.cache->drop_prefetch();
+        // The lookup itself does not ask the gate. It takes over the guess that did not start, and drops the other.
+        r.cache->expect_lookup(Clock::now());
+        hint(r, 0, {5, 6});
+        CHECK(reads(r, 4) && r.store.read_order()[3] == r.store.key({0, 0, 6}));
+        hint(r, 1, {4, 7});
+        ExpertKey route[2] = {{0, 0, 5}, {0, 0, 7}};
+        RouteLease l;
+        CHECK(r.cache->acquire(route, 2, l, error) && r.cache->wait(l, 5000, error) == WaitResult::kReady);
+        CHECK(l.slots()[0].prefetched && !l.slots()[0].ready && r.holds(l.slots()[0]) && r.holds(l.slots()[1]));
+        r.cache->release(l);
+        // Neither does a warm start, and drain() opens the gate for what is left.
+        r.cache->drop_prefetch();
+        hint(r, 1, {5});
+        const uint64_t warm[] = {uint64_t{1} << 32 | 0, uint64_t{1} << 32 | 6};
+        CHECK(r.cache->warm(warm, 2, error) == 2);
+        CHECK(r.cache->slot(r.find(1, 5)).state == SlotState::kReading);
+        r.cache->drain();
+        CHECK(r.cache->slot(r.find(1, 5)).state == SlotState::kReady && r.cache->stats().failed_loads == 0);
+    }
+}
+
 // Many short rounds of guesses, right, wrong and wanted again.
-void test_guess_storm() {
+void test_guess_storm(uint32_t guess_readers) {
     Rig r(4, 32);
-    r.must_make(config(24, 4, 2, 6, 6));
+    CacheConfig shape = config(24, 4, 2, 6, 6);
+    shape.guess_readers = guess_readers;
+    r.must_make(shape);
     CHECK(r.cache->protect_decode(true, true) == 18);
     std::mt19937 rng(7);
     std::string error;
@@ -1688,7 +1774,9 @@ void test_guess_storm() {
         for (uint32_t e : guesses) next.push_back({0, uint32_t(i + 1) % 4, e});
         RouteLease l;
         CHECK(r.cache->acquire(keys.data(), static_cast<uint32_t>(keys.size()), l, error));
-        CHECK(r.cache->prefetch(next.data(), static_cast<uint32_t>(next.size()), error));
+        const std::vector<float> chances(next.size(), float(rng() % 8) / 8);
+        r.cache->expect_lookup(std::chrono::steady_clock::now() + std::chrono::microseconds(rng() % 2000), std::chrono::microseconds(rng() % 1000));
+        CHECK(r.cache->prefetch(next.data(), static_cast<uint32_t>(next.size()), error, ExpertCache::Admission::kAllowEviction, chances.data()));
         CHECK(r.cache->wait(l, 5000, error) == WaitResult::kReady);
         for (const LeasedSlot &s : l.slots()) CHECK(r.holds(s));
         r.cache->release(l);
@@ -2297,7 +2385,9 @@ void test_cache_rules() {
     test_quarantine();
     test_demand_before_prefetch();
     test_guesses_yield();
-    test_guess_storm();
+    test_guess_gate();
+    test_guess_storm(0);
+    test_guess_storm(3);
     test_prefetch_cancel();
     test_cancelled_prefetch_wanted_again();
     test_prefetch_holds_and_demotes();

@@ -84,6 +84,26 @@ The next layer's router runs once more, on the streams as they are after this la
 
 [Measurements](results.md#guesses-in-decode).
 
+`STBL_METAL_GUESS_GATE=1` changes what is guessed and when it is read. It is off by default, and the output is the same either way
+([measured](results.md#gated-guesses)).
+
+**Only what ends in time.** A guess that is still being read at the next lookup holds up the reads that this lookup needs. With the
+gate at most four guesses are read at once, and one starts only if it is about done by the next lookup:
+
+```text
+time of a read x (1 + guesses being read - 2 x chance) <= time to the next lookup
+```
+
+So a likely guess may end later than an unlikely one. The decoder measures how long each layer's lookup comes after the wait before it,
+for every width of a forward, and tells the cache (`expect_lookup`). The time of a read is a constant, `kGuessReadUs`. A guess that did
+not start by its lookup costs its slot and no read. This makes unlikely guesses cheap, so the gate also lowers the least chance from a
+quarter to a tenth.
+
+**What the guess lacks.** The experts of one layer and the attention of the next are missing from the guessed logits, and they move the
+logit of an expert by about the same amount every time. For each layer and expert `ExpertGuess` keeps a running mean of the difference
+between the real and the guessed distance, and adds it before it asks the table. The means start at zero with the model. They are
+updated while the GPU works on the next batch.
+
 ## Ready experts first
 
 A layer that waits for reads does not leave the GPU idle. Right after `acquire`, the decoder commits

@@ -22,6 +22,8 @@
 // predicted experts to occupy free cache slots. It can increase I/O.
 // STBL_METAL_PREFETCH_DECODE=1 reads the likely experts of the next layer after the prompt, also in
 // place of cached ones, and 0 does not. Unset, the device and the slots decide.
+// STBL_METAL_GUESS_GATE=1 starts such a read only if it ends before the next lookup, reads less likely experts and corrects
+// the guess by what it missed for each expert before.
 // STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights, and 0 does not. Unset, the device
 // decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
@@ -95,6 +97,9 @@ enum Timing { kNorm = 0, kNgram = 1, kAttention = 2, kRouter = 3, kExpertRead = 
 
 // Decode reads up to six likely experts of the next layer ahead, by default only with room for many more.
 constexpr uint32_t kDecodeGuesses = 6, kGuessSlots = 1024;
+// With the gate at most this many run at once, and an expert is worth a read from this chance on.
+constexpr uint32_t kGuessReaders = 4;
+constexpr double kGatedLeast = 0.1;
 
 // The fewest jobs (an expert for one position) worth a submission of their own during expert reads. On an
 // M5 Pro a job takes about 14 us of the GPU in decode with drafts, so fewer than these save less than
@@ -374,11 +379,14 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     // The guesses need a drive that reads several slots during one layer, and a cache they do not crowd.
     const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
                        !prefetch_on_fill && stream_config.capacity < all;
+    const bool gate = draft_option("STBL_METAL_GUESS_GATE", 0) && guess;
     config.decode_guesses = guess ? kDecodeGuesses : 0;
+    if (gate) config.guess_least = kGatedLeast;
     // The small model routes only four experts a position, so there the smallest batch will do.
     config.early_jobs = draft_option("STBL_METAL_EARLY_EXPERTS", stream_weights) ? (fixture ? 1 : kMinEarlyJobs) : 0;
     stream_config.prefetch_round = prefetch_on_fill ? s.top_k : config.decode_guesses;
     stream_config.prefetch_after_prompt = guess;
+    stream_config.guess_readers = gate ? kGuessReaders : 0;
     const bool warm = draft_option("STBL_METAL_KEEP_WARM", stream_weights);
     stream_config.sample_store = false;  // the staging has just verified the sample
     if (const char *place = getenv("STBL_METAL_SLOT_EXCEPTIONS"); place && *place)

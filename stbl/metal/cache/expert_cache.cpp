@@ -26,6 +26,8 @@ struct Load {
     uint64_t generation = 0;
     SlotSource source;
     bool demand = false;     // a lookup waits for it: read before any prefetch
+    bool guess = false;      // of prefetch(), not of warm()
+    float chance = 0;        // of a guess
     bool started = false;    // a reader took it off its queue
     bool cancelled = false;  // a wasted prefetch being read: freed when the read lands, unless a lookup joined
     bool reading = false;    // a reader is moving its bytes
@@ -71,6 +73,10 @@ uint64_t elapsed_ns(std::chrono::steady_clock::time_point from) {
 // Uncached reads bypass the file cache only between page boundaries, 16 KiB on Apple silicon.
 constexpr uint64_t kPage = 16384;
 
+// How long one more read takes on a drive that is reading others. Fitted to the waits of recorded decodes on the 48 GiB
+// M5 Pro. It only decides which guesses may start, and a wrong one costs speed alone.
+constexpr double kGuessReadUs = 310;
+
 struct FreeDelete {
     void operator()(uint8_t *p) const { std::free(p); }
 };
@@ -100,6 +106,10 @@ struct ExpertCache::Impl {
     std::vector<Pending> pending;  // create() reserves a whole round, so recording a guess cannot throw
     uint32_t active = 0;  // loads a reader is working on
     uint32_t demand_reads = 0;  // of them, those that a lookup waits for and whose bytes are still moving
+    uint32_t guess_reads = 0;   // the same for those that no lookup waits for
+    // expect_lookup()
+    std::chrono::steady_clock::time_point lookup_at = std::chrono::steady_clock::time_point::max();
+    std::chrono::microseconds lookup_after{0};
     bool stop = false;
     CacheStats stats;
     std::vector<uint32_t> *eviction_log = nullptr;
@@ -152,7 +162,35 @@ struct ExpertCache::Impl {
     // Whether a reader has something to start now. A guess would share the drive with a read that a
     // lookup waits for, so it starts only when there is none.
     bool work_queued() const {
-        return !demand_q.empty() || (!prefetch_q.empty() && !demand_reads);
+        return !demand_q.empty() || next_prefetch() != prefetch_q.end();
+    }
+
+    // The prefetch a reader may start now. A guess that is still being read when the next lookup comes holds up the
+    // reads of that lookup. So with guess_readers only a few run at once, and one starts only if it is about done by
+    // then. A likely guess may be later, since the lookup probably has to read its expert anyway.
+    std::deque<std::shared_ptr<Load>>::const_iterator next_prefetch() const {
+        if (demand_reads || prefetch_q.empty()) return prefetch_q.end();
+        if (!cfg.guess_readers) return prefetch_q.begin();
+        const auto now = std::chrono::steady_clock::now();
+        const std::chrono::duration<double, std::micro> left = std::max(lookup_at, now + lookup_after) - now;
+        return std::find_if(prefetch_q.begin(), prefetch_q.end(), [&](const std::shared_ptr<Load> &load) {
+            return !load->guess || (guess_reads < cfg.guess_readers &&
+                                    kGuessReadUs * (1 + guess_reads - 2.0 * load->chance) <= left.count());
+        });
+    }
+
+    // Takes the load that a reader starts next off its queue, or returns null. Time may pass between two calls, so
+    // what work_queued() promised can be gone.
+    std::shared_ptr<Load> take_load() {
+        std::shared_ptr<Load> load;
+        if (!demand_q.empty()) {
+            load = demand_q.front();
+            demand_q.pop_front();
+        } else if (const auto it = next_prefetch(); it != prefetch_q.end()) {
+            load = *it;
+            prefetch_q.erase(it);
+        }
+        return load;
     }
 
     // Test the reader predicate under the lock. This includes promoted prefetches
@@ -241,7 +279,7 @@ struct ExpertCache::Impl {
             prefetch_q.erase(it);
         }
         load->demand = true;
-        if (load->reading) ++demand_reads;
+        if (load->reading) ++demand_reads, --guess_reads;
     }
 
     // Returns a loading slot to the free list and ends its load with `why`.
@@ -410,12 +448,9 @@ void ExpertCache::Impl::reader(uint32_t index) {
     uint8_t *const pages = side_pages ? side_pages.get() + index * side_window() : nullptr;
     std::unique_lock<std::mutex> lock(mu);
     for (;;) {
-        work_cv.wait(lock, [this] { return stop || work_queued(); });
+        std::shared_ptr<Load> load;
+        work_cv.wait(lock, [&] { return stop || (load = take_load()); });
         if (stop) return;
-        // work_queued() let this reader in, so an empty demand queue means that a guess may start.
-        std::deque<std::shared_ptr<Load>> &queue = demand_q.empty() ? prefetch_q : demand_q;
-        const std::shared_ptr<Load> load = queue.front();
-        queue.pop_front();
 
         // The last check before bytes move: the slot must still be this load's, and unread.
         std::string detail;
@@ -429,7 +464,7 @@ void ExpertCache::Impl::reader(uint32_t index) {
         }
         load->started = load->reading = true;
         ++active;
-        demand_reads += load->demand;
+        ++(load->demand ? demand_reads : guess_reads);
         uint8_t *const dst = buffer + static_cast<uint64_t>(load->slot) * cfg.slot_bytes;
         const SlotSource src = load->source;
         lock.unlock();
@@ -444,7 +479,13 @@ void ExpertCache::Impl::reader(uint32_t index) {
 
         lock.lock();
         load->reading = false;
-        if (load->demand && --demand_reads == 0 && !prefetch_q.empty()) work_cv.notify_all();
+        if (load->demand) {
+            if (--demand_reads == 0 && !prefetch_q.empty()) work_cv.notify_all();
+        } else {
+            --guess_reads;
+            // One that the gate held back may take its place.
+            if (cfg.guess_readers && !prefetch_q.empty()) work_cv.notify_one();
+        }
         stats.read_bytes += whole.got + extra.got;
         stats.read_ns += whole.ns + extra.ns;
         if (!whole.ok || !extra.ok) {
@@ -762,7 +803,7 @@ void ExpertCache::quarantine(RouteLease &lease) {
     lease.loads_.clear();
 }
 
-bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error, Admission admission) {
+bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &error, Admission admission, const float *chances) {
     Impl &m = *impl_;
     if (m.cfg.prefetch_round == 0) {
         error = "prefetch is off: the cache was made with a prefetch round of 0";
@@ -829,12 +870,22 @@ bool ExpertCache::prefetch(const ExpertKey *keys, uint32_t count, std::string &e
         }
         m.policy->guessed(s);
         m.table.hold(s, generation, ignored);
-        m.start_load(keys[i], s, generation, src, false);
+        const std::shared_ptr<Load> load = m.start_load(keys[i], s, generation, src, false);
+        load->guess = true;
+        load->chance = chances ? chances[i] : 0;
         m.pending.push_back({keys[i], m.index(keys[i]), s, generation, true});
         ++m.stats.prefetch_reads;
     }
     m.unlock_and_notify_readers(lock);
     return ok;
+}
+
+void ExpertCache::expect_lookup(std::chrono::steady_clock::time_point at, std::chrono::microseconds after) {
+    Impl &m = *impl_;
+    if (!m.cfg.guess_readers) return;
+    std::unique_lock<std::mutex> lock(m.mu);
+    m.lookup_at = at, m.lookup_after = after;
+    m.unlock_and_notify_readers(lock);
 }
 
 void ExpertCache::drop_prefetch() {
@@ -859,6 +910,7 @@ bool ExpertCache::unpin(uint32_t slot, uint64_t generation, std::string &error) 
 
 void ExpertCache::drain() {
     Impl &m = *impl_;
+    expect_lookup(std::chrono::steady_clock::time_point::max());
     std::unique_lock<std::mutex> lock(m.mu);
     m.done_cv.wait(lock, [&m] { return m.demand_q.empty() && m.prefetch_q.empty() && m.active == 0; });
 }

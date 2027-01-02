@@ -1,9 +1,11 @@
 // The guess of the next layer's experts (expert_guess.h): what the distance and the age of an expert are, when a
-// guess is worth a read, and that the table follows what the layers route.
+// guess is worth a read, and that the table and the offsets follow what the layers route.
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <functional>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -193,6 +195,161 @@ void random_streams() {
     check(guessed > 5000 && right > guessed * 6 / 10, "the guesses are no better than chance");
 }
 
+// The rule with offsets once more, as plainly as it can be said.
+class Plain {
+public:
+    Plain(uint32_t experts, double least, uint32_t reads) : n_(experts), least_(least), reads_(reads) {
+        for (auto *v : {&shift_, &seen_}) v->assign(size_t{kLayers} * n_, 0.0f);
+        last_.assign(size_t{kLayers} * n_, 0);
+    }
+    void begin() { ++round_; }
+    std::vector<std::pair<uint32_t, float>> pick(uint32_t layer, const std::vector<uint16_t> &logits, const std::vector<uint8_t> &missing) {
+        guessed_ = distances(logits);
+        cells_.assign(n_, -1);
+        std::vector<std::pair<uint32_t, float>> found;
+        std::vector<float> best(n_, -100.0f);
+        for (const auto &row : guessed_)
+            for (uint32_t e = 0; e < n_; ++e)
+                if (row[e] > -100) best[e] = std::max(best[e], row[e] + shift_[layer * n_ + e]);
+        for (uint32_t e = 0; e < n_; ++e) {
+            if (!missing[e]) continue;
+            const uint32_t last = last_[layer * n_ + e], rounds = round_ - last;
+            const int age = !last ? 5 : rounds < 16 ? 0 : rounds < 64 ? 1 : rounds < 256 ? 2 : rounds < 1024 ? 3 : 4;
+            cells_[e] = std::min(13, std::max(0, int(std::floor((best[e] + 2) * 4)))) * 6 + age;
+            const float chance = (routed_[cells_[e]] + 0.05f) / (counted_[cells_[e]] + 1);
+            if (chance >= least_) found.push_back({e, chance});
+        }
+        std::stable_sort(found.begin(), found.end(), [&](const auto &a, const auto &b) {
+            return a.second != b.second ? a.second > b.second : best[a.first] > best[b.first];
+        });
+        if (found.size() > reads_) found.resize(reads_);
+        return found;
+    }
+    void learn(uint32_t layer, const std::vector<uint16_t> &logits, const std::vector<uint32_t> &routed) {
+        for (uint32_t e = 0; e < n_; ++e) {
+            const bool hit = std::find(routed.begin(), routed.end(), e) != routed.end();
+            if (cells_[e] >= 0) ++counted_[cells_[e]], routed_[cells_[e]] += hit;
+            if (hit) last_[layer * n_ + e] = round_;
+        }
+        const auto own = distances(logits);
+        for (size_t j = 0; j < own.size(); ++j)
+            for (uint32_t e = 0; e < n_; ++e) {
+                if (own[j][e] == -100 || guessed_[j][e] == -100) continue;
+                float &seen = seen_[layer * n_ + e], &shift = shift_[layer * n_ + e];
+                ++seen;
+                shift += (std::clamp(own[j][e] - guessed_[j][e], -3.0f, 3.0f) - shift) * std::max(1.0f / 32, 1 / (seen + 4));
+            }
+    }
+
+private:
+    // -100 below the 8 x kTop-th logit.
+    std::vector<std::vector<float>> distances(const std::vector<uint16_t> &logits) const {
+        std::vector<std::vector<float>> rows(logits.size() / n_);
+        for (size_t j = 0; j < rows.size(); ++j) {
+            for (uint32_t e = 0; e < n_; ++e) {
+                const uint32_t bits = uint32_t{logits[j * n_ + e]} << 16;
+                rows[j].emplace_back();
+                memcpy(&rows[j].back(), &bits, 4);
+            }
+            auto order = rows[j];
+            std::sort(order.begin(), order.end(), std::greater<>());
+            const float cut = order[kTop - 1], gap = std::max(1e-3f, cut - order[4 * kTop - 1]);
+            const float near = order[std::min(8 * kTop, n_) - 1];
+            for (float &v : rows[j]) v = v >= near ? (v - cut) / gap : -100.0f;
+        }
+        return rows;
+    }
+    uint32_t n_, round_ = 0;
+    double least_;
+    uint32_t reads_;
+    std::vector<float> shift_, seen_;
+    std::vector<uint32_t> last_;
+    std::vector<std::vector<float>> guessed_;
+    std::vector<int> cells_;
+    float routed_[84] = {}, counted_[84] = {};
+};
+
+// Logits whose guess misses a lasting part by expert and noise. Returns the share of guesses that were right at the end.
+// Coarse logits tie often, also at the marks of a row.
+double follow_shifts(bool offset, bool coarse, uint32_t experts) {
+    std::mt19937 rng(20270102);
+    std::normal_distribution<float> noise;
+    std::vector<float> lasting(size_t{kLayers} * experts);
+    for (float &v : lasting) v = noise(rng);
+    ExpertGuess g({kLayers, experts, kTop, 3, 0.1, offset});
+    Plain plain(experts, 0.1, 3);
+    uint32_t guessed = 0, right = 0;
+    const auto word = [&](float v) { return bf16(coarse ? std::round(v * 4) / 4 : v); };
+    for (int round = 0; round < 1200; ++round) {
+        const uint32_t columns = 1 + rng() % 8;
+        std::vector<uint16_t> ahead[kLayers], own[kLayers];
+        std::vector<uint32_t> routed[kLayers];
+        for (uint32_t layer = 1; layer < kLayers; ++layer) {
+            for (uint32_t j = 0; j < columns; ++j) {
+                std::vector<std::pair<float, uint32_t>> truth;
+                for (uint32_t e = 0; e < experts; ++e) {
+                    const float v = noise(rng);
+                    truth.push_back({v + lasting[layer * experts + e], e}), ahead[layer].push_back(word(v + 0.2f * noise(rng)));
+                    own[layer].push_back(word(truth.back().first));
+                }
+                std::partial_sort(truth.begin(), truth.begin() + kTop, truth.end(), std::greater<>());
+                for (uint32_t r = 0; r < kTop; ++r)
+                    if (std::find(routed[layer].begin(), routed[layer].end(), truth[r].second) == routed[layer].end()) routed[layer].push_back(truth[r].second);
+            }
+        }
+        g.begin(), plain.begin();
+        for (uint32_t layer = 1; layer < kLayers; ++layer) {
+            std::vector<uint8_t> missing(experts);
+            for (auto &m : missing) m = rng() % 3 == 0;
+            const auto picked = g.pick(layer, ahead[layer].data(), columns, missing);
+            const auto chances = g.chances();
+            // The engine learns a layer's offsets only now, after the pick of the next layer.
+            if (layer > 1) g.learn_offset(layer - 1, own[layer - 1].data(), columns);
+            if (offset) {
+                const auto want = plain.pick(layer, ahead[layer], missing);
+                bool same = picked.size() == want.size() && chances.size() == want.size();
+                for (size_t i = 0; same && i < want.size(); ++i) same = picked[i] == want[i].first && chances[i] == want[i].second;
+                check(same, "a pick is not what the rule says");
+                plain.learn(layer, own[layer], routed[layer]);
+            }
+            if (round >= 400)
+                for (uint32_t e : picked) ++guessed, right += std::find(routed[layer].begin(), routed[layer].end(), e) != routed[layer].end();
+            g.learn(layer, routed[layer].data(), static_cast<uint32_t>(routed[layer].size()));
+        }
+        g.learn_offset(kLayers - 1, own[kLayers - 1].data(), columns);
+    }
+    check(guessed > 2000, "hardly a guess");
+    return double(right) / guessed;
+}
+
+void offsets() {
+    for (const uint32_t experts : {16u, 32u, 64u, 256u})
+        for (const bool coarse : {false, true}) {
+            const double with = follow_shifts(true, coarse, experts), without = follow_shifts(false, coarse, experts);
+            check(with > without + 0.05, "the offsets do not help where the guess lacks a lasting part");
+        }
+    // Rows that do not belong to the last pick of the layer, and rows after a pick that failed, teach nothing.
+    ExpertGuess g({kLayers, kExperts, kTop, 4, 0.1, true}), h({kLayers, kExperts, kTop, 4, 0.1, true});
+    const std::vector<uint8_t> all(kExperts, 1);
+    const std::vector<uint32_t> front = {20, 21, 22, 23};
+    const auto ahead = row({8, 9, 10, 11}), own = row(front);
+    auto bad = ahead;
+    bad[3] = 0x7fc0;
+    for (int i = 0; i < 64; ++i) {
+        for (auto *x : {&g, &h}) {
+            x->begin();
+            x->pick(1, ahead.data(), 1, all);
+            x->learn(1, front.data(), kTop);
+        }
+        g.learn_offset(1, own.data(), 2), g.learn_offset(2, own.data(), 1), g.learn_offset(0, own.data(), 1);
+        g.pick(1, bad.data(), 1, all);
+        g.learn_offset(1, own.data(), 1);
+        g.pick(1, ahead.data(), 1, all);  // the facts of a second pick count once
+        g.learn(2, front.data(), kTop);
+    }
+    check(g.pick(1, ahead.data(), 1, all) == h.pick(1, ahead.data(), 1, all) && g.chances() == h.chances(), "rows of another pick moved an offset");
+}
+
 }  // namespace
 
 int main() try {
@@ -202,6 +359,7 @@ int main() try {
     columns_and_bad_rows();
     layers_apart();
     random_streams();
+    offsets();
     std::cout << "PASS expert guess\n";
     return 0;
 } catch (const std::exception &e) {

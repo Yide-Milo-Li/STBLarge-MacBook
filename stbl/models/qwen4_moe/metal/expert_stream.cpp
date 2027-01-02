@@ -285,6 +285,7 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
     cc.pinned_routes = config.pinned_routes;
     cc.prefetch_round = config.prefetch_round;
     cc.prefetch_after_prompt = config.prefetch_after_prompt;
+    cc.guess_readers = config.guess_readers;
     cc.readers = config.readers;
 
     const uint64_t guard = exception_list_guard_bytes(config.shape);
