@@ -23,6 +23,39 @@ float bf16_float(uint16_t word) {
 
 }  // namespace
 
+void near_routes(const uint16_t *logits, uint32_t columns, uint32_t experts, uint32_t top_k, float *weights) {
+    constexpr uint32_t kMost = 1024;  // the experts a router may have
+    int16_t order[kMost];
+    if (!top_k || top_k > experts || experts > kMost) throw std::invalid_argument("invalid router row");
+    const uint32_t wide = std::min(4 * top_k, experts);
+    // A BF16 word as an integer that orders like its value, and back.
+    const auto integer = [](uint16_t w) { return static_cast<int16_t>(w & 0x8000u ? -(w & 0x7fff) : w); };
+    const auto value = [](int32_t i) { return bf16_float(static_cast<uint16_t>(i < 0 ? 0x8000u | uint32_t(-i) : uint32_t(i))); };
+    // The rank-th largest: the highest value that so many experts reach. Decode does this for every layer and column, and
+    // sixteen passes that vectorize are faster than std::nth_element.
+    const auto largest = [&](int32_t rank) {
+        int32_t low = -0x7fff, high = 0x7fff;
+        while (low < high) {
+            const int32_t middle = low + (high - low + 1) / 2;
+            const auto limit = static_cast<int16_t>(middle);
+            int16_t reach = 0;
+            for (uint32_t e = 0; e < experts; ++e) reach = static_cast<int16_t>(reach + (order[e] >= limit));
+            if (reach >= rank) low = middle;
+            else high = middle - 1;
+        }
+        return value(low);
+    };
+    std::fill_n(weights, experts, 0.0f);
+    for (uint32_t j = 0; j < columns; ++j) {
+        const uint16_t *row = logits + size_t{j} * experts;
+        for (uint32_t e = 0; e < experts; ++e) order[e] = integer(row[e]);
+        const float low = largest(static_cast<int32_t>(wide)), cut = largest(static_cast<int32_t>(top_k));
+        const float scale = kNearRoute / std::max(1e-3f, cut - low);
+        for (uint32_t e = 0; e < experts; ++e)
+            weights[e] = std::max(weights[e], std::min(kNearRoute, (bf16_float(row[e]) - low) * scale));
+    }
+}
+
 ExpertGuess::ExpertGuess(const Config &config) : config_(config) {
     if (!config.layers || !config.top_k || config.experts < 4 * config.top_k || !config.reads || !(config.least > 0))
         throw std::invalid_argument("invalid expert guess");

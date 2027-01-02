@@ -339,6 +339,7 @@ reference::DraftPrediction MtpDecoder::score(uint32_t rows) {
         }
     } release{slots, m};
     if (!m.submit_early(0, step_, why)) throw std::runtime_error("MTP early experts: " + why);
+    m.count_uses(nullptr, 0);
     const auto waited = slots.wait(m.lease_, m.config_.slot_wait_ms, why);
     m.loaded_at_ = std::chrono::steady_clock::now();
     if (waited != cache::WaitResult::kReady) {

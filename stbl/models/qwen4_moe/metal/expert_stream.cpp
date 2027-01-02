@@ -348,8 +348,9 @@ bool ExpertStream::open(const Dispatcher &dispatcher,
         config.fault_source->attach(s->files_);
         source = config.fault_source;
     }
+    auto policy = config.count_uses ? cache::make_fade_policy(cc.layers + cc.mtp_layers, cc.experts) : cache::make_lru_policy();
     if (!cache::ExpertCache::create(cc, static_cast<uint8_t *>(s->slots_.contents()), s->slots_.bytes(), s->catalog_,
-                                    *source, *s->binder_, cache::make_lru_policy(), s->cache_, error,
+                                    *source, *s->binder_, std::move(policy), s->cache_, error,
                                     s->slot_exceptions_ ? exceptions : nullptr, s->slot_exceptions_ ? exception_total : 0)) {
         return false;
     }

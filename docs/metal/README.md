@@ -134,6 +134,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_PREFILL_PIPELINE` * | With it: reads the next experts while the GPU works |
 | `STBL_METAL_PREFILL_RETAIN` * | With layer-wise prefill, keeps recently routed experts across spans and into decode |
 | `STBL_METAL_DECODE_SLRU` | [Segmented LRU](prefill.md#segmented-lru-in-decode): on by default in decode with MTP. Without MTP, `1` turns it on after a single retained prefill. Needs `STBL_METAL_PREFETCH_FILL` off |
+| `STBL_METAL_DECODE_FADE=1` | [Fading counts](prefill.md#fading-counts-in-decode) in place of segmented LRU: evicts the expert with the fewest recent uses. Needs MTP and `STBL_METAL_PREFETCH_FILL` off |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFILL_DENSE_AHEAD` * | With it: [the next tiles of a layer are queued](prefill.md#dense-tiles-ahead) while the GPU runs the ones before |
 | `STBL_METAL_PREFILL_EXPERTS_AHEAD` * | With it: [expert batches that follow each other](prefill.md#work-ahead) on the GPU without waiting for the CPU |
@@ -213,7 +214,7 @@ make -C stbl/metal/compute test-metal
 make -C stbl/metal/cache test-metal CKPT="$CKPT"
 make -C stbl/metal/engine test-guards test-dense test-rows test-f11-column-views test-draft-weights
 make -C stbl/metal/engine test-bf16-tiles CKPT="$CKPT"
-make -C stbl/metal/engine test-api test-state test-draft-q4 CKPT="$CKPT" IDS="$IDS"
+make -C stbl/metal/engine test-api test-state test-draft-q4 test-decode-fade CKPT="$CKPT" IDS="$IDS"
 make -C stbl/metal/engine test-faults CKPT="$CKPT" IDS="$IDS" FORWARD=8
 python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT"
 python3 stbl/metal/tests/decode/test_server_http.py --lib stbl/libstbl-metal-qwen4.dylib --ckpt "$CKPT" --reserve 4

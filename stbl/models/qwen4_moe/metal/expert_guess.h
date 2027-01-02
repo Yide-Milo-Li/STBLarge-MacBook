@@ -54,4 +54,10 @@ private:
     std::vector<uint32_t> picked_;
 };
 
+// How near each expert came to a route in one lookup of its layer, for an eviction policy that counts uses. An expert
+// that just missed is likely to come soon. From the layer's own router: 0 up to the (4 top_k)-th logit of a column, then
+// in a line up to kNearRoute at the top_k-th, in the expert's best column. `logits` holds one finite row for each column.
+constexpr float kNearRoute = 0.3f;
+void near_routes(const uint16_t *logits, uint32_t columns, uint32_t experts, uint32_t top_k, float *weights);
+
 }  // namespace stbl::models::qwen4_moe::metal

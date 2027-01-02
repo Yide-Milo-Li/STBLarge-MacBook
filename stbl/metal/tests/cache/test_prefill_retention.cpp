@@ -62,10 +62,13 @@ struct Host final : SlotCatalog, ByteSource, SlotBinder {
     std::vector<uint64_t> chunked_order;
     bool probe_seed = false;
     std::unique_ptr<ExpertCache> cache;
+    // Every host made now can count uses in decode. Nothing may change for a prompt.
+    static inline bool counting = false;
 
     explicit Host(CacheConfig cfg = config()) {
         std::string why;
-        if (!ExpertCache::create(cfg, bytes, sizeof bytes, *this, *this, *this, make_lru_policy(), cache, why))
+        auto policy = counting ? make_fade_policy(cfg.layers + cfg.mtp_layers, cfg.experts) : make_lru_policy();
+        if (!ExpertCache::create(cfg, bytes, sizeof bytes, *this, *this, *this, std::move(policy), cache, why))
             throw std::runtime_error(why);
         cache->set_eviction_log(&victims);
     }
@@ -558,9 +561,43 @@ void mixed_lease(bool pipeline) {
     h.unpinned();
 }
 
-}  // namespace
+// Decode counts uses after the handoff of one prompt, and the next prompt starts from the order of the counts.
+void counted_turns(bool pipeline) {
+    Host h;
+    const auto pass = [&](uint32_t first) {
+        PrefillRetention policy(config(), ranks, PrefillRetention::target_slots(config(), ranks, width, pipeline));
+        check(seed_unchanged(policy, *h.cache, true), "no seed for a prompt");
+        replay(h, first, prompt, span, &policy, pipeline);
+        policy.restore(*h.cache);
+    };
+    pass(0);
+    for (uint32_t turn = 1; turn <= 2; ++turn) {
+        const auto handed = h.ready();
+        check(h.cache->protect_decode(true, true) && h.cache->learns() && h.ready() == handed, "the handoff lost its order");
+        h.victims.clear();
+        for (uint32_t i = 0; i < 40; ++i) {
+            const uint32_t l = i % layers;
+            const ExpertKey keys[] = {{0, l, i % 3}, {0, l, 3 + (i / 7) % (experts - 3)}};
+            float weights[experts] = {};
+            uint32_t missed = 0;
+            Batch batch{h, {}};
+            batch.start(keys, 2);
+            for (const auto &s : batch.lease.slots()) weights[s.key.expert] = 1, missed += !s.cached;
+            h.cache->learn(0, l, weights, 2, missed);
+            batch.wait();
+        }
+        check(!h.victims.empty(), "decode without a victim");
+        const auto counted = h.ready();
+        check(!h.cache->set_recency(ExpertKey::from_ordinal(layers, uint32_t(counted[0] >> 32), uint32_t(counted[0])), Recency::kLeastRecent),
+              "the counts were overruled");
+        check(!h.cache->protect_decode(false) && h.ready() == counted, "the end of the counting moved a slot");
+        pass(turn * (prompt / kForwardWidth + 1) * kForwardWidth);
+    }
+    h.unpinned();
+}
 
-int main() try {
+// Everything a prompt relies on, with the policy that Host::counting names.
+void every_prompt() {
     guards();
     busy_seed();
     wide_history();
@@ -578,6 +615,17 @@ int main() try {
     compare(false);
     compare(true);
     failure();
+}
+
+}  // namespace
+
+int main() try {
+    for (bool counting : {false, true}) {
+        Host::counting = counting;
+        every_prompt();
+    }
+    counted_turns(false);
+    counted_turns(true);
     std::puts("PASS prefill retention");
     return 0;
 } catch (const std::exception &e) {

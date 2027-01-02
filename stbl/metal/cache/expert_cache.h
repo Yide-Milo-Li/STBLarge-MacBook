@@ -24,7 +24,8 @@
 // only when all of that succeeded; otherwise it returns to the free list and every lookup waiting
 // on it fails with a message naming the key, the stage, the file and the offset.
 //
-// Thread safety: every method may be called from any thread. The binder and the byte source's reads
+// Thread safety: every method may be called from any thread. Of learns(), learn() and protect_decode() only one may run at
+// a time, so the thread that decodes calls them. The binder and the byte source's reads
 // are called from the reader threads, without the cache's lock, for several slots at once. The
 // catalog, and the byte source's name for the message of a failed load, are called under the lock
 // and must not call back into the cache.
@@ -260,7 +261,14 @@ public:
     // When enabled, up to three quarters of the slots may hold repeat hits.
     // This changes victim preference only. A protected slot remains evictable.
     // Return the ceiling. `adaptive` shrinks the segment while misses are frequent.
+    // With make_fade_policy it starts and ends the counting of uses instead. The number returned is then only a sign of that.
     uint32_t protect_decode(bool enabled, bool adaptive = false);
+    // For an eviction policy that counts uses. If learns(), call learn() after each acquire, before the next prefetch.
+    // weights: one for each expert of the layer, 1 if the acquire named it, less if it was nearly routed, else 0.
+    // missed: how many of the `routed` keys the lease reports as not cached or as prefetched.
+    // It takes the lock only to put the result in force, and allocates nothing. The layer must be inside the key space.
+    bool learns() const;
+    void learn(uint32_t group, uint32_t layer, const float *weights, uint32_t routed, uint32_t missed);
     // Manifest keys are layer << 32 | expert. Warming uses only free slots and
     // inserts at the cold end. Neither operation changes demand hit counters.
     uint32_t manifest(uint64_t *keys, uint32_t capacity) const;
@@ -275,7 +283,7 @@ public:
     // out[e] is 1 if expert e of the layer holds no slot. The layer must be inside the key space.
     void missing(uint32_t group, uint32_t layer, std::vector<uint8_t> &out) const;
     // Reorder an evictable key without reading it or counting a lookup.
-    // A missing or busy key stays untouched and returns false.
+    // A missing or busy key stays untouched and returns false, as does any key while uses are counted.
     enum class Recency { kMostRecent, kLeastRecent };
     bool set_recency(const ExpertKey &key, Recency recency);
     // Every evicted key (layer x experts + expert) is appended to `log`, which must outlive the

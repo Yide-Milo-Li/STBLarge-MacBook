@@ -167,6 +167,7 @@ struct ExpertStreamConfig {
     stbl::metal::cache::FaultSource *fault_source = nullptr;
     uint32_t forward_width = 1;  // the main decoder keeps its single-position budget by default
     bool include_mtp = false;
+    bool count_uses = false;  // the cache can evict by a fading count of uses (make_fade_policy), from protect_decode() on
 };
 
 // What ExpertStream::load_all read.

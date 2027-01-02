@@ -292,6 +292,12 @@ test-draft-q4: $(BUILD)/test_api
 	test -n "$(CKPT)" && test -n "$(IDS)"
 	set -e; for part in 0 8 open; do STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --draft-q4 $$part; done
 
+# The same output, drafts and sessions when decode evicts by its count of uses (STBL_METAL_DECODE_FADE).
+.PHONY: test-decode-fade
+test-decode-fade: $(BUILD)/test_api
+	test -n "$(CKPT)" && test -n "$(IDS)"
+	set -e; for part in 0 1 plain; do STBL_METAL_ROOT="$(abspath $(STBL))" "$<" "$(CKPT)" "$(IDS)" --decode-fade $$part; done
+
 # The format and the kernels of those drafts against the host, without a checkpoint.
 $(BUILD)/test_draft_weights: $(TEST)/test_draft_weights.cpp $(DECODER) ../compute/dispatcher.mm $(HEADERS) $(FORWARD_KERNELS) Makefile | $(BUILD)
 	$(CXX) $(FLAGS) -fobjc-arc $< $(DECODER) ../compute/dispatcher.mm -framework Foundation -framework Metal -o "$@"

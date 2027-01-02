@@ -163,9 +163,12 @@ quarters of the cache. The other slots absorb new reads. Both segments remain el
 
 With MTP it is on by default. Protection starts at the first decode forward that finds the expert cache full, also
 after a session load or an append. The limit adapts: each miss lowers it by five slots and each hit raises it by two,
-up to the three quarters. A working set that no longer matches the text gives its slots back while more than two in
-seven lookups miss. Set `STBL_METAL_DECODE_SLRU=0` before opening the model to keep plain LRU.
+up to the three quarters. An expert that a [guess](expert-cache.md#guesses-in-decode) has read in time changes
+nothing. A working set that no longer matches the text gives its slots back while more than two in seven of the other
+lookups miss. Set `STBL_METAL_DECODE_SLRU=0` before opening the model to keep plain LRU.
 [Measurements](results.md#segmented-lru-with-drafts) cover three texts.
+
+`STBL_METAL_DECODE_FADE=1` replaces it with a [fading count of uses](#fading-counts-in-decode).
 
 Without MTP it is off by default and the limit does not adapt. It needs layer-wise prefill with retention. Set
 `STBL_METAL_DECODE_SLRU=1` before opening the model and pass the whole prompt in one `stbl_prefill` call starting at
@@ -197,6 +200,37 @@ and without the variable to check that MTP activates protection in decode instea
 STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU=1 \
   python3 -B stbl/metal/tests/decode/test_layer_prefill.py --retain --lib stbl/libstbl-metal-qwen4.dylib \
     --ckpt "$CKPT" --ids "$IDS" --positions 65 --capacity 512 --budget 3145728
+```
+
+## Fading counts in decode
+
+`STBL_METAL_DECODE_FADE=1`, set before opening the model, evicts by how often an expert was used lately instead of by its
+last use. It is off by default, and so far only replays of recorded routes have compared it with segmented LRU, no run on a
+Mac. It needs MTP and `STBL_METAL_PREFETCH_FILL` off, and has no effect otherwise. While it is on, `STBL_METAL_DECODE_SLRU`
+has none.
+
+Every expert has a score, with a slot or without, and the lowest score among the slots goes first. At each lookup of a layer:
+
+- The scores of its 256 experts fade to 93%.
+- A routed expert gains 1. One that just missed gains up to 0.3: nothing at the 32nd logit of the layer's router, 0.3 from
+  the eighth on, in its best column. An expert that came close is likely to come soon.
+- No score grows above 4, and scores fade faster while more than 28% of the lookups find an expert that was not in the cache
+  before. Without these two limits the experts of an old topic would outlive those of a new one.
+
+A guess that proves wrong has a low score already and needs no rule of its own. Experts of the draft layer, if the cache holds
+them, count as one more layer, without the gain for a near miss.
+
+Counting starts at the first decode forward, from the order the prompt left: 1 for the expert used last, down to 0. Until
+then, and for every prompt, the cache evicts by LRU as always. A reset, a loaded session or another prompt ends the count, and
+the LRU goes on from the order of the scores. Neither change moves a slot in that order, which is also the order of the saved
+cache keys. The scores themselves are not saved.
+
+The output does not depend on the switch. `stbl_metal_decode_protection_limit` returns the same number as with segmented LRU
+while uses are counted, although no slot is protected. With `STBL_METAL_WAIT_STATS=1` the engine prints the lookups it
+counted and their CPU time when it closes:
+
+```text
+[metal-fade] main lookups N cpu_us_each T
 ```
 
 ## Diagnostics

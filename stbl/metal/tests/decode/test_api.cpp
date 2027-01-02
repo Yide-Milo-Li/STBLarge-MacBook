@@ -546,6 +546,89 @@ static void test_draft_q4(const std::string &ckpt, const std::vector<int> &ids, 
     std::cout << "PASS " << kTokens << " tokens, logits and sessions with and without 4-bit drafts, widths 1 to 8" << kv << "\n";
 }
 
+// STBL_METAL_DECODE_FADE may change which experts stay in the cache, but not the output, the drafts or the session.
+// part: STBL_METAL_DRAFT_Q4 (0: the cache holds draft experts too), or "plain" for an engine without drafts.
+static void test_decode_fade(const std::string &ckpt, const std::vector<int> &ids, const std::string &part, int slots) {
+    constexpr int kPrompt = 11;
+    constexpr size_t kHalf = 10, kTokens = 24;
+    const int ctx = kPrompt + int(kTokens) + 8;
+    std::vector<int> prompt(kPrompt);
+    for (int i = 0; i < kPrompt; ++i) prompt[i] = ids[i % ids.size()];
+    const auto keys = [](stbl_model *m) {
+        std::vector<uint64_t> k(stbl_cache_keys(m, nullptr, 0));
+        check(stbl_cache_keys(m, k.data(), int(k.size())) == int(k.size()), "cache keys");
+        return k;
+    };
+    const auto sorted = [](std::vector<uint64_t> k) {
+        std::sort(k.begin(), k.end());
+        return k;
+    };
+    const auto start = [&](stbl_model *m) {
+        DraftRun run{{stbl_prefill(m, prompt.data(), kPrompt, nullptr)}, {}, {}, {}};
+        check(run.tokens[0] >= 0 && !stbl_metal_decode_protection_limit(m), std::string("prefill: ") + stbl_error(m));
+        return run;
+    };
+    std::vector<uint64_t> held[2];
+    if (part == "plain") {
+        setenv("STBL_DSPARK", "0", 1);
+        std::vector<int> tokens[2];
+        for (int on : {0, 1}) {
+            setenv("STBL_METAL_DECODE_FADE", on ? "1" : "0", 1);
+            Opened a(ckpt, ctx, slots);
+            tokens[on] = start(a.m).tokens;
+            while (tokens[on].size() < kTokens) tokens[on].push_back(stbl_step(a.m, tokens[on].back(), nullptr));
+            check(!stbl_metal_decode_protection_limit(a.m), "uses were counted without drafts");
+            held[on] = keys(a.m);
+        }
+        check(tokens[0] == tokens[1] && held[0] == held[1], "STBL_METAL_DECODE_FADE changed an engine without drafts");
+        std::cout << "PASS STBL_METAL_DECODE_FADE has no effect without drafts\n";
+        return;
+    }
+    setenv("STBL_DSPARK", "1", 1);
+    setenv("STBL_METAL_DRAFT_Q4", part.c_str(), 1);
+    const std::string what = "STBL_METAL_DECODE_FADE with STBL_METAL_DRAFT_Q4=" + part;
+    // Without guesses, then with them. Each engine closes before the next one opens, and only keys, output and sessions are kept.
+    DraftRun half[2], whole[2];
+    for (const char *guesses : {"0", "1"}) {
+        setenv("STBL_METAL_PREFETCH_DECODE", guesses, 1);
+        for (int on : {0, 1}) {
+            setenv("STBL_METAL_DECODE_FADE", on ? "1" : "0", 1);
+            Opened a(ckpt, ctx, slots);
+            DraftRun run = start(a.m);
+            draft_rounds(a.m, run, kHalf, {}, false);
+            check(stbl_metal_decode_protection_limit(a.m) == uint32_t(slots) * 3 / 4, what + ": no protection or count in decode");
+            half[on] = run;
+            half[on].state = save(a.m);
+            draft_rounds(a.m, run, kTokens, {}, false);
+            held[on] = keys(a.m);
+            run.state = save(a.m);
+            whole[on] = run;
+            if (*guesses == '0' || !on) continue;
+
+            // The other setting's session goes on here. The cache keeps what it has, in the same order.
+            DraftRun other = half[0];
+            check(stbl_state_load(a.m, other.state.data(), other.state.size()) == 0, std::string("load: ") + stbl_error(a.m));
+            check(!stbl_metal_decode_protection_limit(a.m) && keys(a.m) == held[1], what + ": a load moved the cache");
+            draft_rounds(a.m, other, kTokens, {}, false);
+            same_output(other, whole[0], what + ", a session of the other setting");
+            // Another prompt in this cache, and in one warmed from its keys.
+            stbl_reset(a.m);
+            const auto left = keys(a.m);
+            DraftRun again = start(a.m);
+            draft_rounds(a.m, again, kTokens, {}, false);
+            same_output(again, whole[0], what + ", a second turn");
+            Opened warmed(ckpt, ctx, slots);
+            check(stbl_cache_warm(warmed.m, left.data(), int(left.size())) == slots && keys(warmed.m) == left, what + ": the keys do not warm a cache");
+        }
+        same_output(whole[0], whole[1], what);
+        check(whole[0].drafts == whole[1].drafts && same_session(half[0].state, half[1].state) && same_session(whole[0].state, whole[1].state),
+              what + ": other drafts or another session");
+        check(held[0].size() == size_t(slots) && held[1].size() == size_t(slots), what + ": the cache is not full");
+        check(sorted(held[0]) != sorted(held[1]), what + " evicted the same experts as without");
+    }
+    std::cout << "PASS " << kTokens << " tokens, logits, drafts and sessions, " << what << "\n";
+}
+
 // The copies count as memory still to allocate, and there are none without drafts.
 static void test_draft_budget(const std::string &ckpt) {
 #if defined(STBL_DECODE_FIXTURE) && !defined(__APPLE__)
@@ -620,12 +703,13 @@ int main(int argc, char **argv) try {
     check(argc >= 3, "expected a checkpoint directory and a file of token IDs");
     const std::string ckpt = argv[1];
     bool with_host = false, any_shape = false, boundary = false;
-    std::string draft_q4;
+    std::string draft_q4, decode_fade;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--host")) with_host = true;
         else if (!strcmp(argv[i], "--any-shape")) any_shape = true;
         else if (!strcmp(argv[i], "--state-boundary")) boundary = true;
         else if (!strcmp(argv[i], "--draft-q4") && i + 1 < argc) draft_q4 = argv[++i];
+        else if (!strcmp(argv[i], "--decode-fade") && i + 1 < argc) decode_fade = argv[++i];
         else if (!strcmp(argv[i], "--mtp-store")) {
             test_mtp_store(ckpt);
             return 0;
@@ -649,6 +733,10 @@ int main(int argc, char **argv) try {
         test_failed_draft_experts(ckpt, any_shape ? 96 : 160);
         return 0;
     }
+    if (!decode_fade.empty()) {
+        test_decode_fade(ckpt, ids, decode_fade, any_shape ? 96 : 160);
+        return 0;
+    }
     stbl_reset(nullptr);
     check(!stbl_state_size(nullptr) && !stbl_pos(nullptr) && !stbl_cache_keys(nullptr, nullptr, 0) &&
           !stbl_cache_free_slots(nullptr), "empty session counters");
@@ -668,6 +756,7 @@ int main(int argc, char **argv) try {
         {"STBL_METAL_PREFILL_EXPERTS_AHEAD", "2"}, {"STBL_METAL_PREFILL_READS_AHEAD", "on"},
         {"STBL_METAL_PREFETCH_DECODE", "x"}, {"STBL_METAL_KEEP_WARM", "2"},
         {"STBL_METAL_COMPACT_QSA", "2"},
+        {"STBL_METAL_DECODE_FADE", "on"},
         {"STBL_METAL_DRAFT_Q4", "2"}, {"STBL_METAL_EARLY_EXPERTS", "2"}};
     for (const auto &[opt, value] : malformed) {
         const char *given = getenv(opt);

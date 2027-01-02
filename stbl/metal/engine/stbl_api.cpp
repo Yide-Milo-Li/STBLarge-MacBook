@@ -120,7 +120,7 @@ struct stbl_model {
     int last_positions = 0;
     uint64_t prefill_spans = 0, span_capacity = 0, span_bytes = 0;
     uint32_t retention_slots = 0, handoff_gaps = 0;
-    bool decode_slru = false;
+    bool decode_slru = false, decode_fade = false;
     uint32_t protection_limit = 0;
     bool reversible = false, lazy = false;
     DraftEnvironment environment;
@@ -267,6 +267,8 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const bool drafts = draft_option("STBL_DSPARK", 0);
     // On by default with drafts, where the limit adapts to misses.
     m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", drafts) && !prefetch_on_fill;
+    // Takes the place of both LRU orders. Only replayed with drafts, so it needs them.
+    m->decode_fade = draft_option("STBL_METAL_DECODE_FADE", 0) && drafts && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
@@ -364,6 +366,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     stream_config.shape = probe.shape.routed;
     stream_config.forward_width = kForwardWidth;
     stream_config.include_mtp = drafts && !draft_q4;
+    stream_config.count_uses = m->decode_fade;
     const uint64_t all = uint64_t{s.experts} * (s.qsa.size() + stream_config.include_mtp);
     const uint64_t draft_memory = draft_q4 ? DraftWeights::bytes(s) : 0;
     const auto draft_slots = static_cast<uint32_t>((draft_memory + kQwen4SlotBytes - 1) / kQwen4SlotBytes);
@@ -650,7 +653,9 @@ void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, 
     const auto budget = prepare_kv(m, n, feed == Feed::Prefill, limit);
     // With MTP, start at the first decode forward that finds the cache full.
     // This includes a loaded session, which has no prefill of its own.
-    if (m->decode_slru && m->mtp && feed != Feed::Prefill && !m->protection_limit && !m->stream->cache().free_slots())
+    // Uses are counted from the first decode forward on, so that the first victims are known better.
+    if (m->mtp && feed != Feed::Prefill && !m->protection_limit &&
+        (m->decode_fade || (m->decode_slru && !m->stream->cache().free_slots())))
         m->protection_limit = m->stream->cache().protect_decode(true, true);
     if (m->decoder->config().kv_trace)
         m->decoder->trace_feed(feed == Feed::Prefill ? "prefill" : feed == Feed::Verify ? "verify" : "main");

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -265,6 +266,9 @@ CacheConfig config(uint32_t capacity, uint32_t top_k, uint32_t pinned_routes = 1
 struct Rig {
     Rig(uint32_t layers, uint32_t experts) : store(layers, experts), binder(store) {}
 
+    // Every rig made now has the policy that counts uses. Until protect_decode() it has to behave like the LRU.
+    static inline bool counting = false;
+
     FakeStore store;
     std::vector<uint8_t> buffer;
     FakeBinder binder;
@@ -277,7 +281,8 @@ struct Rig {
         c.experts = store.experts;
         buffer.assign(static_cast<size_t>(c.capacity) * kSlot, 0xEE);
         binder.buffer = buffer.data();
-        if (!ExpertCache::create(c, buffer.data(), buffer.size(), store, store, binder, make_lru_policy(), cache, error))
+        auto policy = counting ? make_fade_policy(c.layers + c.mtp_layers, c.experts) : make_lru_policy();
+        if (!ExpertCache::create(c, buffer.data(), buffer.size(), store, store, binder, std::move(policy), cache, error))
             return false;
         cache->set_eviction_log(&evicted);
         return true;
@@ -545,6 +550,386 @@ void test_segmented_lru() {
             if (it != expected.rend()) CHECK(victim == *it);
         }
     }
+}
+
+// ---- the fading count of uses ----
+
+// A policy beside a table of its own, for lookups without reads.
+struct CountRig {
+    CountRig(uint32_t capacity, uint32_t rows, uint32_t experts) : rows(rows), experts(experts), policy(make_fade_policy(rows, experts)) {
+        std::string error;
+        CHECK(table.init(capacity, uint64_t{rows} * experts, error));
+        policy->attach(table);
+        policy->reset(capacity);
+    }
+    void put(uint32_t key) {
+        std::string error;
+        uint32_t s = kNoSlot;
+        uint64_t g = 0;
+        CHECK(table.place_free(key, s, g, error) && table.landed(s, g, error) && table.bound(s, g, 0, error) &&
+              table.bound(s, g, 1, error) && table.publish(s, g, error));
+        policy->inserted(s);
+    }
+    // Experts by their number in the layer.
+    void learn(uint32_t row, std::vector<uint32_t> routed, uint32_t missed = 0, std::vector<std::pair<uint32_t, float>> near = {}) {
+        std::vector<float> weights(experts, 0.0f);
+        for (const auto &[e, w] : near) weights[e] = w;
+        for (uint32_t e : routed) weights[e] = 1.0f;
+        t_allocations_left = 0;  // decode calls both for every layer
+        policy->learn({row, weights.data(), static_cast<uint32_t>(routed.size()), missed});
+        policy->publish();
+        t_allocations_left = -1;
+    }
+    std::vector<uint32_t> order() const {
+        std::vector<uint32_t> keys;
+        policy->visit([&](uint32_t s) { keys.push_back(static_cast<uint32_t>(table.at(s).key)); });
+        return keys;
+    }
+    uint32_t victim(std::set<uint32_t> busy = {}) {
+        uint32_t s = kNoSlot;
+        const auto free = [&](uint32_t x) { return !busy.count(static_cast<uint32_t>(table.at(x).key)); };
+        return policy->pick(free, s) ? static_cast<uint32_t>(table.at(s).key) : kNoSlot;
+    }
+
+    const uint32_t rows, experts;
+    SlotTable table;
+    std::unique_ptr<EvictionPolicy> policy;
+};
+
+void test_fade_policy() {
+    using Keys = std::vector<uint32_t>;
+    CountRig r(7, 2, 4);  // keys 0 .. 3 of layer 0, 4 .. 7 of layer 1
+    for (uint32_t k : {5u, 0u, 6u, 1u}) r.put(k);
+    EvictionPolicy &p = *r.policy;
+    CHECK(std::string(p.name()) == "lru" && !p.learns() && r.victim() == 5 && r.order() == Keys({1, 6, 0, 5}));
+    // Neither start nor end of the counting moves a slot.
+    CHECK(p.protect(4, true) == 4 && p.learns() && std::string(p.name()) == "fade");
+    CHECK(r.order() == Keys({1, 6, 0, 5}) && r.victim() == 5 && r.victim({5, 0}) == 6);
+    CHECK(p.protect(0) == 0 && !p.learns() && r.order() == Keys({1, 6, 0, 5}));
+
+    // Scores 1, 0.75, 0.5, 0.25. A use counts more than the rank, and a near miss lifts an expert above a faded one.
+    p.protect(4, true);
+    r.learn(0, {0});
+    CHECK(r.order() == Keys({0, 1, 6, 5}));
+    r.learn(1, {3}, 0, {{1, 0.3f}});
+    CHECK(r.order() == Keys({0, 1, 6, 5}) && r.victim() == 5);  // 0.53 against 0.70
+    r.learn(1, {3}, 0, {{1, 0.3f}});
+    CHECK(r.order() == Keys({0, 1, 5, 6}) && r.victim() == 6);  // 0.79 against 0.65
+    // used() and demoted() say nothing about the scores, and a slot with no evictable list entry is found all the same.
+    p.demoted(r.table.find(0));
+    p.used(r.table.find(6));
+    CHECK(r.order() == Keys({0, 1, 5, 6}) && r.victim({6, 5, 1}) == 0 && r.victim({0, 1, 5, 6}) == kNoSlot);
+    // A new slot counts from the lookups its expert had before it got one. Until its layer's next lookup it goes last.
+    // Of experts with the same score the lower one goes first.
+    r.put(7), r.put(3), r.put(2);
+    CHECK(r.order() == Keys({7, 0, 1, 5, 6, 3, 2}) && r.victim() == 6 && r.victim({0, 1, 5, 6}) == 2);
+    r.learn(0, {0});
+    CHECK(r.victim() == 2);
+    // The LRU goes on from the order of the scores.
+    const Keys last = r.order();
+    p.protect(0);
+    CHECK(r.order() == last && r.victim() == last.back());
+    p.used(r.table.find(last.back()));
+    CHECK(r.order().front() == last.back() && r.victim() == last[last.size() - 2]);
+
+    // A score stops at the cap of four uses, so an old favourite falls behind a new one in time.
+    CountRig c(2, 1, 4);
+    c.put(0), c.put(1);
+    c.policy->protect(1, true);
+    for (int i = 0; i < 100; ++i) c.learn(0, {0});
+    int rounds = 0;
+    while (c.victim() == 1 && rounds < 100) c.learn(0, {1}), ++rounds;
+    CHECK(rounds == 4);  // 4 x 0.93^n against the uses of n rounds. Without the cap it would take ten.
+    // While most lookups miss, everything older goes at once.
+    for (int i = 0; i < 100; ++i) c.learn(0, {0});
+    for (int i = 0; i < 20; ++i) c.learn(0, {2}, 1);
+    c.learn(0, {1}, 1);
+    CHECK(c.victim() == 0);
+}
+
+// The rule "fade" of the replay that it was chosen with, in the plainest form: every score in one array, every list entry
+// looked at for each victim. It knows the keys that hold a slot and which of them are taken.
+struct ReplayedFade {
+    ReplayedFade(uint32_t rows, uint32_t experts) : experts(experts), score(size_t{rows} * experts, 0.0f), lists(rows) {}
+
+    void learn(const std::set<uint32_t> &cached, uint32_t row, const std::vector<float> &weights, uint32_t routed, uint32_t missed) {
+        misses += (float(missed) / float(routed) - misses) / 15;
+        const float keep = std::max(0.0f, 0.93f - 2.0f * std::max(0.0f, misses - 0.28f));
+        for (uint32_t e = 0; e < experts; ++e) {
+            float &s = score[size_t{row} * experts + e];
+            s = std::min(4.0f, s * keep + weights[e]);
+        }
+        lists[row].clear();
+        for (uint32_t key : cached)
+            if (key / experts == row) lists[row].insert(key);
+    }
+    uint32_t pick(const std::set<uint32_t> &busy) const {
+        uint32_t best = kNoSlot;
+        for (const auto &list : lists)
+            for (uint32_t key : list)
+                if (!busy.count(key) && (best == kNoSlot || score[key] < score[best])) best = key;
+        return best;
+    }
+    // An expert whose slot went to another one leaves its list for good.
+    void dropped(uint32_t key) { lists[key / experts].erase(key); }
+
+    const uint32_t experts;
+    float misses = 0;
+    std::vector<float> score;
+    std::vector<std::set<uint32_t>> lists;  // by layer, as of its last lookup
+};
+
+// Decode of random texts through the cache and through the replay's rule: the victims have to be the same ones in the same
+// order, with drafts, with guesses right and wrong, and after a change of text.
+void test_fade_replay(uint32_t capacity, uint32_t seed) {
+    constexpr uint32_t kLayers = 6, kExperts = 32, kTop = 8, kRound = 3;
+    Rig r(kLayers, kExperts);
+    auto c = config(capacity, kTop, 1, kRound, 4);
+    c.mtp_layers = 1;
+    Rig::counting = true;
+    r.must_make(c);
+    Rig::counting = false;
+    CHECK(r.cache->protect_decode(true, true) == capacity * 3 / 4 && r.cache->learns());
+    ReplayedFade rule(kLayers + 1, kExperts);
+    std::set<uint32_t> cached;
+    std::vector<uint32_t> victims;
+    std::mt19937 rng(seed);
+    std::string error;
+
+    // A text likes each expert more or less.
+    std::vector<double> liking(size_t{kLayers + 1} * kExperts);
+    const auto new_text = [&] { for (double &x : liking) x = std::pow(double(1 + rng() % 1000) / 1000, 6) + 0.002; };
+    const auto draw = [&](uint32_t row, uint32_t n) {
+        const auto from = liking.begin() + static_cast<std::ptrdiff_t>(size_t{row} * kExperts);
+        std::discrete_distribution<uint32_t> expert(from, from + kExperts);
+        std::vector<uint32_t> out;
+        while (out.size() < n)
+            if (const uint32_t e = expert(rng); std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+        return out;
+    };
+    const auto place = [&](uint32_t key, const std::set<uint32_t> &busy) {
+        if (cached.size() == capacity) {
+            const uint32_t victim = rule.pick(busy);
+            CHECK(victim != kNoSlot);
+            victims.push_back(victim);
+            rule.dropped(victim), cached.erase(victim);
+        }
+        cached.insert(key);
+    };
+    uint64_t came_true = 0, wrong = 0;
+    for (uint32_t forward = 0; forward < 90 && !g_failures; ++forward) {
+        if (forward % 45 == 0) new_text();
+        std::vector<std::vector<uint32_t>> routes;
+        for (uint32_t row = 0; row <= kLayers; ++row) routes.push_back(draw(row, 4 + rng() % (kTop - 3)));
+        std::vector<uint32_t> guesses;  // of the row at hand, those that were read
+        for (uint32_t row = 0; row <= kLayers; ++row) {
+            const auto key_of = [&](uint32_t at) { return ExpertKey::from_ordinal(kLayers, at, 0); };
+            std::vector<ExpertKey> keys;
+            std::set<uint32_t> busy;
+            for (uint32_t e : routes[row]) {
+                keys.push_back({key_of(row).group, key_of(row).layer, e});
+                if (cached.count(row * kExperts + e)) busy.insert(row * kExperts + e);
+            }
+            uint32_t missed = 0;
+            for (uint32_t e : routes[row]) {
+                const uint32_t key = row * kExperts + e;
+                const bool guessed = std::find(guesses.begin(), guesses.end(), e) != guesses.end();
+                came_true += guessed;
+                if (!cached.count(key)) place(key, busy), ++missed;
+                else missed += guessed;
+                busy.insert(key);
+            }
+            wrong += guesses.size();
+            RouteLease lease;
+            CHECK(r.cache->acquire(keys.data(), static_cast<uint32_t>(keys.size()), lease, error));
+
+            std::vector<float> weights(kExperts, 0.0f);
+            for (float &w : weights) w = rng() % 4 || row == kLayers ? 0.0f : 0.3f * float(rng() % 100) / 100;
+            for (uint32_t e : routes[row]) weights[e] = 1.0f;
+            uint32_t reported = 0;
+            for (const LeasedSlot &s : lease.slots()) reported += !s.cached || s.prefetched;
+            CHECK(reported == missed);
+            const auto routed = static_cast<uint32_t>(keys.size());
+            t_allocations_left = 0;
+            r.cache->learn(keys[0].group, keys[0].layer, weights.data(), routed, reported);
+            t_allocations_left = -1;
+            rule.learn(cached, row, weights, routed, missed);
+
+            guesses.clear();
+            if (row < kLayers) {
+                std::vector<ExpertKey> hints;
+                const std::vector<uint32_t> others = draw(row + 1, kRound);
+                for (uint32_t i = 0; i < kRound; ++i) {
+                    const uint32_t e = rng() % 2 ? routes[row + 1][i] : others[i];
+                    if (cached.count((row + 1) * kExperts + e) || std::find(guesses.begin(), guesses.end(), e) != guesses.end()) continue;
+                    place((row + 1) * kExperts + e, busy);
+                    busy.insert((row + 1) * kExperts + e);
+                    guesses.push_back(e), hints.push_back({key_of(row + 1).group, key_of(row + 1).layer, e});
+                }
+                CHECK(hints.empty() || r.cache->prefetch(hints.data(), static_cast<uint32_t>(hints.size()), error));
+            }
+            CHECK(r.cache->wait(lease, 5000, error) == WaitResult::kReady);
+            for (const LeasedSlot &s : lease.slots()) CHECK(r.holds(s));
+            r.cache->drain();  // so that a wrong guess has its slot for sure
+            r.cache->release(lease);
+        }
+    }
+    const CacheStats st = r.cache->stats();
+    CHECK(victims.size() > 300 && r.evicted == victims);
+    CHECK(st.prefetch_hits == came_true && came_true > 20 && wrong > came_true + 20 && st.prefetch_skipped == 0);
+    // Most valuable first, and every slot once.
+    std::vector<uint32_t> idle;
+    idle.reserve(capacity);
+    CHECK(r.cache->idle_order(idle) && idle.size() == capacity && std::set<uint32_t>(idle.begin(), idle.end()) == cached);
+    CHECK(std::is_sorted(idle.begin(), idle.end(), [&](uint32_t a, uint32_t b) {
+        return rule.score[a] != rule.score[b] ? rule.score[a] > rule.score[b] : a > b;
+    }));
+}
+
+// What reads or sets the order of the slots, while uses are counted and after.
+void test_fade_order() {
+    Rig::counting = true;
+    Rig r(2, 8), other(2, 8);
+    r.must_make(config(6, 2, 1, 2));
+    Rig::counting = false;
+    other.must_make(config(6, 2));
+    std::string error;
+    const auto manifest = [](Rig &rig) {
+        std::vector<uint64_t> keys(6);
+        keys.resize(rig.cache->manifest(keys.data(), 6));
+        return keys;
+    };
+    const auto count = [&](uint32_t layer, std::vector<uint32_t> routed) {
+        r.touch(layer, routed);
+        std::vector<float> weights(8, 0.0f);
+        for (uint32_t e : routed) weights[e] = 1.0f;
+        r.cache->learn(0, layer, weights.data(), static_cast<uint32_t>(routed.size()), 0);
+    };
+    const auto refused = [&](uint32_t layer, uint32_t expert) {
+        return !r.cache->set_recency({0, layer, expert}, ExpertCache::Recency::kLeastRecent) &&
+               !r.cache->set_recency({0, layer, expert}, ExpertCache::Recency::kMostRecent);
+    };
+    const uint64_t one = uint64_t{1} << 32;
+    r.touch(0, {0, 1});
+    r.touch(1, {2, 3});
+    r.touch(0, {4, 5});
+    const auto before = manifest(r);
+    CHECK(before == std::vector<uint64_t>({5, 4, one | 3, one | 2, 1, 0}));
+    CHECK(!r.cache->learns());
+    r.cache->learn(0, 0, nullptr, 2, 0);  // ignored
+    r.cache->protect_decode(true, true);
+    CHECK(manifest(r) == before);
+    count(0, {0, 1});
+    const auto counted = manifest(r);
+    CHECK(counted == std::vector<uint64_t>({1, 0, 5, 4, one | 3, one | 2}));
+    // The order is that of the counts, and nobody else may change it.
+    CHECK(refused(0, 1) && refused(1, 2) && manifest(r) == counted);
+
+    // A cache warmed from the saved keys holds the same experts in the same order.
+    CHECK(other.cache->warm(counted.data(), 6, error) == 6 && manifest(other) == counted);
+
+    // A slot that a failed load frees takes a warm key again, which is listed by its score.
+    r.store.flip.insert(r.store.key({0, 0, 6}));
+    RouteLease l;
+    CHECK(!r.lease(0, {6}, l, error));
+    r.cache->release(l);
+    CHECK(r.cache->free_slots() == 1 && r.evicted == std::vector<uint32_t>({8 + 2}));
+    const uint64_t back = one | 2;
+    CHECK(r.cache->warm(&back, 1, error) == 1 && manifest(r) == counted);
+
+    // A quarantined slot is never picked and leaves the order.
+    CHECK(r.lease(1, {2}, l, error));
+    r.cache->quarantine(l);
+    CHECK(r.find(1, 2) == kNoSlot && manifest(r).size() == 5);
+    r.touch(1, {7});
+    CHECK(r.find(1, 7) != kNoSlot && r.find(1, 3) == kNoSlot && r.cache->stats().quarantined_slots == 1);
+
+    // A prompt goes on with the LRU from there, and sets the order as it likes.
+    const auto last = manifest(r);
+    CHECK(r.cache->protect_decode(false) == 0 && !r.cache->learns() && manifest(r) == last);
+    CHECK(r.cache->set_recency({0, 0, 1}, ExpertCache::Recency::kLeastRecent));
+    r.touch(1, {0});
+    CHECK(r.find(0, 1) == kNoSlot);
+}
+
+// learn() runs without the cache's lock: a policy that asks the cache something there gets an answer.
+void test_learning_without_the_lock() {
+    struct Asking final : EvictionPolicy {
+        ExpertCache *cache = nullptr;
+        uint32_t learned = 0, published = 0;
+        LayerUse use;
+        const char *name() const override { return "asking"; }
+        void reset(uint32_t) override {}
+        void inserted(uint32_t) override {}
+        void used(uint32_t) override {}
+        void demoted(uint32_t) override {}
+        void removed(uint32_t) override {}
+        void visit(const std::function<void(uint32_t)> &) const override {}
+        bool pick(const std::function<bool(uint32_t)> &, uint32_t &) override { return false; }
+        bool learns() const override { return true; }
+        void learn(const LayerUse &u) override { learned += cache->free_slots(), use = u; }
+        void publish() override { ++published; }
+    };
+    Rig r(3, 8);
+    auto c = config(5, 2);
+    c.slot_bytes = kSlot, c.layers = 3, c.experts = 8, c.mtp_layers = 1;
+    r.buffer.assign(5 * kSlot, 0);
+    auto policy = std::make_unique<Asking>();
+    Asking &asked = *policy;
+    std::string error;
+    CHECK(ExpertCache::create(c, r.buffer.data(), r.buffer.size(), r.store, r.store, r.binder, std::move(policy), r.cache, error));
+    asked.cache = r.cache.get();
+    const float weights[8] = {};
+    r.cache->learn(1, 0, weights, 2, 1);
+    CHECK(asked.learned == 5 && asked.published == 1 && asked.use.row == 3 && asked.use.weights == weights);
+    CHECK(asked.use.routed == 2 && asked.use.missed == 1);
+}
+
+// One thread decodes and learns while others look at the order and use the cache themselves.
+void test_fade_threads() {
+    Rig::counting = true;
+    Rig r(4, 32);
+    r.must_make(config(24, 4, 3, 4, 4));
+    Rig::counting = false;
+    r.cache->protect_decode(true, true);
+    std::atomic<bool> stop{false}, ok{true};
+    std::vector<std::thread> others;
+    others.emplace_back([&] {
+        std::vector<uint32_t> idle;
+        idle.reserve(24);
+        std::vector<uint64_t> keys(24);
+        while (!stop) r.cache->idle_order(idle), ok = ok && r.cache->manifest(keys.data(), 24) <= 24;
+    });
+    others.emplace_back([&] {
+        std::mt19937 rng(3);
+        std::string error;
+        while (!stop) {
+            RouteLease l;
+            ok = ok && r.lease(3, {static_cast<uint32_t>(rng() % 32)}, l, error) && r.holds(l.slots()[0]);
+            r.cache->release(l);
+        }
+    });
+    std::mt19937 rng(4);
+    std::string error;
+    for (uint32_t i = 0; i < 1500; ++i) {
+        const uint32_t layer = i % 3, a = rng() % 8, b = 8 + rng() % 24;
+        RouteLease l;
+        CHECK(r.lease(layer, {a, b}, l, error));
+        std::vector<float> weights(32, 0.0f);
+        weights[a] = weights[b] = 1.0f;
+        uint32_t missed = 0;
+        for (const LeasedSlot &s : l.slots()) missed += !s.cached || s.prefetched;
+        r.cache->learn(0, layer, weights.data(), 2, missed);
+        const uint32_t x = rng() % 8, y = 8 + rng() % 24;
+        CHECK(r.prefetch((layer + 1) % 3, {x, y}, error));
+        for (const LeasedSlot &s : l.slots()) CHECK(r.holds(s));
+        r.cache->release(l);
+    }
+    stop = true;
+    for (std::thread &t : others) t.join();
+    r.cache->drop_prefetch();
+    r.cache->drain();
+    CHECK(ok && r.cache->stats().failed_loads == 0 && r.binder.all_bytes_ok());
 }
 
 // ---- the cache ----
@@ -846,6 +1231,31 @@ void test_guess_order() {
     r.touch(0, {2, 7});
     CHECK(r.find(0, 0) != kNoSlot && r.find(0, 1) != kNoSlot && r.find(0, 6) == kNoSlot);
     CHECK(r.cache->stats().prefetch_hits == 1 && r.cache->stats().wasted_prefetches == 1);
+}
+
+// A guess that comes true is no miss: the adaptive limit stays, and with it every protected slot.
+void test_guess_keeps_the_limit() {
+    Rig r(1, 10);
+    r.must_make(config(8, 2, 1, 2, 2));
+    const auto order = [&] {
+        uint64_t keys[8] = {};
+        CHECK(r.cache->manifest(keys, 8) == 8);
+        return std::vector<uint64_t>(keys, keys + 8);
+    };
+    for (uint32_t e = 0; e < 8; e += 2) r.touch(0, {e, e + 1});
+    CHECK(r.cache->protect_decode(true, true) == 6);
+    r.touch(0, {0, 1});
+    r.touch(0, {2, 3});
+    CHECK(order() == std::vector<uint64_t>({3, 2, 1, 0, 7, 6, 5, 4}));
+    std::string error;
+    CHECK(r.prefetch(0, {8}, error));
+    r.cache->drain();
+    r.touch(0, {8});
+    CHECK(r.cache->stats().prefetch_hits == 1);
+    CHECK(order() == std::vector<uint64_t>({3, 2, 1, 0, 8, 7, 6, 5}));
+    // A miss takes five of the six protected slots.
+    r.touch(0, {9});
+    CHECK(order() == std::vector<uint64_t>({3, 9, 2, 1, 0, 8, 7, 6}));
 }
 
 void test_forward_leases() {
@@ -1242,6 +1652,7 @@ void test_guesses_yield() {
     // A guess under way that a lookup now waits for counts as well: the last guess stays queued behind it.
     r.store.wait_entered(p1);
     while (r.store.read_order().size() < 4) std::this_thread::yield();
+    while (r.binder.of(p2).size() < 2) std::this_thread::yield();  // or the lookup below cancels its read
     CHECK(r.prefetch(1, {3}, error));
     while (r.store.read_order().size() < 5) std::this_thread::yield();
     ExpertKey late[1] = {{0, 1, 1}};
@@ -1869,24 +2280,13 @@ void test_fault_source() {
     CHECK(load() && cache->stats().failed_loads == 0 && cache->stats().loads == 1);
 }
 
-}  // namespace
-
-int main(int argc, char **argv) {
-    const bool tmp = argc == 3 && strcmp(argv[1], "--tmp") == 0;
-    if (argc != 1 && !tmp) {
-        fprintf(stderr, "usage: test_cache [--tmp DIR]\n");
-        return 2;
-    }
-    test_slot_crc();
-    test_slot_table();
-    test_lru_policy();
-    test_segmented_lru();
+// Everything that holds whatever the cache evicts by, with the policy that Rig::counting names.
+void test_cache_rules() {
     test_setup_refusals();
     test_load_and_hit();
     test_side_data();
     test_reader_wakeup();
     test_free_only_prefetch();
-    test_guess_order();
     test_manifest();
     test_forward_leases();
     test_acquire_refusals();
@@ -1905,6 +2305,35 @@ int main(int argc, char **argv) {
     test_interrupted_scheduling();
     test_close_with_loads();
     test_threads();
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const bool tmp = argc == 3 && strcmp(argv[1], "--tmp") == 0;
+    if (argc != 1 && !tmp) {
+        fprintf(stderr, "usage: test_cache [--tmp DIR]\n");
+        return 2;
+    }
+    test_slot_crc();
+    test_slot_table();
+    test_lru_policy();
+    test_segmented_lru();
+    test_fade_policy();
+    for (uint32_t seed : {1u, 2u}) {
+        test_fade_replay(80, seed);
+        test_fade_replay(12, seed);
+    }
+    test_fade_order();
+    test_learning_without_the_lock();
+    test_fade_threads();
+    test_guess_order();
+    test_guess_keeps_the_limit();
+    for (bool counting : {false, true}) {
+        Rig::counting = counting;
+        test_cache_rules();
+    }
+    Rig::counting = false;
     test_fault_source();
     if (tmp) test_posix_files(argv[2]);
     if (g_failures) {

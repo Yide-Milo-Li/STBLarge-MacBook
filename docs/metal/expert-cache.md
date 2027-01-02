@@ -69,8 +69,8 @@ The decoder uses `Admission::kFreeOnly`. The cache checks for a full round of fr
 The `acquire` of the guessed layer settles its guesses:
 
 - A routed guess counts as a prefetch hit. If its read is still queued or under way, the lookup joins it and the read moves ahead of every guess.
-- With a [protected segment](prefill.md#segmented-lru-in-decode), a routed guess stands where a miss would, behind the slots that were routed twice.
-- A guess that was read and not routed is wasted and becomes least recently used. If no reader has started it, its read is dropped and the slot is free at once. If the read is under way, the slot stays taken until the read lands and is then freed without binding, unless a lookup or a new guess asked for the key in the meantime. The cache counts such a read in `revived_reads`.
+- With a [protected segment](prefill.md#segmented-lru-in-decode), a routed guess stands where a miss would, behind the slots that were routed twice. It is no miss, so the limit of the segment stays as it is.
+- A guess that was read and not routed is wasted and becomes least recently used, or with [fading counts](prefill.md#fading-counts-in-decode) keeps the low score of an expert that is seldom used. If no reader has started it, its read is dropped and the slot is free at once. If the read is under way, the slot stays taken until the read lands and is then freed without binding, unless a lookup or a new guess asked for the key in the meantime. The cache counts such a read in `revived_reads`.
 
 `drop_prefetch` settles every outstanding guess as not routed.
 
@@ -139,6 +139,11 @@ hits move to a protected prefix of the same list and misses enter immediately be
 slot becomes the newest unprotected one. With MTP the limit falls on misses and recovers on hits. Eviction still scans from the back and skips ineligible slots in both segments.
 Protection changes eviction order without pinning keys, allocating a second list or displacing any slots.
 
+With [fading counts](prefill.md#fading-counts-in-decode) the decoder tells the policy after each `acquire` what the layer used and
+what it nearly used (`ExpertCache::learn`). The policy works out the layer's new scores and their order without the cache's lock
+and takes it only to put them in force. A victim is then the best of one candidate a layer. All memory is allocated at open,
+about 290 KB. `set_recency` refuses while uses are counted, since only a prompt may set the order.
+
 ## Metal side
 
 [ExpertStream](../../stbl/models/qwen4_moe/metal/expert_stream.h) owns the cache buffer, the exceptions and the cache for Qwen4's routed experts. After `wait` reports a lease ready, `ready_slots` turns it into the `ReadyExpertSlot` values the encoders take:
@@ -204,7 +209,7 @@ Every method may be called from any thread. The binder and the byte source's `re
 make -C stbl/metal/cache test-host test-sanitize
 ```
 
-`test-sanitize` runs the address and undefined-behavior build, then the thread-sanitizer build. Both need no device. [test_cache.cpp](../../stbl/metal/tests/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, four threads that evict and reuse slots under each other, real files through `PosixFiles`, and the [fault source](../../stbl/metal/cache/fault_source.h).
+`test-sanitize` runs the address and undefined-behavior build, then the thread-sanitizer build. Both need no device. [test_cache.cpp](../../stbl/metal/tests/cache/test_cache.cpp) uses a fake store and a fake binder and covers the slot table, the LRU order, every refusal at setup and at lookup, the victims of fading counts against those of a plain model of the rule, pins against eviction, each load failure, reuse and stale pins, quarantine, the two read priorities, prefetch cancellation, four threads that evict and reuse slots under each other, real files through `PosixFiles`, and the [fault source](../../stbl/metal/cache/fault_source.h).
 
 On Apple silicon, with the pinned checkpoint and its stores:
 

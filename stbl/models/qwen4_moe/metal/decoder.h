@@ -438,6 +438,9 @@ private:
     bool submit(uint32_t layer, uint8_t part, bool reads_slots, const Encode &encode, DecodeTokenReport &report, std::string &error);
     // Commits the early batch of the layer that lease_ was just acquired for, if that is worth it.
     bool submit_early(uint32_t layer, DecodeTokenReport &report, std::string &error);
+    // Tells an eviction policy that counts uses what lease_ was just acquired for. `logits`: the layer's own router, a
+    // row for each column, or null to count the routes alone.
+    void count_uses(const uint16_t *logits, uint32_t columns);
     // Waits for a batch of submit() and applies the fault hooks.
     bool complete(stbl::metal::compute::CommandBatch &batch, uint32_t layer, stbl::metal::compute::GemvTiming &timing,
                   std::string &error);
@@ -499,6 +502,8 @@ private:
     std::array<uint32_t, kForwardWidth> early_ranks_ = {};  // by column, the ranks it projects, one bit each
     std::chrono::steady_clock::time_point early_start_, loaded_at_;  // its commit, the end of the wait for the slots
     EarlyExperts early_total_;
+    uint64_t counted_lookups_ = 0;  // by count_uses(), and the time it took
+    double count_us_ = 0.0;
     std::chrono::steady_clock::time_point token_start_;
     std::vector<ReadyExpertSlot> slots_;
     CommitHook hook_;

@@ -597,6 +597,7 @@ bool ExpertCache::create(const CacheConfig &config, uint8_t *buffer, uint64_t bu
     }
     auto impl = std::make_unique<Impl>(config, buffer, side, catalog, source, binder, std::move(policy));
     if (!impl->table.init(config.capacity, keys, error)) return false;
+    impl->policy->attach(impl->table);
     impl->policy->reset(config.capacity);
     impl->load_of.resize(config.capacity);
     impl->pending.reserve(config.prefetch_round);
@@ -690,8 +691,9 @@ bool ExpertCache::acquire(const ExpertKey *keys, uint32_t count, RouteLease &lea
     for (uint32_t i = 0; i < count; ++i) {
         ++m.stats.lookups;
         if (slots[i].cached) {
-            // A guess that came true replaces a miss. It has not been routed twice yet.
-            if (slots[i].prefetched) m.policy->inserted(slots[i].slot);
+            // A guess that came true stands where a miss would, since it has not been routed twice yet. But nothing missed
+            // it, so it does not lower the limit of the protected slots.
+            if (slots[i].prefetched) m.policy->guessed(slots[i].slot);
             else m.policy->used(slots[i].slot);
             ++(slots[i].prefetched ? m.stats.prefetch_hits : m.stats.hits);
             if (keys[i].group == 1) ++m.stats.draft_hits;
@@ -878,6 +880,16 @@ uint32_t ExpertCache::protect_decode(bool enabled, bool adaptive) {
     return m.policy->protect(n, adaptive);
 }
 
+bool ExpertCache::learns() const { return impl_->policy->learns(); }
+
+void ExpertCache::learn(uint32_t group, uint32_t layer, const float *weights, uint32_t routed, uint32_t missed) {
+    Impl &m = *impl_;
+    if (!m.policy->learns() || !routed) return;
+    m.policy->learn({static_cast<uint32_t>(ExpertKey{group, layer, 0}.ordinal(m.cfg.layers)), weights, routed, missed});
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.policy->publish();
+}
+
 void ExpertCache::missing(uint32_t group, uint32_t layer, std::vector<uint8_t> &out) const {
     Impl &m = *impl_;
     out.assign(m.cfg.experts, 0);
@@ -971,7 +983,7 @@ bool ExpertCache::set_recency(const ExpertKey &key, Recency recency) {
     if (!m.check_key(key, ignored)) return false;
     std::lock_guard<std::mutex> lock(m.mu);
     const uint32_t slot = m.table.find(m.index(key));
-    if (!m.table.evictable(slot)) return false;
+    if (!m.table.evictable(slot) || m.policy->learns()) return false;
     if (recency == Recency::kMostRecent) m.policy->used(slot);
     else m.policy->demoted(slot);
     return true;

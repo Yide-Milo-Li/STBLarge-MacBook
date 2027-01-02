@@ -90,9 +90,14 @@ Qwen4Decoder::Qwen4Decoder(const Dispatcher &dispatcher, ExpertStream &stream) :
 Qwen4Decoder::~Qwen4Decoder() {
     const char *stats = std::getenv("STBL_METAL_WAIT_STATS");
     const EarlyExperts &e = early_total_;
-    if (!e.batches || !stats || strcmp(stats, "1")) return;
+    if (!stats || strcmp(stats, "1")) return;
+    const char *group = weights_.shape.ple_layer < layers_ ? "main" : "mtp";
+    if (counted_lookups_)
+        fprintf(stderr, "[metal-fade] %s lookups %llu cpu_us_each %.2f\n", group, static_cast<unsigned long long>(counted_lookups_),
+                count_us_ / double(counted_lookups_));
+    if (!e.batches) return;
     fprintf(stderr, "[metal-early] %s batches %llu experts %llu jobs %llu gpu_ms %.1f overtaken %llu idle_ms %.1f\n",
-            weights_.shape.ple_layer < layers_ ? "main" : "mtp", static_cast<unsigned long long>(e.batches),
+            group, static_cast<unsigned long long>(e.batches),
             static_cast<unsigned long long>(e.experts), static_cast<unsigned long long>(e.jobs), e.gpu_us * 1e-3,
             static_cast<unsigned long long>(e.overtaken), e.idle_us * 1e-3);
 }
@@ -955,6 +960,23 @@ bool Qwen4Decoder::prefetch_likely(uint32_t layer, uint32_t columns, DecodeToken
     return slots.prefetch(keys.data(), static_cast<uint32_t>(keys.size()), why);
 }
 
+void Qwen4Decoder::count_uses(const uint16_t *logits, uint32_t columns) {
+    cache::ExpertCache &slots = stream_.cache();
+    const std::vector<cache::LeasedSlot> &leased = lease_.slots();
+    if (leased.empty() || !slots.learns()) return;
+    const auto start = Clock::now();
+    float weights[kMaxRouterExperts] = {};
+    if (logits) near_routes(logits, columns, shape().experts, shape().top_k, weights);
+    uint32_t missed = 0;
+    for (const cache::LeasedSlot &s : leased) {
+        weights[s.key.expert] = 1.0f;
+        missed += !s.cached || s.prefetched;
+    }
+    slots.learn(leased[0].key.group, leased[0].key.layer, weights, static_cast<uint32_t>(leased.size()), missed);
+    ++counted_lookups_;
+    count_us_ += us_since(start);
+}
+
 bool Qwen4Decoder::release_routes(std::string &error) {
     if (lease_.empty()) return true;
     if (!lease_read_) {
@@ -1282,6 +1304,7 @@ bool Qwen4Decoder::run(const int64_t *tokens, uint32_t count, int32_t *next, Dec
         // Before the guesses: their reads cannot start yet, but the device can.
         if (!submit_early(layer, report, error)) return false;
         start = Clock::now();
+        count_uses(logits, count);  // before a guess looks for a victim
         // Demand may have taken the last free slots. Never evict for a guess.
         // A prediction is only a hint. The next layer selects its own ranks.
         if (fill && slots_cache.free_slots() >= round) {
