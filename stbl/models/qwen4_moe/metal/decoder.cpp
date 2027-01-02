@@ -670,6 +670,7 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
         const LayerArea &prev = layout_.layers[layer - 1];
         HcCombineNormView v;
         v.combine.x = at(prev.res), v.combine.o = at(prev.moe_out), v.combine.inj = at(prev.mlp.inj), v.combine.out = at(a.h);
+        if (tile_) v.combine.x = tile_->res, v.combine.o = tile_->out, v.combine.inj = tile_->inj;
         v.weight = w.attn.norm, v.n = at(a.attn.n), v.trace = at(a.attn.trace);
         if (columns_) {
             if (ple ? !encode_hc_combine_columns(disp_, batch, s, v.combine, columns_, err)
@@ -683,6 +684,7 @@ bool Qwen4Decoder::encode_entry(uint32_t layer, CommandBatch &batch, ComputeErro
         p.weights = ple_;
         p.x = at(a.h), p.rows = at(a.rows), p.ring = {&state_, layout_.ple_ring}, p.scratch = at(a.ple), p.out = at(a.ple_out);
         p.position = position_;
+        if (tile_) p.history = tile_->ple_history;
         if (columns_ ? !encode_ple_columns(disp_, batch, s, p, columns_, err) : !encode_ple(disp_, batch, s, p, err)) return false;
         STBL_PREFILL_OBSERVE(trace->mark(batch, "entry"));
     }
@@ -817,13 +819,14 @@ bool Qwen4Decoder::encode_exit(uint32_t layer, bool project_next, CommandBatch &
     const uint64_t vec = uint64_t{s.hidden} * 2;
     HcCombineNormView v;
     v.combine.x = at(layer == s.ple_layer ? a.ple_out : a.h), v.combine.o = at(a.att), v.combine.inj = at(a.attn.inj);
-    v.combine.out = at(a.res);
+    v.combine.out = tile_ ? tile_->res : at(a.res);
     v.weight = w.mlp.norm, v.n = at(a.mlp.n), v.trace = at(a.mlp.trace);
     if (columns_ ? !encode_hc_combine_norm_columns(disp_, batch, s, v, columns_, err)
                  : !encode_hc_combine_norm(disp_, batch, s, v, err)) return false;
     HcMixView m;
     m.weights = w.mlp.mix;
     m.n = at(a.mlp.n), m.scratch = at(a.mlp.mix), m.x = at(a.mlp.x), m.inj = at(a.mlp.inj);
+    if (tile_) m.x = tile_->x, m.inj = tile_->inj;
     if (columns_ ? !encode_hc_mix_columns(disp_, batch, s, m, columns_, err) : !encode_hc_mix(disp_, batch, s, m, err)) return false;
     ForwardProfile::Scope projections(batch, forward_profile_ ? &forward_profile_->layers[layer].router_shared : nullptr);
     STBL_PREFILL_OBSERVE(trace->mark(batch, "router_shared"));
@@ -1025,14 +1028,16 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
         early_start_ = Clock::now();
         report.encode_us += encode_us;
         // Its GPU time is not known yet and goes to the report only.
-        STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now(); trace->submitted(batch.dispatches(), 0, encode_us));
+        STBL_PREFILL_OBSERVE(trace->committed(batch, encode_us));
         return true;
     }
     submitted_ = true;
+    STBL_PREFILL_OBSERVE(trace->committed(batch, encode_us));
     GemvTiming timing;
     const auto wait_start = forward_profile_ ? Clock::now() : Clock::time_point{};
     STBL_PREFILL_OBSERVE(trace->wait_start = Clock::now());
     if (!complete(batch, layer, timing, error)) return false;
+    STBL_PREFILL_OBSERVE(trace->completed(batch, timing.dispatches, timing.gpu_seconds * 1e6, timing.end_seconds * 1e6));
     if (forward_profile_) {
         const double commit_us = std::chrono::duration<double, std::micro>(wait_start - commit_start).count();
         forward_profile_->submits.push_back({timing.dispatches, commit_us, us_since(wait_start)});
@@ -1041,6 +1046,7 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
         // The device ran it first, so this does not block. Its error would make the batch above meaningless.
         GemvTiming before;
         if (!complete(early_, layer, before, error)) return false;
+        STBL_PREFILL_OBSERVE(trace->completed(early_, before.dispatches, before.gpu_seconds * 1e6, before.end_seconds * 1e6));
         const double idle_us = std::chrono::duration<double, std::micro>(loaded_at_ - early_start_).count() - before.end_seconds * 1e6;
         report.dispatches += before.dispatches;
         report.gpu_us += before.gpu_seconds * 1e6;
@@ -1052,7 +1058,6 @@ bool Qwen4Decoder::submit(uint32_t layer, uint8_t part, bool reads_slots, const 
     }
     submitted_ = false;
     if (reads_slots) lease_read_ = true;
-    STBL_PREFILL_OBSERVE(trace->submitted(timing.dispatches, timing.gpu_seconds * 1e6, encode_us));
     ++report.batches;
     report.dispatches += timing.dispatches;
     report.gpu_us += timing.gpu_seconds * 1e6;

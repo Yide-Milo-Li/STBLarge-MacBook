@@ -19,6 +19,7 @@ class PrefillRetention {
 
     uint32_t layers_, experts_, ranks_, slots_;
     uint32_t boundary_ = 0;
+    size_t unrouted_ = 0;  // keys at the end of order_ that no read ahead may evict
     uint64_t origin_ = 0, shift_ = 0;
     std::vector<uint64_t> last_;
     std::vector<uint32_t> order_;
@@ -56,6 +57,14 @@ class PrefillRetention {
         return order_.size() < capacity ? 0 : last_[order_.front()];
     }
 
+    // Later layers still end one span earlier. Compare them at equal
+    // progress, keeping the absolute stamps intact for the final LRU.
+    void advance(uint32_t layer, size_t positions) {
+        boundary_ = (layer + 1) * experts_;
+        const auto tiles = (positions + kForwardWidth - 1) / kForwardWidth;
+        shift_ = tiles * layers_ * kForwardWidth * ranks_;
+    }
+
 public:
     static uint64_t bytes(const Config &cfg) {
         return (uint64_t{cfg.layers} + cfg.mtp_layers) * cfg.experts * sizeof(uint64_t) +
@@ -90,6 +99,29 @@ public:
         return true;
     }
 
+    // Optional, before observe(): allows prepare_ahead() while only some tiles of the layer are routed.
+    // Any cached expert of the layer may still turn out to be a hit, so all of them stay.
+    void begin(uint32_t layer, size_t positions) {
+        advance(layer, positions);
+        const auto own = std::partition(order_.begin(), order_.end(), [&](uint32_t id) { return id / experts_ != layer; });
+        unrouted_ = order_.end() - own;
+        std::make_heap(order_.begin(), own, newer());
+    }
+
+    // Like prepare() for one miss. False if only experts of the layer could go.
+    bool prepare_ahead(Cache &cache) {
+        if (cache.free_slots()) return true;
+        const size_t others = order_.size() - unrouted_;
+        if (!others) return false;
+        std::pop_heap(order_.begin(), order_.begin() + others, newer());
+        const uint32_t victim = order_[others - 1];
+        order_[others - 1] = order_.back();
+        order_.pop_back();
+        if (!cache.set_recency(key(victim), Cache::Recency::kLeastRecent))
+            throw std::logic_error("prefill eviction candidate is unavailable");
+        return true;
+    }
+
     void observe(uint32_t layer, uint64_t first, const std::vector<RouteSelection> &routes) {
         if (layer >= layers_ || ranks_ > kMaxRoutedExperts || first % kForwardWidth)
             throw std::logic_error("bad retention dimensions");
@@ -107,11 +139,8 @@ public:
                 if (last <= tile) last = tile + pos % kForwardWidth * ranks_ + r + 1;
             }
         }
-        // Later layers still end one span earlier. Compare them at equal
-        // progress, keeping the absolute stamps intact for the final LRU.
-        boundary_ = (layer + 1) * experts_;
-        const auto tiles = (routes.size() + kForwardWidth - 1) / kForwardWidth;
-        shift_ = tiles * layers_ * kForwardWidth * ranks_;
+        advance(layer, routes.size());
+        unrouted_ = 0;
 
         // Each layer leases its union exactly once, hits first. Its hits
         // become eviction candidates again only as those leases finish.

@@ -14,6 +14,7 @@ struct PrefillSlot {
     stbl::metal::cache::ExpertKey key;
     uint64_t last_use = 0;  // zero is empty, larger is more recent
     bool pinned = false;    // an existing owner may share a hit, never lose its slot
+    uint32_t late = 0;      // of a resident: its place among the reads that may still run, from 1
 };
 
 struct PrefillPlan {
@@ -28,7 +29,7 @@ namespace prefill {
 using Pair = ForwardExpert::Pair;
 
 struct Group {
-    uint32_t id = 0;
+    uint32_t id = 0, late = 0;
     size_t begin = 0, count = 0;  // contiguous (position, rank) pairs
     size_t slot = SIZE_MAX;
     bool hit = false, already_pinned = false;
@@ -100,13 +101,16 @@ void schedule(const ModelShape &s, uint32_t layer, uint64_t clock, const std::ve
             auto &g = groups.at(slot.key.expert);
             g.slot = i;
             g.hit = true;
+            g.late = slot.late;
         }
     }
     groups.erase(std::remove_if(groups.begin(), groups.end(), [](const Group &g) { return !g.count; }), groups.end());
     // As in core/prefill_pass.cu, consume residents first, then read the
     // most-used experts first, breaking count ties by ascending expert ID.
+    // Residents whose reads may still run come in between, in the order of those reads.
     std::sort(groups.begin(), groups.end(), [](const Group &a, const Group &b) {
         if (a.hit != b.hit) return a.hit;
+        if (a.late != b.late) return a.late < b.late;
         return a.count != b.count ? a.count > b.count : a.id < b.id;
     });
     for (size_t first = 0; first < groups.size();) {

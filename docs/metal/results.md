@@ -314,8 +314,8 @@ after the wait are shorter, so the [guesses](#guesses-in-decode) have less time 
 
 ## Layer-wise prefill by default
 
-[Layer-wise prefill](prefill.md) with the pipeline and retention is the default on the 48 GiB M5 Pro. It replaced prefill in chunks of
-eight positions. Each run is a fresh process with resident KV that reads a prompt and generates 512 tokens, with drafts unless the row
+[Layer-wise prefill](prefill.md) with the pipeline and retention replaced prefill in chunks of eight positions as the default on the
+48 GiB M5 Pro. By now [overlapping work](#overlapping-work-in-prefill) has nearly halved these times again. Each run is a fresh process with resident KV that reads a prompt and generates 512 tokens, with drafts unless the row
 says otherwise. At equal memory the chunks have 15 more expert slots, which is the 64 MiB of a span. Rows show chunks → layer-wise as
 the means of two runs each, in mirrored order. The row of code with 4,096 tokens has the medians of six runs each, and the one with
 32,000 tokens has one run each.
@@ -351,6 +351,33 @@ The groups of the first session ran the code of `e07b8d89` with the switches set
 tokens of code ran `5c10da8e`, where the pipeline and retention are on without a switch. A group of code with 32,000 tokens did not finish.
 Not compared here are more than 32,000 tokens, and more than 4,096 without drafts.
 
+### Overlapping work in prefill
+
+While a prompt of 4,096 tokens of code took 38.4 s, the GPU worked for 19.9 s and waited for 18.5 s. Three switches, on by default on the 48 GiB
+M5 Pro, [give it the next work in advance](prefill.md#work-ahead). With them it works for 20.1 s and waits for 1.2 s. Rows show the switches
+off → on, in mirrored order, as means of two runs each or medians of three. The slots are those of the runs above, where the row does not say otherwise.
+
+| Input, tokens | Prefill, s | Change | First 128, tok/s | Next 128, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Code, 512 | 5.6 → 2.9 | -49% | 30.0 → 30.3 | 30.5 → 30.5 |
+| Code, 4,096 | 38.1 → 21.3 | -44% | 30.0 → 30.1 | 29.2 → 29.3 * |
+| Prose, 4,096 | 36.4 → 21.0 | -42% | 27.9 → 27.9 | 27.6 → 27.6 |
+| Prose, 4,096, no drafts | 36.0 → 20.6 | -43% | 21.1 → 21.1 | 21.5 → 21.5 |
+| Prose, 3,072, then 1,024 appended | 38.3 → 21.7 | -43% | 26.1 → 26.1 | 27.9 → 27.7 |
+| Code, 8,192 | 74.6 → 42.2 | -43% | 36.5 → 36.6 | 46.1 → 46.4 |
+| Code, 4,096, default slots | 37.8 → 21.1 | -44% | 39.9 → 36.7 | 33.7 → 33.5 |
+| Prose, 4,096, default slots | 36.6 → 21.0 | -43% | 29.7 → 29.4 | 29.4 → 29.2 |
+
+All runs of a prompt gave the same tokens, logits and saved state. The star marks a row in which one of the three runs had a slow window (24.3 tok/s).
+
+- **Each switch helps, and together they help most.** One run each of the 4,096 tokens of code took 37.7 s without them, 29.3 s with
+  dense tiles ahead, 25.7 s with experts ahead added, 26.3 s with reads ahead added instead, and 22.0 s with all three.
+- **The 8% at the default slots come from the depth of the drafts.** That rule has two stable states for this text, 73 to 75 rounds for the
+  256 tokens at 40 tok/s, or 82 to 84 rounds at 36.7. Small differences in time decide between them. Other runs without the switches
+  landed in the slower state too. The output is the same in both.
+
+Code with 8,192 tokens and the default slots was not compared. The guard excluded those runs three times, for the CPU load of other programs and for swapins.
+
 ### Short prompts
 
 Through the HTTP server with the default slots and drafts, with the engine of `7625a27c`. Each row has two runs a setting, in the order layer-wise,
@@ -375,12 +402,29 @@ the first message after a start. The others found the experts of the messages be
 | | 204 | 4.25 | 2.37 | -44% |
 | | 408 | 7.80 | 3.85 | -51% |
 
-So the default uses chunks for fewer than 64 new tokens if they continue a conversation or if more than half of the cache is empty. Not in the
+So the default used chunks for fewer than 64 new tokens if they continued a conversation or if more than half of the cache was empty. Not in the
 table are messages with similar results and two, of 51 and 75 tokens, where one of the four runs took 0.6 s longer. These runs had no memory
 guard. In the two of three sessions where it was counted, macOS compressed memory and wrote 13 pages out, without swapouts.
 
 With this rule, at `3044cbfa`, another session compared chunks, layer-wise and the default on ten messages of 34 to 112 new tokens, two runs each.
 On no message was the default more than 0.03 s slower than the faster of the two.
+
+With [overlapping work](#overlapping-work-in-prefill) the limit is 40 tokens. Times through the library with the default slots and drafts, in
+seconds. Rows that continue a sequence are medians of eight prompts, the others show both runs:
+
+| Prompt | New tokens | Chunks | Layer-wise before | With overlapping work |
+| --- | ---: | ---: | ---: | ---: |
+| Continues a sequence | 12 | 0.20 | 0.31 | 0.31 |
+| | 24 | 0.35 | 0.49 | 0.41 |
+| | 36 | 0.52 | 0.67 | 0.51 |
+| | 48 | 0.83 | 0.75 | 0.64 |
+| | 64 | 1.15 | 1.27 | 1.07 |
+| | 96 | 1.80 | 1.95 | 1.39 |
+| First after a start | 24 | 1.23, 1.23 | 1.47, 1.49 | 1.39, 1.40 |
+| | 48 | 1.66, 1.67 | 1.90, 2.22 | 1.74, 1.73 |
+| | 96 | 3.14, 2.59 | 2.48, 2.49 | 2.02, 2.04 |
+
+The first prompt after a start would still gain 0.08 s from chunks at 48 tokens. One limit for both cases is simpler.
 
 ## Memory
 

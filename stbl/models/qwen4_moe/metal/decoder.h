@@ -100,7 +100,7 @@ struct Qwen4DecoderConfig {
     // Charge staging to the startup budget even if no query needs it yet.
     bool lazy_staging = false;
     bool balance_prefill = false;
-    // Layer-wise prefill, its read-ahead and its retention are on unless the environment turns them off.
+    // Layer-wise prefill, its read-ahead, its retention and its work ahead are on unless the environment turns them off.
     bool layer_prefill = false;
     // While a layer waits for expert reads, the device already projects the experts that are ready, if
     // they have at least this many jobs, one for each position that an expert is for. 0 turns it off.
@@ -168,6 +168,15 @@ struct DecodeLayout {
     MoeSublayerLayout moe;
 };
 
+// What a tile of the layer-wise prefill shares with the tiles and layers after it (layer_prefill.cpp). While one is
+// set, the encoders of a layer bind these vectors of its positions in place of their own in the work buffer.
+struct PrefillTile {
+    stbl::metal::compute::DeviceSpan res, inj;  // the write-back of the layer before, then that of this layer
+    stbl::metal::compute::DeviceSpan out;       // the MoE output of the layer before
+    stbl::metal::compute::DeviceSpan x, logits, shared, gate;
+    stbl::metal::compute::DeviceSpan ple_history;  // PleView::history
+};
+
 // One submission of a token.
 struct DecodeBatchTime {
     uint32_t layer = 0;     // the layer the batch begins; the layer count for the head
@@ -196,7 +205,7 @@ struct DecodeTokenReport {
 
     double wall_us = 0.0;       // the whole token
     double gpu_us = 0.0;        // the command buffers' GPU time
-    double batch_us = 0.0;      // commit through completion, summed over the batches
+    double batch_us = 0.0;      // commit through completion, summed over the batches. Of batches ahead only the wait
     double read_wait_us = 0.0;  // inside ExpertCache::wait
     double row_wait_us = 0.0;   // inside RowReader::wait
     double select_us = 0.0;     // select_routes and the QSA block lists
@@ -205,6 +214,7 @@ struct DecodeTokenReport {
     double head_us = 0.0;       // host logit scan or finite-range checks
     bool head_skipped = false;  // a prompt prefix whose vocabulary projection was proved unnecessary
     uint32_t prefill_spans = 0;
+    uint32_t batches_ahead = 0;  // of a layer-wise prefill, committed while the one before was in flight
     uint32_t span_capacity = 0;
     uint64_t span_bytes = 0;
     uint32_t retention_slots = 0;
@@ -462,6 +472,7 @@ private:
     const char *trace_feed_ = nullptr;
     // Keep the pass buffer alive if a routed submission lost completion.
     stbl::metal::compute::DeviceBuffer uncertain_prefill_;
+    const PrefillTile *tile_ = nullptr;  // during the dense tiles of a layer-wise prefill that binds its span
 
     TokenRowSources sources_;
     stbl::metal::cache::PosixFiles row_files_;

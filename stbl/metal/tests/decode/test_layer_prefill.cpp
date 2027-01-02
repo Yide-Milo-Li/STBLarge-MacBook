@@ -73,6 +73,24 @@ void check_switch_defaults(const ModelShape &s, RoutedShape routed, cache::Cache
     require(layer_prefill_budget(false) && budget(false) && table(false), "1 did not override the default");
 }
 
+// The table of the reads ahead is part of what the span may take, so the slots are sized for both.
+void check_reads_budget(const ModelShape &s, RoutedShape routed) {
+    constexpr char reads[] = "STBL_METAL_PREFILL_READS_AHEAD", limit[] = "STBL_METAL_LAYER_PREFILL_BYTES";
+    const char *was = std::getenv(reads);
+    const std::string before = was ? was : "";
+    const auto bytes = [&](const char *on) {
+        require(!setenv(reads, on, 1), "select reads ahead");
+        return layer_prefill_max_bytes(s, routed, 17, false, true);
+    };
+    const uint64_t span = bytes("0"), table = bytes("1") - span;
+    require(table >= 64 * s.experts && table <= 256 * s.experts, "wrong charge for reads ahead");
+    require(!unsetenv(reads) && layer_prefill_max_bytes(s, routed, 17, false, true) == span + table &&
+                layer_prefill_max_bytes(s, routed, 17, false, false) == span, "reads ahead did not follow the default");
+    require(!setenv(limit, std::to_string(span + table - 1).c_str(), 1) && bytes("1") == span + table - 1,
+            "reads ahead exceeded the span limit");
+    require(!unsetenv(limit) && !setenv(reads, before.c_str(), 1), "restore the switches");
+}
+
 void check_exception_prefix(const weights::WeightStore &store, const ExpertStream &stream, bool mtp) {
     const auto &es = store.catalog().expert_store;
     const auto &draft = es.layers.back();
@@ -700,6 +718,7 @@ int main(int argc, char **argv) try {
     }
     check_retention_budget(s, config.shape, stream->cache().config());
     check_switch_defaults(s, config.shape, stream->cache().config());
+    check_reads_budget(s, config.shape);
     std::cout << "PASS layer prefill flush charges, failed drafts, preflight, single-slot unions, binding retries, row and expert faults, recovery and quarantine\n";
     return 0;
 } catch (const std::exception &e) {

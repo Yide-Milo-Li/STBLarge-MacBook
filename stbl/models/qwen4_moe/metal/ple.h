@@ -56,6 +56,9 @@ struct PleView {
     stbl::metal::compute::DeviceSpan scratch;  // ple_layout().total_bytes, at a multiple of 16 bytes
     stbl::metal::compute::DeviceSpan out;      // out: [streams][hidden], the updated streams
     uint64_t position = 0;
+    // For ple_columns.h: the ring's rows of the nine positions before this one, then room for those of this view. With
+    // consecutive views in one such array the host has nothing to copy in between. Unset, it lies in the scratch.
+    stbl::metal::compute::DeviceSpan history;
 };
 
 // Four dispatches.

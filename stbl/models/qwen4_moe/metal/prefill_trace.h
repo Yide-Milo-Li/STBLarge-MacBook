@@ -10,6 +10,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "models/qwen4_moe/metal/decoder.h"
 
@@ -20,6 +21,10 @@ namespace stbl::models::qwen4_moe::metal {
 struct PrefillTrace {
     using Clock = std::chrono::steady_clock;
     using Batch = stbl::metal::compute::CommandBatch;
+    struct Stage {
+        uint64_t count = 0;
+        double us = 0;
+    };
     static inline thread_local PrefillTrace *active = nullptr;
 
     explicit PrefillTrace(int n) : positions(n) {
@@ -76,22 +81,38 @@ struct PrefillTrace {
         }
         if (!mtp) stage = next;
     }
-    void submitted(uint32_t dispatches, double gpu, double encode) {
-        const double wait = std::chrono::duration<double, std::micro>(Clock::now() - wait_start).count();
-        const double commit = std::chrono::duration<double, std::micro>(wait_start - commit_start).count();
+    // Call committed() right after the commit and completed() after the wait. Other batches may be
+    // encoded, committed and completed in between. `batch` only tells them apart.
+    void committed(const Batch &batch, double encode) {
+        waiting[&batch] = {std::move(stages), encode, commit_start, Clock::now()};
+        stages.clear();
+    }
+    // `gpu` is the time on the device and `end` the time from the commit to its end.
+    void completed(const Batch &batch, uint32_t dispatches, double gpu, double end) {
+        const auto us = [](Clock::duration d) { return std::chrono::duration<double, std::micro>(d).count(); };
+        const auto now = Clock::now();
+        const auto found = waiting.find(&batch);
+        if (found == waiting.end()) return;  // committed before this call
+        const auto sent = std::move(found->second);
+        waiting.erase(found);
         const char *kind = nullptr;
-        for (const auto &[key, s] : stages) {
+        std::string names;
+        for (const auto &[key, s] : sent.stages) {
             if (!s.count) continue;
             kind = kind ? "mixed" : key.c_str();
+            names += (names.empty() ? "" : "+") + key;
             totals[key].count += s.count;
             totals[key].us += s.us;
         }
-        file << "{\"kind\":\"" << (kind ? kind : "empty") << "\",\"dispatches\":" << dispatches
-             << ",\"gpu_us\":" << gpu << ",\"encode_us\":" << encode << ",\"commit_us\":" << commit
-             << ",\"wait_us\":" << wait << "}\n";
+        // The times of the device on the clock of the call show where it had nothing to do.
+        const double to = us(sent.commit_start - origin) + end;
+        file << "{\"kind\":\"" << (kind ? kind : "empty") << "\",\"stages\":\"" << names << "\",\"dispatches\":" << dispatches
+             << ",\"gpu_us\":" << gpu << ",\"encode_us\":" << sent.encode << ",\"commit_us\":" << us(sent.commit_end - sent.commit_start)
+             << ",\"wait_us\":" << us(now - wait_start) << ",\"gpu_from_us\":" << to - gpu << ",\"gpu_to_us\":" << to
+             << ",\"done_us\":" << us(now - origin) << "}\n";
     }
     void finish(uint32_t readers) {
-        file << "{\"positions\":" << positions << ",\"spans\":" << spans << ",\"tiles\":" << tiles
+        file << "{\"call_us\":" << std::chrono::duration<double, std::micro>(Clock::now() - origin).count() << ",\"positions\":" << positions << ",\"spans\":" << spans << ",\"tiles\":" << tiles
              << ",\"readers\":" << readers << ",\"copies_bytes\":" << copies << ",\"retries\":" << retries
              << ",\"routed_batches\":" << routed_batches
              << ",\"ahead_leases\":" << ahead_leases << ",\"deferred_leases\":" << deferred_leases
@@ -126,12 +147,14 @@ struct PrefillTrace {
     double row_wait = 0, slot_wait = 0, lookup = 0, selection = 0, scan = 0, qsa = 0, flush = 0;
     std::map<uint32_t, uint64_t> groups;
     std::vector<uint64_t> by_expert;
-    struct Stage {
-        uint64_t count = 0;
-        double us = 0;
-    };
     std::map<std::string, Stage> stages, totals;
-    Clock::time_point start, commit_start, wait_start;
+    struct Sent {
+        std::map<std::string, Stage> stages;
+        double encode = 0;
+        Clock::time_point commit_start, commit_end;
+    };
+    std::map<const Batch *, Sent> waiting;
+    Clock::time_point origin = Clock::now(), start, commit_start, wait_start;
     uint32_t first = 0;
     const char *stage = nullptr;
 };

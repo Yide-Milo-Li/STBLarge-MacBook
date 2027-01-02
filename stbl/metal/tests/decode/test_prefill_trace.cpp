@@ -40,7 +40,8 @@ static void run(const std::string &path) {
     const auto submit = [&] {
         trace.mark(batch, "end");
         trace.commit_start = trace.wait_start = PrefillTrace::Clock::now();
-        trace.submitted(encoded, 0, 0);
+        trace.committed(batch, 0);
+        trace.completed(batch, encoded, 0, 0);
     };
 
     // A layer submission revalidates its lease before it encodes the first projection.
@@ -82,13 +83,33 @@ static void run(const std::string &path) {
     trace.mtp = false;
     expect(trace.totals.at("mtp").count == 5 && trace.totals.at("mtp").us >= 5000 && !trace.totals.count("qsa"),
            "a draft submission was charged to the main decoder");
+
+    // Two batches in flight keep their own stages, and the device times share one clock.
+    CommandBatch other;
+    begin();
+    trace.mark(batch, "routed");
+    encoded += 2;
+    trace.mark(batch, "end");
+    trace.commit_start = PrefillTrace::Clock::now();
+    trace.committed(batch, 0);
+    begin();
+    trace.mark(other, "reduce");
+    encoded += 9;
+    trace.mark(other, "end");
+    trace.commit_start = PrefillTrace::Clock::now();
+    trace.committed(other, 0);
+    trace.completed(batch, 2, 0, 0);
+    trace.completed(other, 9, 0, 0);
+    expect(trace.totals.at("routed").count == 5 && trace.totals.at("reduce").count == 9 && trace.waiting.empty(),
+           "batches in flight shared their stages");
     trace.finish(8);
 
     std::ifstream file(path);
     std::vector<std::string> kinds;
-    for (std::string line; std::getline(file, line);) kinds.push_back(line.substr(0, line.find(',')));
+    for (std::string line; std::getline(file, line);) kinds.push_back(line.substr(0, line.find(line[2] == 'c' ? ':' : ',')));
     expect(kinds == std::vector<std::string>{"{\"kind\":\"routed\"", "{\"kind\":\"mixed\"", "{\"kind\":\"head\"",
-                                             "{\"kind\":\"mtp\"", "{\"positions\":16"}, "wrong labels");
+                                             "{\"kind\":\"mtp\"", "{\"kind\":\"routed\"", "{\"kind\":\"reduce\"", "{\"call_us\""},
+           "wrong labels");
 }
 
 int main(int argc, char **argv) try {

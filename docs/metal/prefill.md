@@ -4,11 +4,11 @@
 longer span of the prompt through one layer, then through the next, and reads each expert of a layer once for all positions of the
 span. Tokens, logits and the saved state are the same, bit for bit. Prompts of up to eight tokens always run as one chunk.
 
-On the 48 GiB M5 Pro prompts run layer-wise, with the pipeline and the retention below, because that takes
-[about half the time](results.md#layer-wise-prefill-by-default). The exception are fewer than 64 tokens that continue a sequence or
-find more than half of the expert cache empty. They run in chunks, which are [faster there](results.md#short-prompts).
+On the 48 GiB M5 Pro prompts run layer-wise, with every switch below except the packed activations, because that takes
+[about a quarter of the time](results.md#overlapping-work-in-prefill). The exception are fewer than 40 tokens that continue a sequence
+or find more than half of the expert cache empty. They run in chunks, which are [faster there](results.md#short-prompts).
 `STBL_METAL_LAYER_PREFILL=0` takes chunks for every prompt, and `1` has no such exception. Other machines use chunks unless
-`STBL_METAL_LAYER_PREFILL=1` is set, and there the pipeline and the retention have to be turned on as well.
+`STBL_METAL_LAYER_PREFILL=1` is set, and there the other switches have to be turned on as well.
 
 `STBL_METAL_LAYER_PREFILL_BYTES` is the extra memory a span may take. The default of 64 MiB holds 776 positions. If the budget does
 not hold more than eight positions, the prompt runs in chunks. The library reads the switches at each call.
@@ -17,6 +17,10 @@ not hold more than eight positions, the prompt runs in chunks. The library reads
   groups in the cache in place of one.
 - `STBL_METAL_PREFILL_BATCH_SWIGLU=1` packs the activations of one submission into one dispatch.
   The default budget then holds 1,080 positions. This one is off by default on every machine.
+- `STBL_METAL_PREFILL_DENSE_AHEAD=1` gives the GPU the [next dense tiles](#dense-tiles-ahead) before it has finished the ones
+  before. It needs no extra memory.
+- `STBL_METAL_PREFILL_EXPERTS_AHEAD=1` and `STBL_METAL_PREFILL_READS_AHEAD=1` overlap more of the work, as described
+  [below](#work-ahead).
 - `STBL_METAL_PREFILL_RETAIN=1` ranks experts by when each layer last used them. This can avoid rereading early
   layers on the next span and on the first decode steps. It does no extra reads at the handoff.
 
@@ -44,12 +48,50 @@ STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_PREFILL_BAT
     --ckpt "$CKPT" --ids "$IDS" --positions 65 --capacity 512 --budget 3145728
 ```
 
+## Work ahead
+
+Without these two switches the CPU waits for each submission of a layer's experts before it encodes the next. The reads of the
+experts begin after the last position of the span has passed the layer's attention and router.
+
+`STBL_METAL_PREFILL_EXPERTS_AHEAD=1` keeps two submissions of 64 expert projections on the GPU while the CPU encodes a third. They
+write into one buffer, so the GPU runs them one after the other. A group of experts gives its slots back after its last submission.
+Only then are slots taken for the group after the next. At most two groups are pinned, and the same experts are read and evicted as
+without the switch.
+
+`STBL_METAL_PREFILL_READS_AHEAD=1` starts the read of an expert as soon as a tile of eight positions routes to it. The read runs
+beside the attention of the positions that follow. It takes the slot of an expert of another layer, because any cached expert of this
+layer may still be needed. This can cost a few more reads. The first layer and the n-gram layer wait for small reads in each tile,
+which would queue behind the experts, so they keep the old order. Layers with [tiered KV](tiered-kv.md) rows in the file do as well.
+The switch takes 129 bytes per expert of a layer out of the span's budget, 33 KB for this model. It has no effect if that would
+shorten the span.
+
+The routes of two prompts of 4,096 tokens, recorded on the M5 Pro, were replayed on the
+engine's cache, retention and scheduler. Without the switches the replay reads as many experts as the Mac did, for example 32,740 for
+code with 2,935 slots. A span of 776 positions uses 190 (code) and 176 (prose) of the 256 experts of a layer:
+
+| Tiles routed | 1 | 2 | 4 | 8 | 16 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Experts known, code | 16% | 24% | 34% | 45% | 62% | 79% |
+| Experts known, prose | 18% | 25% | 36% | 50% | 67% | 79% |
+
+| Reads ahead, with retention | Slots | Reads | Started early | Reads of the next 32 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 2,935 | 32,740 → 32,842 | 95% | 1,383 → 1,385 |
+| Code | 3,927 | 28,122 → 28,198 | 95% | 803 → 804 |
+| Prose | 2,935 | 28,857 → 29,013 | 94% | 587 → 589 |
+| Prose | 3,927 | 24,331 → 24,392 | 94% | 221 → 220 |
+
+Most of a layer's experts were also used by the span before. Reading those before the first tile did not help in the replay. The ones
+without a slot are the rarely used ones, and 14% to 29% of such reads were not needed. One routed tile already names more experts than
+the drive can read until the next tile.
+
 ## What it costs
 
 The first 4,096 tokens of `lbv2-66f39aa7` on the M5 Pro with 48 GiB, drafts off, 4,096 slots, each setting twice. The numbers are the
 means of the two runs. The last two columns give the speed of the first 128 tokens after the prompt and the next 128.
-These runs predate retention and the faster decode of later builds. [Newer runs](results.md#layer-wise-prefill-by-default) compare
-chunks with what is now the default.
+These runs predate retention, the faster decode of later builds and the work ahead. Newer runs compare
+[chunks with layer-wise prefill](results.md#layer-wise-prefill-by-default) and that with
+[what is now the default](results.md#overlapping-work-in-prefill).
 
 | Setting | Prefill, s | Prefill, tok/s | First 128, tok/s | Next 128, tok/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -94,6 +136,25 @@ Combined decode reads rose from 3,249 to 3,307 slots.
 With retention on both sides, enabling `STBL_METAL_PREFILL_BATCH_SWIGLU=1` and packing the prompt into one
 242 MiB span left 3,029 slots. Prefill rose from 90.56 to 94.93 tok/s, but both decode windows slowed
 by more than the repeat variation. The 64 MiB budget keeps the extra 43 slots for decode.
+
+## Dense tiles ahead
+
+A layer starts with its dense tiles: attention, router and shared expert for eight positions each. Without this switch the engine
+submits one tile, waits for it, copies its results, chooses its routes and only then encodes the next, and the GPU has nothing to do
+in between. `STBL_METAL_PREFILL_DENSE_AHEAD=1` puts up to four tiles into a command buffer and keeps a second one queued behind it.
+The CPU takes the results of a buffer while the GPU runs the next.
+
+- The kernels read and write the span itself, so there is nothing to copy between two tiles. The router's logits take the
+  rows of the previous layer's output, which the tile has just read.
+- The recurrent state of the GDN layers passes from tile to tile on the GPU, as before.
+- A QSA layer runs ahead only if the GPU selects its key groups (`STBL_METAL_COMPACT_QSA`) and, with
+  [tiered KV](tiered-kv.md), until the window first moves rows to the file. After that it goes tile by tile.
+- The embedding and n-gram rows of a whole span are read in advance, those of the next span while the current one runs.
+- The sums of the routed experts of a tile are at the head of the command buffer with that tile in the next layer.
+
+What the CPU writes for a tile while the GPU works on earlier ones needs a place of its own. Layer-wise prefill uses
+one layer's part of the decoder's work buffer for all GDN layers and one for all QSA layers, and borrows the others. So neither the
+span nor the expert cache gets smaller. A layer without enough room to borrow goes tile by tile.
 
 ## Segmented LRU in decode
 
@@ -143,5 +204,7 @@ STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU
 `stbl_metal_prefill_stats(model, out, count)` writes up to five numbers about the last prompt: spans, positions of a full span, bytes
 of the shared buffer, cache slots, and whether the block checks ran in parallel. The first three are zero after a prefill in chunks.
 
-`make -C stbl/metal/engine test-layer-prefill test-prefill-pipeline CKPT=FIXTURE` runs the failure cases on a small converted
-checkpoint, and `stbl/metal/tests/decode/test_layer_prefill.py` compares both ways of prefill on a library and a checkpoint.
+`make -C stbl/metal/engine test-layer-prefill test-prefill-pipeline test-prefill-ahead CKPT=FIXTURE` runs the failure cases on a small
+converted checkpoint. The last two go through every combination of the three switches that overlap work. A checkpoint whose last layer
+is a GDN layer shows more of them than one that ends with a QSA layer. `stbl/metal/tests/decode/test_layer_prefill.py` compares both
+ways of prefill on a library and a checkpoint.

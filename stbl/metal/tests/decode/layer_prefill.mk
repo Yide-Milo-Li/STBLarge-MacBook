@@ -1,5 +1,5 @@
-.PHONY: test-layer-prefill test-prefill-pipeline test-early-experts
-test-layer-prefill test-prefill-pipeline test-early-experts: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
+.PHONY: test-layer-prefill test-prefill-pipeline test-prefill-ahead test-early-experts
+test-layer-prefill test-prefill-pipeline test-prefill-ahead test-early-experts: $(DENSE_KERNELS) $(FORWARD_KERNELS) | $(BUILD)
 	test -n "$(CKPT)"
 	$(CXX) $(FLAGS) -DSTBL_DECODE_FIXTURE $(if $(MOCK_DISPATCHER),$(MOCK_FLAGS),-fobjc-arc) \
 	    $(TEST)/$(subst -,_,$@).cpp $(DECODER) \

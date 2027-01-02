@@ -37,6 +37,12 @@ bool layouts(const ModelShape &s, const PleView &v, uint32_t columns, PleLayout 
     return true;
 }
 
+uint64_t row_bytes(const ModelShape &s) { return uint64_t{s.streams} * s.hidden * 2; }
+
+DeviceSpan history_of(const ModelShape &s, const PleView &v, const PleLayout &lay) {
+    return v.history.buffer ? v.history : at(v.scratch, lay.total_bytes - (kHistory + kForwardWidth) * row_bytes(s));
+}
+
 }  // namespace
 
 bool ple_columns_layout(const ModelShape &s, PleLayout &out, ComputeError &err) {
@@ -59,7 +65,7 @@ bool encode_ple_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     const uint64_t bytes = uint64_t{all} * 2, hidden_bytes = uint64_t{s.hidden} * 2;
     const uint64_t trace_bytes = uint64_t{s.streams} * kPleTraceValues * 4;
     const DeviceSpan key = at(v.scratch, lay.key), value = at(v.scratch, lay.value);
-    const DeviceSpan history = at(v.scratch, lay.total_bytes - (kHistory + kForwardWidth) * bytes);
+    const DeviceSpan history = history_of(s, v, lay);
     const PleWeights &w = v.weights;
     const auto streams = kernel_arg(v.x, columns * bytes, false).slice;
     const auto out = kernel_arg(v.out, columns * bytes, true).slice;
@@ -68,20 +74,17 @@ bool encode_ple_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     // Each convolution binds a single column. Check the whole output before an
     // earlier column can overwrite a later input or a row needed at fold time.
     if (slices_overlap(out, streams) || slices_overlap(out, v.ring.buffer->slice(v.ring.offset_bytes, ple_ring_bytes(s))) ||
-        slices_overlap(out, v.scratch.buffer->slice(v.scratch.offset_bytes, lay.total_bytes))) {
-        err = {"overlap", "PLE output overlaps streams, ring or scratch"};
+        slices_overlap(out, v.scratch.buffer->slice(v.scratch.offset_bytes, lay.total_bytes)) ||
+        slices_overlap(out, kernel_arg(history, (kHistory + columns) * bytes, true).slice)) {
+        err = {"overlap", "PLE output overlaps streams, ring, history or scratch"};
         return false;
     }
 
     if (!encode_projection_columns(d, batch, {all, s.hidden, w.key, v.rows, key, {}}, columns, err) ||
         !encode_projection_columns(d, batch, {s.hidden, s.hidden, w.value, v.rows, value, {}}, columns, err)) return false;
 
-    // Unroll the nine preceding rows in time order. Each column now sees a ten-row
-    // window with its own normalized gate at row nine, even across a ring wrap.
-    const uint64_t oldest = (v.position % kPleRingRows + 1) % kPleRingRows;
-    for (uint32_t i = 0; i < kHistory; ++i) {
-        memcpy(data(history) + i * bytes, data(v.ring) + (oldest + i) % kPleRingRows * bytes, bytes);
-    }
+    // Each column sees a ten-row window with its own normalized gate at row nine, even across a ring wrap.
+    if (!v.history.buffer) unroll_ple_ring(s, v, history);
     const struct {
         uint32_t hidden;
         float inv_count, eps, inv_sqrt, least;
@@ -119,12 +122,19 @@ bool encode_ple_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
     return true;
 }
 
+void unroll_ple_ring(const ModelShape &s, const PleView &v, const DeviceSpan &history) {
+    const uint64_t bytes = row_bytes(s), oldest = (v.position % kPleRingRows + 1) % kPleRingRows;
+    for (uint32_t i = 0; i < kHistory; ++i) {
+        memcpy(data(history) + i * bytes, data(v.ring) + (oldest + i) % kPleRingRows * bytes, bytes);
+    }
+}
+
 void fold_ple_columns(const ModelShape &s, const PleView &v, uint32_t keep) {
     PleLayout lay;
     ComputeError err;
     if (!keep || !layouts(s, v, keep, lay, err)) return;
-    const uint64_t bytes = uint64_t{s.streams} * s.hidden * 2;
-    const auto *pending = data(v.scratch) + lay.total_bytes - kForwardWidth * bytes;
+    const uint64_t bytes = row_bytes(s);
+    const auto *pending = data(history_of(s, v, lay)) + kHistory * bytes;
     for (uint32_t i = 0; i < keep; ++i) {
         memcpy(data(v.ring) + (v.position + i) % kPleRingRows * bytes, pending + i * bytes, bytes);
     }

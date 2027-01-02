@@ -289,6 +289,51 @@ void equal_priority() {
     check(h.victims == std::vector<uint32_t>{capacity, 1}, "equal priority did not evict the lower key");
 }
 
+// Reads for a layer whose tiles are not all routed yet take the oldest experts of the other layers, later
+// layers by the same progress. The layer's own stay until its routes are known.
+void reads_ahead() {
+    auto cfg = config();
+    cfg.layers = 3;
+    cfg.experts = cfg.top_k = capacity;
+    cfg.pinned_routes = 1;
+    Host h(cfg);
+    constexpr uint64_t row = uint64_t{1} << 32;
+    std::vector<uint64_t> initial;  // most recent first, so the layer's own experts 0 and 1 are the oldest
+    for (uint32_t e = 0; e < 7; ++e) initial.push_back(e), initial.push_back(2 * row + e);
+    initial.push_back(row);
+    initial.push_back(row + 1);
+    warm(h, initial);
+    PrefillRetention policy(cfg, 1, capacity - width);
+    check(policy.seed(*h.cache), "warm order unavailable");
+    policy.begin(1, kForwardWidth);
+    std::vector<uint32_t> expected;
+    for (uint32_t layer : {0, 2})
+        for (uint32_t e = 7; e--;) expected.push_back(layer * capacity + e);
+    Batch reads[14] = {{h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}},
+                       {h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}}, {h, {}}};
+    for (uint32_t i = 0; i < 14; ++i) {
+        const ExpertKey key{0, 1, i + 2};
+        check(policy.prepare_ahead(*h.cache), "no victim for a read ahead");
+        reads[i].start(&key, 1);
+        reads[i].wait();
+    }
+    check(h.victims == expected, "a read ahead evicted out of order");
+    check(!policy.prepare_ahead(*h.cache) && h.victims == expected, "a read ahead may evict an expert of its own layer");
+
+    // Expert 0 is a hit after all and expert 1 is not. Only then may the latter go.
+    std::vector<RouteSelection> rows(kForwardWidth);
+    for (uint32_t j = 0; j < rows.size(); ++j) rows[j] = {1, {j ? j + 1 : 0}};
+    policy.observe(1, 0, rows);
+    for (auto &read : reads) h.cache->release(read.lease);
+    policy.prepare(*h.cache, 1);
+    const ExpertKey next{0, 2, 9};
+    Batch batch{h, {}};
+    batch.start(&next, 1);
+    batch.wait();
+    expected.push_back(capacity + 1);
+    check(h.victims == expected, "a routed layer kept an unused expert");
+}
+
 void warm_handoff(bool pipeline, uint32_t count) {
     auto cfg = config();
     cfg.mtp_layers = 1;
@@ -520,6 +565,7 @@ int main() try {
     busy_seed();
     wide_history();
     equal_priority();
+    reads_ahead();
     for (bool pipeline : {false, true}) {
         warm_handoff(pipeline, 1);
         warm_handoff(pipeline, prompt);

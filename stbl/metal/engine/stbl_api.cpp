@@ -26,8 +26,8 @@
 // decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
 // STBL_METAL_LAYER_PREFILL=1 takes a prompt through one layer at a time, and 0 eight positions through all
-// layers. Unset, the device decides, as for STBL_METAL_PREFILL_PIPELINE and STBL_METAL_PREFILL_RETAIN, and
-// short prompts can still go eight positions at a time.
+// layers. Unset, the device decides, as for its parts STBL_METAL_PREFILL_PIPELINE, _RETAIN, _DENSE_AHEAD,
+// _EXPERTS_AHEAD and _READS_AHEAD, and short prompts can still go eight positions at a time.
 //
 // STBL_METAL_KV_POLICY=auto sizes the KV window and automatic expert cache together for contexts over 32K.
 // resident ignores the window. tiered uses a 32K window unless overridden.
@@ -628,11 +628,11 @@ uint64_t prepare_kv(stbl_model *m, uint32_t n, bool prefill, uint64_t limit) {
     return limit;
 }
 
-// On the M5 Pro a prompt of fewer than 64 positions is faster in chunks if it continues a sequence or finds most of
+// On the M5 Pro a prompt of fewer than 40 positions is faster in chunks if it continues a sequence or finds most of
 // the cache empty (docs/metal/results.md#short-prompts). Only the default follows this, not STBL_METAL_LAYER_PREFILL=1.
 bool faster_in_chunks(const stbl_model *m, int n) {
     const auto &cache = m->stream->cache();
-    return n < 64 && (m->decoder->position() || cache.free_slots() > cache.config().capacity / 2);
+    return n < 40 && (m->decoder->position() || cache.free_slots() > cache.config().capacity / 2);
 }
 
 void forward(stbl_model *m, const int *tokens, int n, Feed feed, float *logits, int *next) {
