@@ -131,7 +131,7 @@ bool Dispatcher::encode_kernel(CommandBatch &batch, const std::string &library, 
     uint32_t shape[3] = {0, 0, 1};  // rows, k and, for the shared read, the columns
     if (param_bytes > sizeof shape) return refuse(err, "arguments", "unknown parameters");
     memcpy(shape, params, param_bytes);
-    if (library == kBf16TilesLibrary) shape[2] = static_cast<uint32_t>(function.back() - '0');  // each width is a kernel
+    if (library == kBf16TilesLibrary) shape[2] = static_cast<uint32_t>(std::stoul(function.substr(function.rfind('c') + 1)));  // each width is a kernel
     b.work.push_back(projection(*buffers[0].buffer, buffers[0].slice.offset_bytes, *buffers[1].buffer,
                                 buffers[1].slice.offset_bytes, *buffers[2].buffer, buffers[2].slice.offset_bytes,
                                 shape[0], shape[1], shape[2]));
@@ -203,10 +203,15 @@ void tile_selection(const Dispatcher &d, bool measured) {
         for (uint32_t n = 1; n <= 8; ++n)
             expect(selects_bf16_tiles(d, s.rows, s.k, n) == (s.from && n >= s.from),
                    shape_name(s.rows, s.k) + " selection at width " + std::to_string(n));
+    // A prefill tile of 16 shares the reads of two more matrices. Between 8 and 16 there is no kernel.
+    for (const auto &s : shapes) {
+        expect(selects_bf16_tiles(d, s.rows, s.k, kWideColumns) == (s.rows == 1 || s.rows >= 256), shape_name(s.rows, s.k) + " selection at width 16");
+        for (uint32_t n = 9; n < kWideColumns; ++n) expect(!selects_bf16_tiles(d, s.rows, s.k, n), "a width without a kernel");
+    }
     ComputeError err;
     DeviceBuffer w, x, y;
-    ready(d.alloc_shared(uint64_t{2048} * 2048 * 2, w, err) && d.alloc_shared(8 * 2048 * 2, x, err) &&
-          d.alloc_shared(8 * 2048 * 2, y, err), err);
+    ready(d.alloc_shared(uint64_t{2048} * 2048 * 2, w, err) && d.alloc_shared(16 * 2048 * 2, x, err) &&
+          d.alloc_shared(16 * 2048 * 2, y, err), err);
     const auto kernels = [&](uint32_t rows, uint32_t n) {
         CommandBatch batch;
         ready(d.begin_batch(batch, err), err);
@@ -219,14 +224,23 @@ void tile_selection(const Dispatcher &d, bool measured) {
     expect(kernels(2048, 5) == Names{"gemv_bf16_tile8_c5"}, "tiles from width five");
     expect(kernels(1024, 4) == (measured ? Names(4, "gemv_bf16_k_view") : Names{"gemv_bf16_columns"}), "a matrix below the limit");
     expect(kernels(1024, 5) == Names{"gemv_bf16_tile8_c5"}, "the lower limit from width five");
+    // More than eight columns without a kernel of their own run as eight and the rest.
+    expect(kernels(2048, 16) == Names{"gemv_bf16_tile16_c16"}, "one read for sixteen columns");
+    expect(kernels(2048, 11) == Names{"gemv_bf16_tile8_c8", "gemv_bf16_lanes_c3"}, "eight columns and the rest");
+    expect(kernels(128, 16) == (measured ? Names(16, "gemv_bf16_k_view") : Names(2, "gemv_bf16_columns")), "sixteen columns of a small matrix");
     // Offsets of 8 bytes and an odd row count are fine for the tiles.
     expect(run_layout(d, 1, 2048, 2, 8, 8, 4) == 1 && run_layout(d, 2049, 512, 4, 8, 8, 4) == 1 &&
-           run_layout(d, 2049, 512, 8, 8, 8, 4) == 1, "tile layouts");
+           run_layout(d, 2049, 512, 8, 8, 8, 4) == 1 && run_layout(d, 2049, 512, 16, 8, 8, 4) == 1 &&
+           run_layout(d, 2049, 512, 9, 8, 8, 4) == 2, "tile layouts");
     // The refusals are the same whichever kernel a view gets.
     CommandBatch batch;
     ready(d.begin_batch(batch, err), err);
     expect(!encode_projection_columns(d, batch, {2048, 2048, {&w, 0}, {&x, 0}, {&x, 2048 * 2}, {}}, 8, err) &&
            batch.dispatches() == 0 && !d.commit(batch, err), "an output over an input");
+    // Each half is legal alone, and the first would overwrite an input of the second.
+    ready(d.begin_batch(batch, err), err);
+    expect(!encode_projection_columns(d, batch, {128, 2048, {&w, 0}, {&x, 0}, {&x, 8 * 2048 * 2}, {}}, 9, err) &&
+           batch.dispatches() == 0 && err.field == "overlap", "an output over the input of the second half");
     ready(d.begin_batch(batch, err), err);
     expect(!encode_projection_columns(d, batch, {2048, 2048, {&w, 0}, {&x, 0}, {}, {&y, 0}}, 8, err) && err.field == "output",
            "an FP32 output");

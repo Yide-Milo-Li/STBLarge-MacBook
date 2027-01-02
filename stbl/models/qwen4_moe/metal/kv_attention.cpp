@@ -14,8 +14,8 @@ namespace stbl::models::qwen4_moe::metal {
 
 using namespace stbl::metal::compute;
 
-uint64_t qsa_blocks_offset(const QsaLayout &step, bool columns, uint32_t column) {
-    return step.blocks + (columns ? (kForwardWidth - 1) * step.scores + column * (step.o - step.scores) : 0);
+uint64_t qsa_blocks_offset(const QsaLayout &step, bool columns, uint32_t column, bool wide) {
+    return step.blocks + (columns ? (column_room(wide) - 1) * step.scores + column * (step.o - step.scores) : 0);
 }
 
 bool kv_staging_layout(const ModelShape &s, uint64_t max_cold, KvStagingLayout &out, ComputeError &err) {

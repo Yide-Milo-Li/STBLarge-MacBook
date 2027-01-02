@@ -31,37 +31,38 @@ struct Layouts {
     uint64_t selection_stride() const { return step.o - step.scores; }
 };
 
-bool scratch_layout(const ModelShape &s, uint64_t context, Layouts &l, ComputeError &err, bool tiered) {
+bool scratch_layout(const ModelShape &s, uint64_t context, Layouts &l, ComputeError &err, bool tiered, bool wide) {
+    const uint32_t room = column_room(wide);
     if (!qsa_layout(s, context, l.step, err, tiered)) return false;
     const auto &one = l.step;
     auto &a = l.columns;
     a = one;
-    a.qraw *= kForwardWidth;
-    a.kraw *= kForwardWidth;
-    a.q *= kForwardWidth;
-    a.iq *= kForwardWidth;
-    a.mean *= kForwardWidth;
-    a.rope *= kForwardWidth;
-    a.inv_rms *= kForwardWidth;
+    a.qraw *= room;
+    a.kraw *= room;
+    a.q *= room;
+    a.iq *= room;
+    a.mean *= room;
+    a.rope *= room;
+    a.inv_rms *= room;
     // Leave each score vector adjacent to its block list, exactly as qsa_write_blocks expects.
-    a.scores *= kForwardWidth;
+    a.scores *= room;
     a.blocks = a.scores + (one.blocks - one.scores);
-    a.o *= kForwardWidth;
-    // Only the last attention trace survives. Keeping eight copies would multiply the
+    a.o *= room;
+    // Only the last attention trace survives. Keeping a copy for each column would multiply the
     // largest context-dependent allocation in every layer.
-    a.trace *= kForwardWidth;
+    a.trace *= room;
     a.sig = a.trace + (one.sig - one.trace);
     a.closed = a.trace + (one.closed - one.trace);
     a.total_bytes = a.trace + (one.total_bytes - one.trace) +
-                    uint64_t{s.index_ratio - 1 + kForwardWidth} * slot_words(s) * 2;
+                    uint64_t{s.index_ratio - 1 + room} * slot_words(s) * 2;
     return true;
 }
 
 bool layouts(const ModelShape &s, const QsaView &v, uint32_t columns, Layouts &l, ComputeError &err) {
-    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0) ||
+    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0, v.wide) ||
         !qsa_state_layout(s, v.context, l.state, err, v.kv_rows)) return false;
-    if (!columns || columns > kForwardWidth) {
-        err = {"columns", "QSA needs 1..8 positions"};
+    if (!columns || columns > column_room(v.wide)) {
+        err = {"columns", "QSA needs 1..8 positions, 1..16 with a wide scratch"};
         return false;
     }
     if (v.position >= v.context || columns > v.context - v.position) {
@@ -126,9 +127,9 @@ bool norm_rope(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, ui
 
 }  // namespace
 
-bool qsa_columns_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err, bool tiered) {
+bool qsa_columns_layout(const ModelShape &s, uint64_t context, QsaLayout &out, ComputeError &err, bool tiered, bool wide) {
     Layouts l;
-    const bool ok = scratch_layout(s, context, l, err, tiered);
+    const bool ok = scratch_layout(s, context, l, err, tiered, wide);
     out = l.columns;
     return ok;
 }
@@ -147,7 +148,8 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
     const QsaWeights &w = v.weights;
     const uint32_t hd = s.head_dim, id = s.index_dim, qrow = s.heads * hd, kvrow = s.kv_heads * hd;
     const uint64_t slot = uint64_t{slot_words(s)} * 2;
-    const DeviceSpan pending = at(v.scratch, a.total_bytes - kForwardWidth * slot);
+    const uint32_t room = column_room(v.wide);
+    const DeviceSpan pending = at(v.scratch, a.total_bytes - room * slot);
     const DeviceSpan values = at(v.state, l.state.values + v.write_row() * kvrow * 2);
     const auto project = [&](uint32_t rows, DeviceSpan weights, DeviceSpan out) {
         return encode_projection_columns(d, batch, {rows, s.hidden, weights, v.x, out, {}}, columns, err);
@@ -179,7 +181,7 @@ bool encode_qsa_front_columns(const Dispatcher &d, CommandBatch &batch, const Mo
             qsa_rope_row(s, pos + 1 - s.index_ratio, reinterpret_cast<uint16_t *>(data(group_rope)));
             const DeviceSpan mean = at(v.scratch, a.mean + i * id * 2);
             const uint64_t raw_bytes = (s.index_ratio - 1) * slot + id * 2;
-            const DeviceSpan raw = at(v.scratch, a.total_bytes - (kForwardWidth - i - 1) * slot - raw_bytes);
+            const DeviceSpan raw = at(v.scratch, a.total_bytes - (room - i - 1) * slot - raw_bytes);
             const KernelBuffer args[] = {kernel_arg(raw, raw_bytes, false), kernel_arg(mean, id * 2, true)};
             const uint32_t params[] = {id, slot_words(s)};
             if (!d.encode_kernel(batch, kQwen4Library, "qw_idx_mean", args, 2, params, sizeof params,
@@ -273,7 +275,7 @@ bool encode_qsa_attention_columns(const Dispatcher &d, CommandBatch &batch, cons
 
 uint64_t resident_qsa_bytes(const ModelShape &s, const QsaView &v, uint32_t columns, const uint32_t *counts) {
     const uint32_t width = columns ? columns : 1;
-    if (!counts || width > kForwardWidth || v.position >= v.context || width > v.context - v.position ||
+    if (!counts || v.wide || width > kForwardWidth || v.position >= v.context || width > v.context - v.position ||
         v.position + width - 1 < uint64_t{kParallelQsaBlocks} * kQsaKeyBlock) return 0;
     if (v.kv_rows) {
         // The first group spills at hot + 4, before the first physical wrap.
@@ -298,7 +300,7 @@ bool encode_resident_qsa(const Dispatcher &d, CommandBatch &batch, const ModelSh
         return false;
     }
     Layouts l;
-    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0) ||
+    if (!scratch_layout(s, v.context, l, err, v.kv_rows != 0, false) ||
         !qsa_state_layout(s, v.context, l.state, err, v.kv_rows)) return false;
     const auto &a = columns ? l.columns : l.step;
     const uint32_t width = columns ? columns : 1, qrow = s.heads * s.head_dim;
@@ -345,7 +347,7 @@ bool encode_parallel_qsa_columns(const Dispatcher &d, CommandBatch &batch, const
                                  uint32_t columns, const DeviceSpan &workspace, ComputeError &err) {
     Layouts l;
     if (!layouts(s, v, columns, l, err)) return false;
-    if (!parallel_qsa_position(v.position) || !parallel_qsa_position(v.position + columns - 1) || !supports_parallel_qsa(d, s)) {
+    if (v.wide || !parallel_qsa_position(v.position) || !parallel_qsa_position(v.position + columns - 1) || !supports_parallel_qsa(d, s)) {
         err = {"parallel_qsa", "unsupported position, shape, device or shader"};
         return false;
     }
@@ -400,7 +402,7 @@ void fold_qsa_columns(const ModelShape &s, const QsaView &v, uint32_t keep) {
     ComputeError err;
     if (!keep || !layouts(s, v, keep, l, err)) return;
     const uint64_t slot = uint64_t{slot_words(s)} * 2;
-    const auto *pending = data(v.scratch) + l.columns.total_bytes - kForwardWidth * slot;
+    const auto *pending = data(v.scratch) + l.columns.total_bytes - column_room(v.wide) * slot;
     auto *ring = data(v.state) + l.state.ring;
     for (uint32_t i = 0; i < keep; ++i) {
         memcpy(ring + (v.position + i) % s.index_ratio * slot, pending + i * slot, slot);

@@ -1,5 +1,6 @@
-// BF16 projections of 2 to 8 columns that read each weight once: `lanes` for 2 to 4 columns,
-// `tile8` for 5 to 8. encode_projection_columns uses them where they beat one projection a column.
+// BF16 projections of 2 to 8 and of 16 columns that read each weight once: `lanes` for 2 to 4 columns,
+// `tile8` for 5 to 8, `tile16` for 16. encode_projection_columns uses them where they beat one projection a
+// column, and for 16 two of eight.
 //
 // Every kernel keeps the order of gemv_bf16_ref for each output: 32 FMA chains by column
 // residue, added in pairs at residue distances 16, 8, 4, 2 and 1, then one rounding to BF16.
@@ -33,11 +34,11 @@ inline void store_transposed(threadgroup ushort4* tile, uint lane, ushort4 v) {
     for (uint i = 0; i < 4; ++i) dst[((lane & 7u) * 4u + i) * 4u + (lane >> 3u)] = v[i];
 }
 
-// Adds the partial sums at one residue distance. While a lane holds several outputs, the two
+// Adds the partial sums of N outputs at one residue distance. While a lane holds several outputs, the two
 // lanes of a pair split them, so each addition runs once.
-template <uint step>
-inline void fold(thread float4 (&sums)[8], uint lane) {
-    constexpr uint count = step / 4u;
+template <uint N, uint step>
+inline void fold(thread float4 (&sums)[N], uint lane) {
+    constexpr uint count = N * step / 32u;
     if (count) {
         #pragma unroll
         for (uint i = 0; i < count; ++i) {
@@ -51,19 +52,20 @@ inline void fold(thread float4 (&sums)[8], uint lane) {
     }
 }
 
-// C columns, 5 to 8, by 8 rows a threadgroup. Each of the two SIMD groups computes four rows.
-// Each step stages 128 values of K of the weights and of the inputs in threadgroup memory. The
-// second barrier keeps the next step from overwriting a tile in use.
-template <uint C>
+// C columns, at most 4 S, on a threadgroup of S SIMD groups. Each computes four rows, for which a lane
+// keeps 4 S sums. Each step stages 128 values of K of the weights and of the inputs in threadgroup
+// memory. The second barrier keeps the next step from overwriting a tile in use.
+template <uint C, uint S>
 inline void project_tiles(device const ushort4* w, device const ushort4* x, device ushort* y,
                           constant TileParams& p, uint group, uint sg, uint lane,
                           threadgroup ushort4* weights, threadgroup ushort4* inputs) {
-    const uint first = group * 8u + sg * 4u;
+    constexpr uint N = 4u * S;
+    const uint first = group * N + sg * 4u;
     // Rows past the end repeat the last one. They are computed and not written.
     const uint row = min(first + (lane >> 3u), p.rows - 1u);
     const uint column = min(sg * 4u + (lane >> 3u), C - 1u);
     const uint pitch = p.k / 4u, tiles = p.k / 128u;
-    float4 sums[8] = {};
+    float4 sums[N] = {};
     for (uint t = 0; t < tiles; ++t) {
         const uint at = t * 32u + (lane & 7u);
         #pragma unroll
@@ -76,7 +78,7 @@ inline void project_tiles(device const ushort4* w, device const ushort4* x, devi
         for (uint b = 0; b < 4; ++b) {
             const float4 a = widen_bf16(weights[(sg * 4u + b) * 32u + lane]);
             #pragma unroll
-            for (uint g = 0; g < 2; ++g) {
+            for (uint g = 0; g < S; ++g) {
                 const float4 v = widen_bf16(inputs[(g * 4u + b) * 32u + lane]);
                 #pragma unroll
                 for (uint i = 0; i < 4u && 4u * g + i < C; ++i)
@@ -85,13 +87,13 @@ inline void project_tiles(device const ushort4* w, device const ushort4* x, devi
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    fold<16>(sums, lane);
-    fold<8>(sums, lane);
-    fold<4>(sums, lane);
-    fold<2>(sums, lane);
-    fold<1>(sums, lane);
-    const uint c = lane / 4u;
-    if (lane % 4u != 0u || c >= C) return;
+    fold<N, 16>(sums, lane);
+    fold<N, 8>(sums, lane);
+    fold<N, 4>(sums, lane);
+    fold<N, 2>(sums, lane);
+    fold<N, 1>(sums, lane);
+    const uint c = lane / (8u / S);
+    if (lane % (8u / S) != 0u || c >= C) return;
     #pragma unroll
     for (uint i = 0; i < 4; ++i)
         if (first + i < p.rows) y[c * p.rows + first + i] = f32_to_bf16_rne(sums[0][i]);
@@ -123,7 +125,7 @@ inline void project_lanes(device const ushort4* w, device const ushort4* x, devi
     }
 }
 
-#define STBL_TILES(NAME, C)                                                                \
+#define STBL_TILES(NAME, C, S)                                                             \
 kernel void NAME(device const ushort4* w [[buffer(0)]],                                   \
                  device const ushort4* x [[buffer(1)]],                                   \
                  device ushort* y [[buffer(2)]],                                          \
@@ -131,9 +133,9 @@ kernel void NAME(device const ushort4* w [[buffer(0)]],                         
                  uint group [[threadgroup_position_in_grid]],                             \
                  uint sg [[simdgroup_index_in_threadgroup]],                              \
                  uint lane [[thread_index_in_simdgroup]]) {                               \
-    threadgroup ushort4 weights[256];                                                     \
-    threadgroup ushort4 inputs[256];                                                      \
-    project_tiles<C>(w, x, y, p, group, sg, lane, weights, inputs);                       \
+    threadgroup ushort4 weights[128 * (S)];                                               \
+    threadgroup ushort4 inputs[128 * (S)];                                                \
+    project_tiles<C, S>(w, x, y, p, group, sg, lane, weights, inputs);                    \
 }
 
 #define STBL_LANES(NAME, C)                                                                \
@@ -151,7 +153,8 @@ STBL_LANES(gemv_bf16_lanes_c2, 2)
 STBL_LANES(gemv_bf16_lanes_c3, 3)
 STBL_LANES(gemv_bf16_lanes_c4, 4)
 
-STBL_TILES(gemv_bf16_tile8_c5, 5)
-STBL_TILES(gemv_bf16_tile8_c6, 6)
-STBL_TILES(gemv_bf16_tile8_c7, 7)
-STBL_TILES(gemv_bf16_tile8_c8, 8)
+STBL_TILES(gemv_bf16_tile8_c5, 5, 2)
+STBL_TILES(gemv_bf16_tile8_c6, 6, 2)
+STBL_TILES(gemv_bf16_tile8_c7, 7, 2)
+STBL_TILES(gemv_bf16_tile8_c8, 8, 2)
+STBL_TILES(gemv_bf16_tile16_c16, 16, 4)

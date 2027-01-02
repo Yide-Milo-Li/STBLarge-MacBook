@@ -4,15 +4,17 @@
 
 namespace stbl::models::qwen4_moe::metal {
 
-// Space for eight columns and the indexer's pending rows. The state still uses
+// Space for eight columns, kWideWidth with `wide`, and the indexer's pending rows. The state still uses
 // qsa_state_layout. The attention dispatches share one set of FP32 traces.
 bool qsa_columns_layout(const ModelShape &shape, uint64_t context, QsaLayout &out,
-                        stbl::metal::compute::ComputeError &err, bool tiered = false);
+                        stbl::metal::compute::ComputeError &err, bool tiered = false, bool wide = false);
 
 // x and out contain contiguous vectors starting at view.position. The host reads the
 // committed partial group and writes rotary rows, so the ring and scratch must be idle.
-// Keep each layer's scratch until fold or discard. kCacheOnly leaves out the queries and the
-// scores. No attention may follow it. kExtendAnchor is refused: it takes single positions.
+// Keep each layer's scratch until fold or discard. With QsaView::wide this encoder, encode_compact_qsa
+// and the fold take up to kWideWidth columns. The attention by block below refuses such a view where the
+// device selects. kCacheOnly leaves out the queries and the scores. No attention may follow it.
+// kExtendAnchor is refused: it takes single positions.
 bool encode_qsa_front_columns(const stbl::metal::compute::Dispatcher &dispatcher, stbl::metal::compute::CommandBatch &batch,
                               const ModelShape &shape, const QsaView &view, uint32_t columns,
                               stbl::metal::compute::ComputeError &err, QsaFront mode = QsaFront::kFull);

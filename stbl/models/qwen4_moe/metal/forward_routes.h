@@ -9,6 +9,10 @@
 namespace stbl::models::qwen4_moe::metal {
 
 constexpr uint32_t kForwardWidth = 8;
+// Positions of a wide tile in layer-wise prefill, which shares a read of each weight among all of them.
+constexpr uint32_t kWideWidth = 2 * kForwardWidth;
+// Positions that the scratch of a forward or, with `wide`, of such a tile has room for.
+constexpr uint32_t column_room(bool wide) { return wide ? kWideWidth : kForwardWidth; }
 
 // One lease per layer, in first-use order. Each pair writes back at its
 // original rank so sharing a slot never reorders the weighted sum.

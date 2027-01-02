@@ -46,9 +46,9 @@ bool areas(const ModelShape &s, const QsaView &v, uint32_t columns, const Device
     const bool tiered = v.kv_rows != 0;
     if (!qsa_layout(s, v.context, a.step, err, tiered) || !qsa_state_layout(s, v.context, a.state, err, v.kv_rows)) return false;
     a.scratch = a.step;
-    if (columns && !qsa_columns_layout(s, v.context, a.scratch, err, tiered)) return false;
-    if (width > kForwardWidth || v.position >= v.context || width > v.context - v.position) {
-        err = {"columns", "compact QSA needs 1 to 8 positions within the context"};
+    if (columns && !qsa_columns_layout(s, v.context, a.scratch, err, tiered, v.wide)) return false;
+    if (width > column_room(v.wide) || v.position >= v.context || width > v.context - v.position) {
+        err = {"columns", "compact QSA needs 1 to 8 positions within the context, or 1 to 16 with a wide scratch"};
         return false;
     }
     if (tiered && (v.kv_position != v.position || v.position + width > v.kv_rows)) {
@@ -86,7 +86,7 @@ CompactQsaLayout compact_qsa_layout(const ModelShape &s, uint32_t columns) {
         return offset;
     };
     const uint64_t heads = uint64_t{columns} * s.heads;
-    l.counts = take(kForwardWidth * 4);
+    l.counts = take(std::max(columns, kForwardWidth) * 4);
     l.lists = take(uint64_t{columns} * kCompactGroups * 4);
     l.logits = take(heads * kCompactGroups * 16);
     l.probs = take(heads * kCompactGroups * 8);
@@ -126,7 +126,7 @@ bool encode_compact_qsa(const Dispatcher &d, CommandBatch &batch, const ModelSha
         const uint64_t positions = v.position + i + 1;
         uint32_t *list = lists + i * kCompactGroups;
         if (counts) {
-            const auto *blocks = reinterpret_cast<const uint32_t *>(data(at(v.scratch, qsa_blocks_offset(a.step, columns != 0, i))));
+            const auto *blocks = reinterpret_cast<const uint32_t *>(data(at(v.scratch, qsa_blocks_offset(a.step, columns != 0, i, v.wide))));
             const bool fits = counts[i] && counts[i] <= a.step.max_entries;
             n[i] = fits ? groups_of_blocks(blocks, counts[i], list) : 0;
             if (!n[i] || list[n[i] - 1] >> 4 > (positions - 1) / 4) {
@@ -151,14 +151,14 @@ bool encode_compact_qsa(const Dispatcher &d, CommandBatch &batch, const ModelSha
     const auto &w = a.work;
     const uint64_t heads = uint64_t{width} * s.heads, entries = heads * kCompactGroups;
     const uint64_t cached = (v.position + width) * s.kv_heads * hd * 2;
-    const KernelBuffer n_in = work(w.counts, kForwardWidth * 4, false), lists_in = work(w.lists, w.logits - w.lists, false);
+    const KernelBuffer n_in = work(w.counts, w.lists - w.counts, false), lists_in = work(w.lists, w.logits - w.lists, false);
     const auto encode = [&](const char *name, const KernelBuffer *args, size_t count, const void *params, size_t bytes, KernelGrid grid) {
         return d.encode_kernel(batch, kCompactLibrary, name, args, count, params, bytes, grid, err);
     };
     if (selecting) {
         const uint64_t last = (v.position + width) / 4 * 4;
         const KernelBuffer args[] = {field(a.scratch.scores, (width - 1) * selection + last, false),
-                                     work(w.counts, kForwardWidth * 4, true), work(w.lists, w.logits - w.lists, true)};
+                                     work(w.counts, w.lists - w.counts, true), work(w.lists, w.logits - w.lists, true)};
         const CompactSelectParams params{static_cast<uint32_t>(v.position), top, static_cast<uint32_t>(selection / 4), kCompactGroups};
         if (!encode("qw_compact_select", args, 3, &params, sizeof params, {width, 256})) return false;
     }
@@ -194,7 +194,7 @@ bool read_compact_blocks(const ModelShape &s, const QsaView &v, uint32_t columns
             err = {"scores", n[i] ? "invalid device group count" : "indexer score is not finite"};
             return false;
         }
-        auto *blocks = reinterpret_cast<uint32_t *>(data(at(v.scratch, qsa_blocks_offset(a.step, columns != 0, i))));
+        auto *blocks = reinterpret_cast<uint32_t *>(data(at(v.scratch, qsa_blocks_offset(a.step, columns != 0, i, v.wide))));
         uint32_t *entry = nullptr;
         const auto open = [&](uint32_t block) {
             entry = blocks + counts[i]++ * kQsaBlockWords;

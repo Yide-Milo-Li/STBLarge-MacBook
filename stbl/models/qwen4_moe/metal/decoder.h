@@ -215,6 +215,7 @@ struct DecodeTokenReport {
     bool head_skipped = false;  // a prompt prefix whose vocabulary projection was proved unnecessary
     uint32_t prefill_spans = 0;
     uint32_t batches_ahead = 0;  // of a layer-wise prefill, committed while the one before was in flight
+    uint32_t wide_tiles = 0;     // of a layer-wise prefill, with kWideWidth positions
     uint32_t span_capacity = 0;
     uint64_t span_bytes = 0;
     uint32_t retention_slots = 0;
@@ -492,7 +493,7 @@ private:
     bool reversible_ = false;
     std::vector<ForwardExpert> union_;
     std::vector<RouteSelection> routes_;
-    std::vector<std::array<uint32_t, kForwardWidth>> qsa_entries_;
+    std::vector<std::array<uint32_t, kWideWidth>> qsa_entries_;
     int64_t ngram_rows_[kForwardWidth * kNgramRows] = {};
     stbl::metal::cache::RouteLease lease_;  // of the layer whose routed experts the next batch reads
     uint32_t lease_layer_ = 0;

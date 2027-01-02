@@ -77,6 +77,7 @@ struct GdnView {
     stbl::metal::compute::DeviceSpan scratch;  // gdn_layout().total_bytes, at a multiple of 16 bytes
     stbl::metal::compute::DeviceSpan out;      // out: [hidden]
     uint64_t position = 0;                     // of this token in its sequence
+    bool wide = false;                         // gdn_columns.h: scratch has room for kWideWidth positions
 };
 
 // Ten dispatches. The state span then holds this position's input and state.

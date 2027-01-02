@@ -136,7 +136,7 @@ bool encode_gemv_columns(const Dispatcher &d, CommandBatch &batch, const GemvRow
 }
 
 bool bf16_tiles_take(uint32_t k, uint32_t columns) {
-    return k != 0 && columns >= 2 && columns <= 8 && k % (columns <= 4 ? 32 : 128) == 0;
+    return k != 0 && ((columns >= 2 && columns <= 8) || columns == kWideColumns) && k % (columns <= 4 ? 32 : 128) == 0;
 }
 
 bool encode_bf16_tiles(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
@@ -153,8 +153,9 @@ bool encode_bf16_tiles(const Dispatcher &d, CommandBatch &batch, const GemvRowsV
         kernel_arg(v.output_bf16, uint64_t{columns} * v.rows * 2, true),
     };
     const uint32_t params[] = {v.rows, v.k};
-    const std::string kernel = (columns <= 4 ? "gemv_bf16_lanes_c" : "gemv_bf16_tile8_c") + std::to_string(columns);
-    return d.encode_kernel(batch, kBf16TilesLibrary, kernel, args, 3, params, sizeof params, {(v.rows + 7) / 8, 64}, err);
+    const char *kind = columns <= 4 ? "gemv_bf16_lanes_c" : columns <= 8 ? "gemv_bf16_tile8_c" : "gemv_bf16_tile16_c";
+    const KernelGrid grid = columns <= 8 ? KernelGrid{(v.rows + 7) / 8, 64} : KernelGrid{(v.rows + 15) / 16, 128};
+    return d.encode_kernel(batch, kBf16TilesLibrary, kind + std::to_string(columns), args, 3, params, sizeof params, grid, err);
 }
 
 bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32_t rows, uint32_t k,
@@ -201,6 +202,16 @@ bool splits_projection_columns(const Dispatcher &d, uint32_t rows) { return rows
 bool encode_projection_columns(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns,
                                ComputeError &err) {
     if (selects_bf16_tiles(d, v.rows, v.k, columns)) return encode_bf16_tiles(d, batch, v, columns, err);
+    if (columns > 8 && columns <= kWideColumns) {
+        // Nothing else takes more than eight. The first part must not write what the second one reads.
+        GemvRowsView rest = v;
+        rest.input.offset_bytes += uint64_t{8} * v.k * 2;
+        rest.output_bf16.offset_bytes += uint64_t{8} * v.rows * 2;
+        if (slices_overlap(kernel_arg(v.output_bf16, uint64_t{columns} * v.rows * 2, true).slice,
+                           kernel_arg(v.input, uint64_t{columns} * v.k * 2, false).slice))
+            return refuse(err, "overlap", "the output overlaps the input of a column");
+        return encode_projection_columns(d, batch, v, 8, err) && encode_projection_columns(d, batch, rest, columns - 8, err);
+    }
     // The shared read runs the views only it can take. It also refuses the invalid ones, so
     // the error and the state of the batch are the same on every device.
     if (!splits_projection_columns(d, v.rows) || !columns_can_split(v, columns))

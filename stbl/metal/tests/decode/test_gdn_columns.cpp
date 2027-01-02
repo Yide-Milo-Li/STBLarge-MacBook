@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "metal/compute/reference.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gdn_columns.h"
 
@@ -25,10 +26,18 @@ void refusals(Dispatcher &d, const ModelShape &s, GdnView view) {
     ComputeError err;
     CommandBatch batch;
     REQUIRE(d.begin_batch(batch, err));
-    for (uint32_t bad : {0u, 9u}) {
-        REQUIRE(!encode_gdn_columns(d, batch, s, view, bad, err) && err.field == "columns");
-        REQUIRE(!encode_gdn_fold(d, batch, s, view, bad, err) && err.field == "keep");
+    for (bool wide : {false, true}) {
+        GdnView sized = view;
+        sized.wide = wide;
+        for (uint32_t bad : {0u, (wide ? kWideWidth : kForwardWidth) + 1}) {
+            REQUIRE(!encode_gdn_columns(d, batch, s, sized, bad, err) && err.field == "columns");
+            REQUIRE(!encode_gdn_fold(d, batch, s, sized, bad, err) && err.field == "keep");
+        }
     }
+    GdnView narrow = view;
+    narrow.wide = true;  // with the scratch of eight positions
+    REQUIRE(!encode_gdn_columns(d, batch, s, narrow, 1, err) && err.field == "scratch");
+    REQUIRE(!encode_gdn_fold(d, batch, s, narrow, 1, err) && err.field == "scratch");
     ModelShape bad = s;
     bad.linear_dim = 48;
     GdnLayout layout;
@@ -58,11 +67,12 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
     s.linear_dim = dim;
     s.eps = 1e-6f;
     const uint32_t keys = kh * dim, values = vh * dim, ch = 2 * keys + values;
-    const uint32_t n = 13, stride = s.hidden * 2;
+    const uint32_t n = 5 + kWideWidth, stride = s.hidden * 2;
     ComputeError err;
     GdnStateLayout state;
-    GdnLayout step, multi;
-    REQUIRE(gdn_state_layout(s, state, err) && gdn_layout(s, step, err) && gdn_columns_layout(s, multi, err));
+    GdnLayout step, eight, sixteen;
+    REQUIRE(gdn_state_layout(s, state, err) && gdn_layout(s, step, err) && gdn_columns_layout(s, eight, err) &&
+            gdn_columns_layout(s, sixteen, err, true));
 
     // Nonzero offsets and exact capacities catch accidentally binding the
     // entire buffer or using the single-position layout for a column.
@@ -92,8 +102,9 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
     const DeviceSpan input = words(n * s.hidden, 1.0f);
     view.x = input;
     view.state = allocate(state.total_bytes);
-    view.scratch = allocate(multi.total_bytes);
-    view.out = allocate(8 * stride);
+    view.scratch = allocate(eight.total_bytes);
+    view.out = allocate(kWideWidth * stride);
+    const DeviceSpan wide_scratch = allocate(sixteen.total_bytes);
     refusals(d, s, view);
 
     CommandBatch batch;
@@ -126,16 +137,20 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
         {&GdnLayout::o, values * 2}, {&GdnLayout::gated, values * 2}, {&GdnLayout::inv_rms, vh * 4}, {&GdnLayout::sig, values * 4},
     };
     for (uint32_t start : starts) {
-        REQUIRE(start + 8 <= n);
+        REQUIRE(start + kWideWidth <= n);
         view.position = start;
         view.x.offset_bytes = input.offset_bytes + start * stride;
         const auto *before = states.data() + start * state.total_bytes;
-        for (uint32_t width = 1; width <= 8; ++width) {
+        for (uint32_t width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+            GdnView tile = view;
+            tile.wide = width > kForwardWidth;
+            if (tile.wide) tile.scratch = wide_scratch;
+            const GdnLayout &multi = tile.wide ? sixteen : eight;
             memcpy(data(view.state), before, state.total_bytes);
-            memset(data(view.scratch), 0xa5, multi.total_bytes);
-            REQUIRE(d.begin_batch(batch, err) && encode_gdn_columns(d, batch, s, view, width, err));
-            // Of the five projections, those with split columns take one dispatch a position.
-            const auto projection = [&](uint32_t rows) { return splits_projection_columns(d, rows) ? width : 1; };
+            memset(data(tile.scratch), 0xa5, multi.total_bytes);
+            REQUIRE(d.begin_batch(batch, err) && encode_gdn_columns(d, batch, s, tile, width, err));
+            // Of the five projections, those with split columns take one dispatch a position, the others one for eight.
+            const auto projection = [&](uint32_t rows) { return splits_projection_columns(d, rows) ? width : (width + 7) / 8; };
             REQUIRE(batch.dispatches() == 5 + projection(ch) + projection(values) + 2 * projection(vh) + projection(hidden));
             submit();
             REQUIRE(!memcmp(data(view.state), before, state.total_bytes));  // keep = 0
@@ -143,7 +158,7 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
             for (const auto &f : fields) {
                 for (uint32_t i = 0; i < width; ++i) {
                     const auto *expected = vectors.data() + (start + i) * step.total_bytes + (step.*f.offset);
-                    const auto *actual = data(view.scratch) + (multi.*f.offset) + i * f.bytes;
+                    const auto *actual = data(tile.scratch) + (multi.*f.offset) + i * f.bytes;
                     if (memcmp(actual, expected, f.bytes)) {
                         throw std::runtime_error("GDN scratch offset " + std::to_string(multi.*f.offset) +
                                                  " differs at position " + std::to_string(start + i) +
@@ -157,7 +172,8 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
             GdnView fold;
             fold.position = start;
             fold.state = view.state;
-            fold.scratch = view.scratch;
+            fold.scratch = tile.scratch;
+            fold.wide = tile.wide;
             for (uint32_t keep = 1; keep <= width; ++keep) {
                 memcpy(data(view.state), before, state.total_bytes);
                 REQUIRE(d.begin_batch(batch, err) && encode_gdn_fold(d, batch, s, fold, keep, err));
@@ -189,7 +205,7 @@ void compare(Dispatcher &d, uint32_t hidden, uint32_t kh, uint32_t vh, uint32_t 
     REQUIRE(!memcmp(data(single.out), outputs.data() + 8 * stride, stride));
     REQUIRE(!memcmp(data(view.state), states.data() + 9 * state.total_bytes, state.total_bytes));
     std::cout << "PASS GDN columns dim " << dim << " heads " << kh << "/" << vh
-              << " width/keep/start cases " << starts.size() * 44 << "\n";
+              << " width/keep/start cases " << starts.size() * (36 + 9 + 16) << "\n";
 }
 
 }  // namespace

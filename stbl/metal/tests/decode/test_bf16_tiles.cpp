@@ -39,7 +39,7 @@ using namespace stbl::models::qwen4_moe::metal;
 namespace {
 
 using Words = std::vector<uint16_t>;
-constexpr uint32_t kWidth = 8;
+constexpr uint32_t kWidth = kWideColumns;
 
 void check(bool ok, const std::string &what) {
     if (!ok) throw std::runtime_error(what);
@@ -100,7 +100,7 @@ void compare(Dispatcher &d, const std::string &name, const uint16_t *w, const Wo
     }
     for (uint32_t n = 2; n <= kWidth; ++n) {
         if (!bf16_tiles_take(k, n)) continue;
-        const std::string label = std::string(n <= 4 ? "lanes " : "tile8 ") + name + " " + shape_name(rows, k) + " at width " +
+        const std::string label = std::string(n <= 4 ? "lanes " : n <= 8 ? "tile8 " : "tile16 ") + name + " " + shape_name(rows, k) + " at width " +
                                   std::to_string(n);
         CommandBatch batch;
         memset(yb.contents(), 0xee, yb.bytes());
@@ -123,7 +123,7 @@ void refusals(const Dispatcher &d) {
     ComputeError err;
     DeviceBuffer w, x, y;
     REQUIRE(d.alloc_shared(1 << 16, w, err));
-    REQUIRE(d.alloc_shared(1 << 12, x, err));
+    REQUIRE(d.alloc_shared(1 << 13, x, err));
     REQUIRE(d.alloc_shared(1 << 12, y, err));
     const GemvRowsView good{16, 256, {&w, 0}, {&x, 0}, {&y, 0}, {}};
     const auto refused = [&](const std::string &what, const GemvRowsView &v, uint32_t n, const char *field) {
@@ -131,8 +131,8 @@ void refusals(const Dispatcher &d) {
         REQUIRE(d.begin_batch(batch, err));
         check(!encode_bf16_tiles(d, batch, v, n, err) && err.field == field, what + " gave [" + err.field + "]");
     };
-    for (const uint32_t n : {0u, 1u, 9u}) refused("width " + std::to_string(n), good, n, "columns");
-    for (const uint32_t n : {2u, 8u}) {
+    for (const uint32_t n : {0u, 1u, 9u, 15u, 17u}) refused("width " + std::to_string(n), good, n, "columns");
+    for (const uint32_t n : {2u, 8u, 16u}) {
         auto v = good;
         v.output_f32 = {&y, 0};
         refused("FP32 output", v, n, "output");
@@ -236,8 +236,12 @@ struct Arm {
     Encode encode;
 };
 
-// What encode_projection_columns runs on the M5 Pro without the tile library.
+// What encode_projection_columns runs on the M5 Pro without the tile library, and for 16 columns without their kernel.
 bool encode_separate(const Dispatcher &d, CommandBatch &batch, const GemvRowsView &v, uint32_t columns, ComputeError &err) {
+    if (columns > 8) {
+        // Two of eight, as encode_projection_columns runs them, one after the other like two tiles of a prefill.
+        return encode_projection_columns(d, batch, v, 8, err) && encode_projection_columns(d, batch, v, columns - 8, err);
+    }
     if (!splits_projection_columns(d, v.rows)) return encode_gemv_columns(d, batch, v, columns, err);
     for (uint32_t c = 0; c < columns; ++c) {
         if (!encode_projection(d, batch, v.rows, v.k, v.weights, {v.input.buffer, v.input.offset_bytes + uint64_t{c} * v.k * 2},
@@ -309,7 +313,7 @@ void timings(Dispatcher &d, const std::string &ckpt, bool any_shape, bool mock, 
     std::ostringstream cells;
     cells << std::fixed << std::setprecision(3);
     std::cout << std::fixed << std::setprecision(2);
-    for (uint32_t n = 2; n <= kWidth; ++n) {
+    for (const uint32_t n : {2u, 3u, 4u, 5u, 6u, 7u, 8u, kWideColumns}) {
         // Milliseconds a forward by arm.
         std::vector<double> body(arms.size()), head(arms.size());
         for (const auto &s : shapes) {

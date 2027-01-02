@@ -90,16 +90,16 @@ struct Result {
 
 class Layer {
 public:
-    Layer(Dispatcher &dispatcher, const ModelShape &shape, uint64_t context)
-        : d(dispatcher), s(shape), qrow(uint64_t{s.heads} * s.head_dim) {
-        view.context = context;
-        REQUIRE(qsa_layout(s, context, step, err) && qsa_columns_layout(s, context, columns_, err));
+    Layer(Dispatcher &dispatcher, const ModelShape &shape, uint64_t context, bool wide = false)
+        : d(dispatcher), s(shape), qrow(uint64_t{s.heads} * s.head_dim), room(column_room(wide)) {
+        view.context = context, view.wide = wide;
+        REQUIRE(qsa_layout(s, context, step, err) && qsa_columns_layout(s, context, columns_, err, false, wide));
         REQUIRE(qsa_state_layout(s, context, state, err));
         view.state = make(state.total_bytes);
         view.scratch = make(columns_.total_bytes);
-        view.out = make(uint64_t{kForwardWidth} * s.hidden * 2);
+        view.out = make(uint64_t{room} * s.hidden * 2);
         view.weights.o = make(s.hidden * qrow * 2);
-        workspace = make(compact_qsa_layout(s, kForwardWidth).total_bytes);
+        workspace = make(compact_qsa_layout(s, room).total_bytes);
         blocks_workspace = make(std::max(kForwardWidth * parallel_qsa_column_bytes(s, step.max_entries),
                                          kForwardWidth * 16 + kv_parallel_bytes(s, std::max(step.max_entries, 514u))));
         fill(view.weights.o, s.hidden * qrow, 11, 0.05f);
@@ -126,8 +126,8 @@ public:
 
     // Queries of this magnitude, and their gates, for a step and for columns.
     void queries(float scale) {
-        q_ = make_dense_bf16_vec(kForwardWidth * qrow, 21, scale);
-        raw_ = make_dense_bf16_vec(2 * kForwardWidth * qrow, 22, 1.0f);
+        q_ = make_dense_bf16_vec(room * qrow, 21, scale);
+        raw_ = make_dense_bf16_vec(2 * room * qrow, 22, 1.0f);
     }
 
     const QsaLayout &scratch(bool columns) const { return columns ? columns_ : step; }
@@ -137,8 +137,8 @@ public:
     void prepare(uint64_t first, uint32_t columns, const std::function<float(uint32_t, uint32_t, uint32_t)> &score) {
         view.position = first;
         memset(bytes(view.scratch), 0x5a, columns_.total_bytes);
-        memset(bytes(view.out), 0x5a, uint64_t{kForwardWidth} * s.hidden * 2);
-        memset(bytes(workspace), 0x5a, compact_qsa_layout(s, kForwardWidth).total_bytes);
+        memset(bytes(view.out), 0x5a, uint64_t{room} * s.hidden * 2);
+        memset(bytes(workspace), 0x5a, compact_qsa_layout(s, room).total_bytes);
         const auto &a = scratch(columns != 0);
         const uint32_t width = std::max(columns, 1u);
         memcpy(bytes(at(view.scratch, a.q)), q_.data(), width * qrow * 2);
@@ -161,7 +161,7 @@ public:
     }
 
     uint32_t *blocks(uint32_t columns, uint32_t c) {
-        return as<uint32_t>(at(view.scratch, qsa_blocks_offset(step, columns != 0, c)));
+        return as<uint32_t>(at(view.scratch, qsa_blocks_offset(step, columns != 0, c, view.wide)));
     }
 
     void collect(uint32_t columns, const uint32_t *counts, Result &r) {
@@ -229,7 +229,7 @@ public:
     Result compact(uint32_t columns, const uint32_t *counts) {
         const uint32_t width = std::max(columns, 1u);
         run([&](CommandBatch &b) { return encode_compact_qsa(d, b, s, view, columns, counts, workspace, err); });
-        uint32_t own[kForwardWidth]{};
+        uint32_t own[kWideWidth]{};
         if (!counts) {
             for (uint32_t c = 0; c < width; ++c) memset(blocks(columns, c), 0x33, size_t{step.max_entries} * kQsaBlockWords * 4);
             REQUIRE(read_compact_blocks(s, view, columns, workspace, own, err));
@@ -241,7 +241,7 @@ public:
         r.sums.assign(sums, sums + width * s.heads);
         r.closed.assign(closed, closed + width * qrow);
         // Beyond the columns in use the workspace stays as it was.
-        for (uint64_t i = lay.total_bytes; i < compact_qsa_layout(s, kForwardWidth).total_bytes; ++i)
+        for (uint64_t i = lay.total_bytes; i < compact_qsa_layout(s, room).total_bytes; ++i)
             if (bytes(workspace)[i] != 0x5a) throw std::runtime_error("the workspace of an idle column changed");
         return r;
     }
@@ -257,6 +257,7 @@ public:
     Dispatcher &d;
     const ModelShape s;
     const uint64_t qrow;
+    const uint32_t room;  // columns of the scratch
     ComputeError err;
     std::deque<DeviceBuffer> storage;
     QsaLayout step, columns_;
@@ -316,7 +317,7 @@ void check(Layer &l, const Options &opt, uint64_t first, uint32_t columns, const
            const std::function<float(uint32_t, uint32_t, uint32_t)> &score) {
     if (opt.skip()) return;
     const std::string name = what + ", first " + std::to_string(first) + ", columns " + std::to_string(columns);
-    uint32_t counts[kForwardWidth]{};
+    uint32_t counts[kWideWidth]{};
     l.prepare(first, columns, score);
     l.select(columns, counts);
     const Result want = opt.reference ? l.reference(columns, counts) : l.serial(columns, counts);
@@ -457,7 +458,18 @@ void correctness(Dispatcher &d, const Options &opt) {
             for (uint64_t first : {2, 9, 126, 127, 128, 131, 254})
                 for (Scores pattern : kPatterns) check(l, opt, first, kForwardWidth, pattern);
         }
+        Layer wide(d, small(), 300, true);
+        for (uint64_t first : {0, 7, 10, 12, 120, 127, 250})
+            for (uint32_t columns : {9u, kWideWidth})
+                for (Scores pattern : kPatterns) check(wide, opt, first, columns, pattern);
+        for (uint32_t columns : {9u, kWideWidth}) index_scores(wide, 9, columns, 1.0f);
         std::cout << "PASS compact QSA, small shape" << std::endl;
+    }
+    {
+        // The tiles of a layer-wise prefill around the index budget, and where the selection is scattered.
+        Layer wide(d, production(), 8192, true);
+        for (uint64_t first : {2040, 4096, 8176}) check(wide, opt, first, kWideWidth, Scores::kRandom);
+        std::cout << "PASS sixteen positions at once" << std::endl;
     }
     Layer l(d, production(), 65552);
     refusals(l);

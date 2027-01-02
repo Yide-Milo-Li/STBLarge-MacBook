@@ -29,7 +29,7 @@ struct Layout {
     uint64_t delta = 0;
 };
 
-bool layout(const ModelShape &s, Layout &l, ComputeError &err) {
+bool layout(const ModelShape &s, bool wide, Layout &l, ComputeError &err) {
     if (!gdn_state_layout(s, l.state, err)) return false;
     const uint64_t keys = uint64_t{s.key_heads} * s.linear_dim, values = uint64_t{s.value_heads} * s.linear_dim;
     const uint64_t ch = 2 * keys + values, vh = s.value_heads;
@@ -37,7 +37,7 @@ bool layout(const ModelShape &s, Layout &l, ComputeError &err) {
     // Eight vectors of even a single BF16 word preserve 16-byte alignment.
     auto take = [&](uint64_t bytes) {
         const uint64_t offset = v.total_bytes;
-        v.total_bytes += kForwardWidth * bytes;
+        v.total_bytes += column_room(wide) * bytes;
         return offset;
     };
     // The fold needs only these four runs, regardless of how many positions survive.
@@ -62,7 +62,7 @@ bool layout(const ModelShape &s, Layout &l, ComputeError &err) {
 }
 
 bool check_view(const ModelShape &s, const GdnView &view, Layout &l, ComputeError &err) {
-    if (!layout(s, l, err)) return false;
+    if (!layout(s, view.wide, l, err)) return false;
     const auto scratch = kernel_arg(view.scratch, l.vectors.total_bytes, true).slice;
     const auto state = kernel_arg(view.state, l.state.total_bytes, true).slice;
     if (!validate_buffer_slice(scratch, l.vectors.total_bytes, 16, "scratch", err) ||
@@ -91,16 +91,16 @@ RecParams recurrence(const ModelShape &s, const GdnView &view, uint32_t columns)
 
 }  // namespace
 
-bool gdn_columns_layout(const ModelShape &s, GdnLayout &out, ComputeError &err) {
+bool gdn_columns_layout(const ModelShape &s, GdnLayout &out, ComputeError &err, bool wide) {
     Layout l;
-    const bool ok = layout(s, l, err);
+    const bool ok = layout(s, wide, l, err);
     out = l.vectors;
     return ok;
 }
 
 bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                         uint32_t columns, ComputeError &err) {
-    if (!columns || columns > kForwardWidth) return refuse(err, "columns", "GDN takes 1..8 positions");
+    if (!columns || columns > column_room(view.wide)) return refuse(err, "columns", "GDN takes 1..8 positions, 1..16 with a wide scratch");
     Layout l;
     if (!check_view(s, view, l, err)) return false;
     const auto out = kernel_arg(view.out, uint64_t{columns} * s.hidden * 2, true).slice;
@@ -184,7 +184,7 @@ bool encode_gdn_columns(const Dispatcher &d, CommandBatch &batch, const ModelSha
 
 bool encode_gdn_fold(const Dispatcher &d, CommandBatch &batch, const ModelShape &s, const GdnView &view,
                      uint32_t keep, ComputeError &err) {
-    if (!keep || keep > kForwardWidth) return refuse(err, "keep", "GDN fold takes 1..8 kept positions");
+    if (!keep || keep > column_room(view.wide)) return refuse(err, "keep", "GDN fold keeps 1..8 positions, 1..16 with a wide scratch");
     Layout l;
     if (!check_view(s, view, l, err)) return false;
     const uint32_t dim = s.linear_dim, v = s.value_heads * dim, keys = s.key_heads * dim, ch = 2 * keys + v;

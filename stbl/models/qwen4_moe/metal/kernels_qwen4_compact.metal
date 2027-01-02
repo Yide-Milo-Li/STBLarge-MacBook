@@ -1,4 +1,4 @@
-// QSA over the selected positions alone, for 1 to 8 columns in one dispatch a stage.
+// QSA over the selected positions alone, for all columns of a forward or a tile in one dispatch a stage.
 //
 // qw_qsa_attention of kernels_qwen4.metal defines the numbers. It walks blocks of 128 positions,
 // and at 64K a query's 512 groups of four can lie in as many blocks. Here a list names the

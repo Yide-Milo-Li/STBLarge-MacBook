@@ -94,10 +94,11 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
     const uint64_t qrow = s.heads * s.head_dim, kvrow = s.kv_heads * s.head_dim;
     const uint64_t slot = (s.index_heads + 1) * s.index_dim;
     const uint64_t context = start + n;
+    const bool wide = n > kForwardWidth;  // a tile of the layer-wise prefill, which the n-gram update does not take
     QsaLayout qscratch, qstep;
     QsaStateLayout state;
     PleLayout pscratch, pstep;
-    REQUIRE(qsa_columns_layout(s, context, qscratch, err));
+    REQUIRE(qsa_columns_layout(s, context, qscratch, err, false, wide));
     REQUIRE(qsa_layout(s, context, qstep, err));
     REQUIRE(qsa_state_layout(s, context, state, err));
     REQUIRE(ple_columns_layout(s, pscratch, err));
@@ -105,7 +106,7 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
 
     Buffers b{d, {}};
     QsaView q;
-    q.position = start, q.context = context;
+    q.position = start, q.context = context, q.wide = wide;
     q.weights = {b.make(2 * qrow * hidden, 0.05f), b.make(kvrow * hidden, 0.05f), b.make(kvrow * hidden, 0.05f),
                  b.make(qrow * hidden, 0.05f), b.make(slot * hidden, 0.05f), b.make(s.head_dim * 2, 0.5f),
                  b.make(s.head_dim * 2, 0.5f), b.make(s.index_dim * 2, 0.5f), b.make(s.index_dim * 2, 0.5f)};
@@ -121,6 +122,7 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
     if (!start && n == kForwardWidth) refusals(d, s, q, p, state);
 
     QsaView single_q = q;
+    single_q.wide = false;
     PleView single_p = p;
     single_q.scratch = b.make(qstep.total_bytes), single_q.out = b.make(hidden);
     single_p.scratch = b.make(pstep.total_bytes), single_p.out = b.make(all);
@@ -130,13 +132,13 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
 
     CommandBatch batch;
     REQUIRE(d.begin_batch(batch, err));
-    REQUIRE(encode_ple_columns(d, batch, s, p, n, err));
+    if (!wide) REQUIRE(encode_ple_columns(d, batch, s, p, n, err));
     REQUIRE(encode_qsa_front_columns(d, batch, s, q, n, err));
     if (qsa_selects(s, start + n - 1)) {
         submit(d, batch);
         REQUIRE(d.begin_batch(batch, err));
     }
-    uint32_t counts[kForwardWidth] = {};
+    uint32_t counts[kWideWidth] = {};
     REQUIRE(qsa_write_column_blocks(s, q, n, counts, err));
     REQUIRE(encode_qsa_attention_columns(d, batch, s, q, n, counts, err));
     submit(d, batch);
@@ -155,9 +157,9 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
         memcpy(data(ring), data(initial_q), ring_bytes);
         memcpy(data(p.ring), data(initial_p), ple_ring_bytes(s));
         fold_qsa_columns(s, q, keep);
-        fold_ple_columns(s, p, keep);
+        if (!wide) fold_ple_columns(s, p, keep);
         same(ring, single_ring, ring_bytes, "QSA ring", keep);
-        same(p.ring, single_p.ring, ple_ring_bytes(s), "PLE ring", keep);
+        if (!wide) same(p.ring, single_p.ring, ple_ring_bytes(s), "PLE ring", keep);
         const uint64_t length = start + keep;
         for (const auto offset : {state.keys, state.values}) {
             same(at(q.state, offset), at(single_q.state, offset), length * kvrow * 2, "K/V", keep);
@@ -170,7 +172,7 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
         single_p.x = at(p.x, keep * all), single_p.rows = at(p.rows, keep * hidden);
         single_q.x = at(q.x, keep * hidden);
         REQUIRE(d.begin_batch(batch, err));
-        REQUIRE(encode_ple(d, batch, s, single_p, err));
+        if (!wide) REQUIRE(encode_ple(d, batch, s, single_p, err));
         REQUIRE(encode_qsa_front(d, batch, s, single_q, err));
         if (qsa_selects(s, length)) {
             submit(d, batch);
@@ -182,7 +184,7 @@ std::vector<uint8_t> run(Dispatcher &d, uint32_t start, uint32_t n) {
         REQUIRE(encode_qsa_attention(d, batch, s, single_q, entries, err));
         submit(d, batch);
         same(at(q.out, keep * hidden), single_q.out, hidden, "QSA output", keep);
-        same(at(p.out, keep * all), single_p.out, all, "PLE output", keep);
+        if (!wide) same(at(p.out, keep * all), single_p.out, all, "PLE output", keep);
     }
     std::cout << "PASS start " << start << " columns " << n << " folds " << n + 1 << std::endl;
     return {data(q.out), data(q.out) + n * hidden};
@@ -333,6 +335,8 @@ int main(int argc, char **argv) try {
         for (uint32_t n = 1; n <= kForwardWidth; ++n) out.push_back(run(*d, 7 + n % 4, n));
         out.push_back(run(*d, 0, kForwardWidth));
         out.push_back(run(*d, 127, kForwardWidth));
+        // A tile of sixteen, before and across the first selection, inside a group and across a block.
+        for (uint32_t start : {0u, 9u, 120u}) out.push_back(run(*d, start, kWideWidth));
         return out;
     };
     const auto expected = outputs();

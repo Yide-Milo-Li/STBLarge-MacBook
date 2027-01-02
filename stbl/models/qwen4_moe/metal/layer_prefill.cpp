@@ -16,6 +16,7 @@
 #include "models/qwen4_moe/metal/prefill_storage.h"
 #include "models/qwen4_moe/metal/prefill_trace.h"
 #include "models/qwen4_moe/metal/qsa_columns.h"
+#include "models/qwen4_moe/metal/qsa_compact.h"
 #include "models/qwen4_moe/metal/reference/prefill.h"
 
 namespace stbl::models::qwen4_moe::metal {
@@ -56,6 +57,8 @@ bool retention_enabled(bool by_default) {
 // Dense tiles that share a command buffer under STBL_METAL_PREFILL_DENSE_AHEAD. While the device runs one such
 // batch, the host selects the routes of the one before and encodes the next, which takes it far less time.
 constexpr uint32_t kBatchTiles = 4;
+// The same positions in wide tiles (STBL_METAL_PREFILL_WIDE).
+constexpr uint32_t kBatchWideTiles = kBatchTiles * kForwardWidth / kWideWidth;
 // Blocks of the last layer's reduction in a command buffer. Every other one is part of the next layer's tiles.
 constexpr uint32_t kBatchReduceRows = 4 * kPrefillReduceRows;
 
@@ -231,7 +234,8 @@ uint64_t layer_prefill_retention_bytes(const cache::CacheConfig &cfg, uint32_t r
 
 void check_layer_prefill_switches() {
     for (const char *name : {"STBL_METAL_LAYER_PREFILL", "STBL_METAL_PREFILL_PIPELINE", "STBL_METAL_PREFILL_RETAIN", "STBL_METAL_PREFILL_BATCH_SWIGLU",
-                             "STBL_METAL_PREFILL_DENSE_AHEAD", "STBL_METAL_PREFILL_EXPERTS_AHEAD", "STBL_METAL_PREFILL_READS_AHEAD"}) {
+                             "STBL_METAL_PREFILL_DENSE_AHEAD", "STBL_METAL_PREFILL_WIDE", "STBL_METAL_PREFILL_EXPERTS_AHEAD",
+                             "STBL_METAL_PREFILL_READS_AHEAD"}) {
         const char *v = std::getenv(name);
         if (v && *v && std::strcmp(v, "0") && std::strcmp(v, "1")) throw std::invalid_argument(std::string(name) + " must be 0 or 1");
     }
@@ -318,12 +322,15 @@ private:
     const bool ahead;
     uint64_t origin = 0;           // the position of the span's first row
     std::vector<LayerArea> areas;  // the decoder's own layout, which the pass changes for each tile
+    std::optional<LayerArea> wide_area;  // for wide tiles of any layer, over the areas of wide_layer and the one after it
+    uint32_t wide_layer = 0;
     uint64_t qsa_workspace = 0;
     uint32_t shared_area[2] = {};  // the layers whose areas serve all GDN and all QSA layers
     std::vector<int64_t> text;     // the tokens up to the end of the prompt
     TokenRows embeddings, ngrams;  // without tickets the rows are read tile by tile
     std::vector<uint64_t> first_streams;  // layer 0's input, by slot
     std::vector<QsaSlot> qsa_slots;
+    bool wide_qsa = false;  // the slots have room for wide tiles
     std::optional<uint64_t> ple_history;  // [9 + capacity][streams][hidden]
     PrefillTile tile;
     // Declared after the span, so that it is destroyed first and waits for what is in flight.
@@ -340,9 +347,11 @@ private:
     void dense(uint32_t first);
     bool encode_dense(CommandBatch &batch, uint32_t first, bool parallel, ComputeError &err);
     void finish_dense(uint32_t first, bool parallel);
+    void widen();
     void borrow(uint32_t count);
     void read_ahead(uint64_t position, uint32_t count);
     void land(TokenRows &rows, uint32_t first);
+    bool takes_wide(uint32_t first) const;
     Tile next_tile(uint32_t first, uint32_t count) const;
     uint32_t tiles_ahead(const Tile &next) const;
     void bind(const Tile &next);
@@ -436,19 +445,38 @@ bool LayerPrefill::reserve(uint32_t count, uint64_t budget) {
     return true;
 }
 
+// The areas of two GDN layers in a row, as one with twice the room in every field. All GDN layers share it, except
+// one with the n-gram update.
+void LayerPrefill::widen() {
+    const auto &own = d.layout_.layers;
+    const auto plain = [&](uint32_t i) { return !s.qsa[i] && i != s.ple_layer; };
+    for (uint32_t i = 0; i + 1 < d.layers_; ++i) {
+        if (!plain(i) || !plain(i + 1)) continue;
+        LayerArea wide = own[i];
+        for (SiteArea *site : {&wide.attn, &wide.mlp})
+            for (uint64_t *field : {&site->n, &site->trace, &site->mix, &site->x, &site->inj}) *field += *field - own[i].h;
+        for (uint64_t *field : {&wide.body, &wide.att, &wide.res, &wide.moe, &wide.shared, &wide.moe_out}) *field += *field - own[i].h;
+        wide_area = wide;
+        wide_layer = i;
+        if (shared_area[0] != s.ple_layer) shared_area[0] = i;
+        return;
+    }
+}
+
 // Hands out the areas of the layers that lend theirs. What does not fit costs speed only: the tiles that
 // would need it run one by one.
 void LayerPrefill::borrow(uint32_t count) {
     const auto &own = d.layout_;
     for (uint32_t i = d.layers_; i-- > 0;) shared_area[s.qsa[i]] = i;
     shared_area[s.qsa[s.ple_layer]] = s.ple_layer;  // the only one with the fields of the n-gram update
+    if (enabled("STBL_METAL_PREFILL_WIDE", false)) widen();
 
     struct Range {
         uint64_t begin, end;
     };
     std::vector<Range> idle;
     for (uint32_t i = 0; i < d.layers_; ++i) {
-        if (i == shared_area[s.qsa[i]]) continue;
+        if (i == shared_area[s.qsa[i]] || (wide_area && (i == wide_layer || i == wide_layer + 1))) continue;
         const Range range{own.layers[i].h, i + 1 < d.layers_ ? own.layers[i + 1].h : own.final_h};
         if (!idle.empty() && idle.back().end == range.begin) idle.back().end = range.end;
         else idle.push_back(range);
@@ -465,7 +493,10 @@ void LayerPrefill::borrow(uint32_t count) {
         return false;
     };
     uint64_t at = 0, work = 0;
-    while (first_streams.size() < 2 * kBatchTiles && take(kForwardWidth * streams, at)) first_streams.push_back(at);
+    // The same bytes for wide tiles, which are half as many.
+    const uint32_t streams_width = wide_area ? kWideWidth : kForwardWidth;
+    while (first_streams.size() < 2 * (wide_area ? kBatchWideTiles : kBatchTiles) && take(streams_width * streams, at))
+        first_streams.push_back(at);
     if (take(capacity * vec, embeddings.at) && take(capacity * vec, ngrams.at)) {
         const size_t tickets = (size_t{capacity} + kForwardWidth - 1) / kForwardWidth;
         embeddings.tickets.resize(tickets);
@@ -474,11 +505,20 @@ void LayerPrefill::borrow(uint32_t count) {
         text.reserve(d.position_ + count);
         if (take((kPleRingRows - 1 + uint64_t{capacity}) * streams, at)) ple_history = at;
     }
-    QsaLayout body;
-    ComputeError ignored;
-    if (own.qsa_workspace && qsa_columns_layout(s, d.config_.context, body, ignored, d.config_.tiered_kv()))
-        while (qsa_slots.size() < 2 * kBatchTiles && take(body.total_bytes, at) && take(own.work_bytes - own.qsa_workspace, work))
-            qsa_slots.push_back({at, work});
+    const auto slots = [&](size_t count, bool wide) {
+        QsaLayout body;
+        ComputeError ignored;
+        if (!qsa_columns_layout(s, d.config_.context, body, ignored, d.config_.tiered_kv(), wide)) return;
+        const uint64_t bytes = wide ? compact_qsa_layout(s, kWideWidth).total_bytes : own.work_bytes - own.qsa_workspace;
+        while (qsa_slots.size() < count && take(body.total_bytes, at) && take(bytes, work)) qsa_slots.push_back({at, work});
+    };
+    if (wide_area && own.qsa_compact && !d.config_.kv_trace) {  // the trace takes forwards of at most eight
+        const auto before = idle;
+        slots(2 * kBatchWideTiles, true);
+        wide_qsa = qsa_slots.size() >= 2;  // one for each batch in flight
+        if (!wide_qsa) idle = before, qsa_slots.clear();
+    }
+    if (own.qsa_workspace && !wide_qsa) slots(2 * kBatchTiles, false);
     qsa_workspace = own.qsa_workspace;
     areas = own.layers;
 }
@@ -586,6 +626,7 @@ bool LayerPrefill::encode_dense(CommandBatch &batch, uint32_t first, bool parall
     v.position = d.position_;
     v.state = {&d.state_, d.layout_.state[layer]};
     v.scratch = d.at(d.layout_.layers[layer].body);
+    v.wide = d.columns_ > kForwardWidth;
     STBL_PREFILL_OBSERVE(trace->mark(batch, "fold"));
     return encode_gdn_fold(d.disp_, batch, s, v, d.columns_, err);
 }
@@ -638,7 +679,7 @@ void LayerPrefill::finish_dense(uint32_t first, bool parallel) {
     if (parallel && !d.read_parallel_blocks(layer, width, why)) throw std::runtime_error("QSA select: " + why);
     if (s.qsa[layer]) {
         if (d.config_.kv_trace) d.trace_selection("layer_prefill", layer);
-        d.commit_kv(layer, d.position_, width);
+        for (uint32_t i = 0; i < width; i += kForwardWidth) d.commit_kv(layer, d.position_ + i, std::min(kForwardWidth, width - i));
         fold_qsa_columns(s, d.qsa_view(layer), width);
     }
     if (layer == s.ple_layer) {
@@ -661,20 +702,32 @@ void LayerPrefill::finish_dense(uint32_t first, bool parallel) {
     routed(first, width);
 }
 
+// Whether a tile of kWideWidth positions can go through this layer. The n-gram update takes eight, and without rows
+// read ahead so does the first layer. In a QSA layer the tile has to start with an index group and needs a slot: there
+// is no wide tile whose key groups the host selects.
+bool LayerPrefill::takes_wide(uint32_t first) const {
+    if (!wide_area || layer == s.ple_layer) return false;
+    if (!s.qsa[layer]) return layer || !embeddings.tickets.empty();
+    Tile next;
+    next.first = first;
+    next.width = kWideWidth;
+    return wide_qsa && (origin + first) % s.index_ratio == 0 && tiles_ahead(next);
+}
+
 // The next tile of this layer. The encoder of a QSA layer copies the rows of an open index group from what the
 // host keeps of the tile before. So the first tile ends with a group, and every later one starts with one.
 LayerPrefill::Tile LayerPrefill::next_tile(uint32_t first, uint32_t count) const {
     const auto open = s.qsa[layer] && !first ? static_cast<uint32_t>(origin % s.index_ratio) : 0;
     Tile next;
     next.first = first;
-    next.width = std::min(kForwardWidth - open, count - first);
+    next.width = count - first >= kWideWidth && takes_wide(first) ? kWideWidth : std::min(kForwardWidth - open, count - first);
     return next;
 }
 
 // How many tiles like this one may share a batch while another batch is in flight. None if the host has to take
 // part between this tile and the one before or after it.
 uint32_t LayerPrefill::tiles_ahead(const Tile &next) const {
-    size_t slots = 2 * kBatchTiles;
+    size_t slots = 2 * (next.width > kForwardWidth ? kBatchWideTiles : kBatchTiles);
     const bool ple = layer == s.ple_layer;
     if ((!layer || ple) && embeddings.tickets.empty()) return 0;
     if (ple && !ple_history) return 0;
@@ -695,7 +748,7 @@ void LayerPrefill::bind(const Tile &next) {
     d.columns_ = next.width;
     const uint64_t first = next.first;
     auto &a = d.layout_.layers[layer];
-    a = areas[shared_area[s.qsa[layer]]];
+    a = next.width > kForwardWidth ? *wide_area : areas[shared_area[s.qsa[layer]]];
     d.layout_.qsa_workspace = qsa_workspace;
     if (next.slot != kNoSlot) {
         if (!layer) a.h = first_streams[next.slot];
@@ -738,6 +791,7 @@ void LayerPrefill::dense_ahead(uint32_t count) {
             bind(next);
             dense(first);
             first += next.width;
+            stats.wide_tiles += next.width > kForwardWidth;
             continue;
         }
         do {
@@ -746,6 +800,7 @@ void LayerPrefill::dense_ahead(uint32_t count) {
             rows(first);
             flight.tiles[flight.count++] = next;
             first += next.width;
+            stats.wide_tiles += next.width > kForwardWidth;
             if (first == count) break;
             next = next_tile(first, count);
         } while (flight.count < limit && tiles_ahead(next));

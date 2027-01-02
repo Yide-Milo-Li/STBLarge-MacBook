@@ -11,8 +11,8 @@ namespace {
 constexpr uint32_t kGroup = 256;
 
 bool check_columns(uint32_t columns, ComputeError &err) {
-    if (columns >= 1 && columns <= kForwardWidth) return true;
-    err = {"columns", "expected 1.." + std::to_string(kForwardWidth) + " positions"};
+    if (columns >= 1 && columns <= kWideWidth) return true;
+    err = {"columns", "expected 1.." + std::to_string(kWideWidth) + " positions"};
     return false;
 }
 

@@ -137,6 +137,7 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_DECODE_FADE=1` | [Fading counts](prefill.md#fading-counts-in-decode) in place of segmented LRU: evicts the expert with the fewest recent uses. Needs MTP and `STBL_METAL_PREFETCH_FILL` off |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFILL_DENSE_AHEAD` * | With it: [the next tiles of a layer are queued](prefill.md#dense-tiles-ahead) while the GPU runs the ones before |
+| `STBL_METAL_PREFILL_WIDE=1` | With dense tiles ahead: [tiles of sixteen positions](prefill.md#wide-tiles) in place of eight |
 | `STBL_METAL_PREFILL_EXPERTS_AHEAD` * | With it: [expert batches that follow each other](prefill.md#work-ahead) on the GPU without waiting for the CPU |
 | `STBL_METAL_PREFILL_READS_AHEAD` * | With it: [reads a layer's experts](prefill.md#work-ahead) as soon as its first positions are routed |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |

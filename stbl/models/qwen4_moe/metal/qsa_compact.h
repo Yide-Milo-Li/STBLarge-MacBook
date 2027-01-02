@@ -13,7 +13,7 @@ namespace stbl::models::qwen4_moe::metal {
 
 // Byte offsets into the workspace, which holds `columns` positions of a forward.
 struct CompactQsaLayout {
-    uint64_t counts = 0;   // [kForwardWidth] uint32: entries of each column's list
+    uint64_t counts = 0;   // [columns, at least kForwardWidth] uint32: entries of each column's list
     uint64_t lists = 0;    // [columns][kCompactGroups] uint32: a group, then the mask of its four slots
     uint64_t logits = 0;   // [columns][heads][kCompactGroups][4] FP32
     uint64_t probs = 0;    // the same shape in BF16
@@ -25,8 +25,8 @@ struct CompactQsaLayout {
 CompactQsaLayout compact_qsa_layout(const ModelShape &shape, uint32_t columns);
 
 // The attention and the output projection of `columns` positions, 0 for a step, after the front of
-// qsa.h or qsa_columns.h. `counts` are the entries of the block lists in the scratch. Null lets the
-// device select, in the same batch as the front.
+// qsa.h or qsa_columns.h: up to kForwardWidth, or kWideWidth for a wide view. `counts` are the entries
+// of the block lists in the scratch. Null lets the device select, in the same batch as the front.
 //
 // The host writes lists into the workspace here, so no earlier submission may still use it. At a
 // multiple of 16 bytes it holds compact_qsa_layout(columns).total_bytes. Resident rows only: a

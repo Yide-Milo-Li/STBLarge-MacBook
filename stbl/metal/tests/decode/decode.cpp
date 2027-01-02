@@ -99,6 +99,7 @@
 //   --write-fixture  writes such a model to DIR (with --any-shape builds only) and exits
 //   --write-mtp-fixture  as above, with a wider vocabulary and untied head rows
 //   --write-kv-fixture   two consecutive QSA layers reuse one staging buffer
+//   --write-deep-fixture as above, then three GDN layers and a QSA layer: room for the wide tiles of layer-wise prefill
 
 #include <algorithm>
 #include <chrono>
@@ -212,7 +213,7 @@ struct Args {
     uint32_t early_jobs = 0;
     bool draft = false;
     bool wide_fixture = false;
-    bool kv_fixture = false;
+    bool kv_fixture = false, deep_fixture = false;
     uint32_t forward = 0;
     std::string rollback;
     uint64_t stale_pos = 0;
@@ -701,9 +702,10 @@ ModelShape fixture_shape() {
 // The fixture as a checkpoint directory the converters take: one shard, its index and a
 // config.json config_shape reads back. Seed MTP by its own names so routing
 // into the main group's layer zero by mistake changes the result.
-void write_fixture(const std::string &dir, bool wide, bool tiered) {
+void write_fixture(const std::string &dir, bool wide, bool tiered, bool deep) {
     ModelShape s = fixture_shape();
-    if (tiered) s.qsa.back() = true;
+    if (tiered || deep) s.qsa.back() = true;
+    if (deep) s.qsa.insert(s.qsa.end(), {false, false, false, true});
     if (wide) {
         s.vocab = 4096;
         s.eos = 4000;
@@ -1953,6 +1955,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--write-fixture") args.write_fixture = true;
         else if (arg == "--write-mtp-fixture") args.write_fixture = args.wide_fixture = true;
         else if (arg == "--write-kv-fixture") args.write_fixture = args.kv_fixture = true;
+        else if (arg == "--write-deep-fixture") args.write_fixture = args.deep_fixture = true;
         else if (arg == "--no-host") args.host = false;
         else if (arg == "--preload") args.preload = true;
         else if (arg == "--ckpt") args.ckpt = value();
@@ -2046,7 +2049,7 @@ int main(int argc, char **argv) try {
     check(args.passes >= 1 && (args.passes == 1 || (args.fault.empty() && !args.stale_count)), "--passes takes a count, and one pass with a fault");
     if (args.write_fixture) {
 #ifdef STBL_DECODE_FIXTURE
-        write_fixture(args.ckpt, args.wide_fixture, args.kv_fixture);
+        write_fixture(args.ckpt, args.wide_fixture, args.kv_fixture, args.deep_fixture);
         return 0;
 #else
         throw std::runtime_error("--write-fixture needs a build with STBL_DECODE_FIXTURE");

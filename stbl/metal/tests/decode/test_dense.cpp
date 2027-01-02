@@ -2,7 +2,7 @@
 // docs/metal/numerical-contract.md.
 //
 //   test_dense KERNELS DENSE QWEN4 [--mock] [--ckpt DIR --ids FILE [--positions N] [--any-shape]]
-//              [--columns 1..8 --column-library FILE [--qwen4-columns FILE]]
+//              [--columns 1..16 --column-library FILE [--qwen4-columns FILE]]
 //
 // KERNELS, DENSE and QWEN4 are kernels.metal, kernels_dense.metal and kernels_qwen4.metal.
 // --columns checks every width through the given one on synthetic inputs, also at every site
@@ -34,6 +34,7 @@
 
 #include "metal/compute/benchmark_lock.h"
 #include "metal/compute/reference.h"
+#include "models/qwen4_moe/metal/forward_routes.h"
 #include "models/qwen4_moe/metal/gated_residual.h"
 #include "models/qwen4_moe/metal/gated_residual_columns.h"
 #include "models/qwen4_moe/metal/gdn.h"
@@ -397,7 +398,7 @@ void column_site(Dispatcher &d, const ModelShape &s, Site site, uint32_t width, 
             REQUIRE(encode_hc_norm_columns(d, batch, s, next, n, err));
             REQUIRE(encode_hc_combine_norm_columns(d, batch, s, fused, n, err));
         }
-        const uint32_t each = splits_projection_columns(d, s.lowrank) ? n : 1;
+        const uint32_t each = splits_projection_columns(d, s.lowrank) ? n : (n + 7) / 8;
         check(batch.dispatches() == (wb ? 6 + 3 * each : 3 + 2 * each), label + " dispatch count");
         REQUIRE(d.commit(batch, err));
         REQUIRE(d.wait(batch, timing, err));
@@ -518,7 +519,7 @@ void column_refusals(Dispatcher &d) {
     CommandBatch batch;
     REQUIRE(d.begin_batch(batch, err));
     HcMixLayout lay;
-    for (uint32_t n : {0u, 9u, UINT32_MAX}) {
+    for (uint32_t n : {0u, kWideWidth + 1, UINT32_MAX}) {
         check(!hc_mix_columns_layout(s, n, lay, err) && !lay.total_bytes && err.field == "columns", "layout width");
         check(!encode_hc_norm_columns(d, batch, s, {}, n, err) && err.field == "columns", "norm width");
         check(!encode_hc_mix_columns(d, batch, s, {}, n, err) && err.field == "columns", "mix width");
@@ -567,14 +568,16 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
         if (!tested) {
             CommandBatch invalid;
             REQUIRE(d.begin_batch(invalid, err));
-            for (uint32_t bad : {0u, 9u})
+            check(!encode_gemv_columns(d, invalid, v, 9, err), "invalid width of the shared read");
+            for (uint32_t bad : {0u, kWideColumns + 1})
                 check(!encode_gemv_columns(d, invalid, v, bad, err) && !encode_projection_columns(d, invalid, v, bad, err), "invalid width");
             auto bad = v;
             bad.output_f32 = {&one, 0};
             check(!encode_gemv_columns(d, invalid, bad, 1, err) && err.field == "output", "ignored FP32 output");
             bad = v;
-            bad.input.offset_bytes = 8;
-            check(!encode_gemv_columns(d, invalid, bad, width, err) && err.field == "buffer", "short column input");
+            const uint32_t most = std::min(width, 8u);
+            bad.input.offset_bytes = xb.bytes() - uint64_t{most} * k * 2 + 8;
+            check(!encode_gemv_columns(d, invalid, bad, most, err) && err.field == "buffer", "short column input");
         }
         GemvTiming timing;
         Words baseline(size_t{rows} * width);
@@ -595,11 +598,12 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
                 // The shared read, then the encoder the model uses.
                 const uint32_t n = i / 2 + 1;
                 const bool chosen = i % 2 != 0;
+                if (!chosen && n > 8) continue;  // the shared read takes eight
                 CommandBatch batch;
                 REQUIRE(d.begin_batch(batch, err));
                 memset(yb.contents(), 0xee, yb.bytes());
                 REQUIRE((chosen ? encode_projection_columns : encode_gemv_columns)(d, batch, v, n, err));
-                check(batch.dispatches() == (chosen && splits_projection_columns(d, active) ? n : 1), label + " column dispatch count");
+                check(batch.dispatches() == (chosen && splits_projection_columns(d, active) ? n : (n + 7) / 8), label + " column dispatch count");
                 REQUIRE(d.commit(batch, err));
                 REQUIRE(d.wait(batch, timing, err));
                 const auto *p = static_cast<const uint8_t *>(yb.contents());
@@ -619,7 +623,7 @@ void column_cases(Dispatcher &d, uint32_t width, const std::string &ckpt, bool a
             DeviceBuffer out;
             REQUIRE(d.alloc_shared(width * stride, out, err));
             const int chain = uint64_t{active} * k <= (1u << 22) ? 8 : 1;
-            for (uint32_t n = 1; n <= width; ++n) {
+            for (uint32_t n = 1; n <= std::min(width, 8u); ++n) {
                 time_columns(d, "matrix " + label + " rows " + std::to_string(active) + " k " + std::to_string(k), n, chain,
                              [&](CommandBatch &b, ComputeError &e) { return encode_gemv_columns(d, b, v, n, e); },
                              [&](CommandBatch &b, uint32_t c, ComputeError &e) {
@@ -1883,8 +1887,9 @@ int main(int argc, char **argv) try {
         else if (arg == "--qwen4-columns") qwen4_columns = value();
         else if (arg == "--columns") {
             const auto n = value();
-            check(n.size() == 1 && n[0] >= '1' && n[0] <= '8', "--columns takes 1..8");
-            columns = n[0] - '0';
+            check(!n.empty() && n.size() <= 2 && n.find_first_not_of("0123456789") == std::string::npos, "--columns takes 1..16");
+            columns = static_cast<uint32_t>(std::stoul(n));
+            check(columns >= 1 && columns <= kWideWidth, "--columns takes 1..16");
         }
         else throw std::runtime_error("unknown argument " + arg);
     }

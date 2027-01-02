@@ -1,7 +1,8 @@
 // Every combination of the switches that overlap the work of a layer-wise prefill, on a converted --write-fixture
 // checkpoint: the same output and state as without them, and what a failure leaves behind while a second batch is in
 // flight. Dense tiles ahead (STBL_METAL_PREFILL_DENSE_AHEAD) are tested here alone, the others also in
-// test_prefill_pipeline.cpp.
+// test_prefill_pipeline.cpp. STBL_METAL_PREFILL_WIDE=1 runs every part with wide tiles, which need the model of
+// --write-deep-fixture.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -56,8 +57,12 @@ struct Overlap {
 
 struct Switch {
     const char *name;
-    Switch(const char *name, const char *value) : name(name) { require(!setenv(name, value, 1), "setting a switch"); }
-    ~Switch() { unsetenv(name); }
+    std::optional<std::string> before;
+    Switch(const char *name, const char *value) : name(name) {
+        if (const char *old = std::getenv(name)) before = old;
+        require(!setenv(name, value, 1), "setting a switch");
+    }
+    ~Switch() { before ? setenv(name, before->c_str(), 1) : unsetenv(name); }
 };
 
 // The cases of one part of the test, or with "name:K/N" the K-th of every N, so that several processes can share them.
@@ -180,26 +185,56 @@ struct Completions {
     }
 };
 
+// Whether two GDN layers in a row can lend the memory of wide tiles.
+bool has_wide(const ModelShape &s) {
+    const auto plain = [&](uint32_t i) { return i < s.qsa.size() && !s.qsa[i] && i != s.ple_layer; };
+    for (uint32_t i = 0; i < s.qsa.size(); ++i)
+        if (plain(i) && plain(i + 1)) return true;
+    return false;
+}
+
+// The wide tiles of a prompt: every 16 positions of a span, in a QSA layer from the start of an index group on, and
+// there only if the device selects.
+uint32_t wide_tiles(const ModelShape &s, const Prompt &p, uint32_t capacity, bool compact) {
+    uint32_t tiles = 0;
+    for (uint32_t at = 0; at < p.count; at += capacity) {
+        const uint32_t n = std::min(capacity, p.count - at), open = (p.before + at) % s.index_ratio;
+        const uint32_t lead = open ? std::min(kForwardWidth - open, n) : 0;
+        for (uint32_t layer = 0; layer < s.qsa.size(); ++layer) {
+            if (layer == s.ple_layer || (s.qsa[layer] && !compact)) continue;
+            tiles += (s.qsa[layer] ? n - lead : n) / kWideWidth;
+        }
+    }
+    return tiles;
+}
+
 void check_parity(Fixture &f, const Part &part, bool compact) {
     f.open(true);
+    const bool deep = has_wide(f.s);  // with memory for more tiles in a batch
     // One span or several of 16 positions, more than one block of a reduction, and a start inside an index group.
     for (const Prompt &p : {Prompt{0, 9}, Prompt{0, 41, 1300000}, Prompt{3, 30}, Prompt{5, 27, 1300000}, Prompt{2, 70}}) {
         if (!part.mine()) continue;
         const auto name = std::to_string(p.before) + "+" + std::to_string(p.count);
         const auto expected = f.run(p, 0);
         const auto before = f.report;
-        require(!before.batches_ahead, "the switch is off");
-        require(f.run(p) == expected, "other prediction, logits or state for " + name);
-        const auto &now = f.report;
-        require(now.prefill_spans == before.prefill_spans && now.span_capacity == before.span_capacity &&
-                now.span_bytes == before.span_bytes, "another span for " + name);
-        require(now.hits + now.demand_misses == before.hits + before.demand_misses, "other lookups for " + name);
-        require(f.overlap & kDense ? now.batches < before.batches : now.batches == before.batches, "other batches for " + name);
-        // The five tiles of 33 positions are the first that need two batches in a GDN layer.
-        require(f.overlap & (kDense | kExperts) ? now.batches_ahead || (!compact && p.count < 33) || now.span_capacity == 16
-                                                : !now.batches_ahead, "no batch ran ahead for " + name);
-        std::cout << "PASS " << overlap_name(f.overlap) << ", " << name << " positions" << (compact ? ", device selection" : "") << ", " << now.prefill_spans
-                  << " spans, batches " << before.batches << " -> " << now.batches << ", ahead " << now.batches_ahead << std::endl;
+        require(!before.batches_ahead && !before.wide_tiles, "the switch is off");
+        for (const bool wide : {false, true}) {
+            Switch on("STBL_METAL_PREFILL_WIDE", wide ? "1" : "0");
+            require(f.run(p) == expected, "other prediction, logits or state for " + name + (wide ? " in wide tiles" : ""));
+            const auto &now = f.report;
+            const uint32_t tiles = wide && deep && f.overlap & kDense ? wide_tiles(f.s, p, now.span_capacity, compact) : 0;
+            require(now.wide_tiles == tiles, std::to_string(now.wide_tiles) + " wide tiles in place of " + std::to_string(tiles) + " for " + name);
+            require(now.prefill_spans == before.prefill_spans && now.span_capacity == before.span_capacity &&
+                    now.span_bytes == before.span_bytes, "another span for " + name);
+            require(now.hits + now.demand_misses == before.hits + before.demand_misses, "other lookups for " + name);
+            require(f.overlap & kDense ? now.batches < before.batches : now.batches == before.batches, "other batches for " + name);
+            // The five tiles of 33 positions are the first that need two batches in a GDN layer.
+            require(f.overlap & (kDense | kExperts) ? now.batches_ahead || ((deep || !compact) && p.count < 33) || now.span_capacity == 16
+                                                    : !now.batches_ahead, "no batch ran ahead for " + name);
+            std::cout << "PASS " << overlap_name(f.overlap) << ", " << name << " positions" << (compact ? ", device selection" : "") << ", "
+                      << now.prefill_spans << " spans, batches " << before.batches << " -> " << now.batches << ", ahead "
+                      << now.batches_ahead << ", wide tiles " << now.wide_tiles << std::endl;
+        }
     }
     for (const char *name : {"STBL_METAL_PREFILL_PIPELINE", "STBL_METAL_PREFILL_BATCH_SWIGLU", "STBL_METAL_PREFILL_RETAIN"}) {
         if (!part.mine()) continue;
@@ -341,13 +376,14 @@ void check_lost(Fixture &f, const Part &part) {
 // The rows of a span are read ahead, those of the second one while the first is still running.
 void check_rows(Fixture &f, const Part &part) {
     f.open(false);
+    uint64_t late = 0;  // milliseconds
     // restart() gives a late row as long as a tile does. Here a row can take longer.
     const auto restart = [&] {
-        for (int i = 0;; ++i) {
+        for (uint64_t i = 0;; ++i) {
             try {
                 return f.decoder->restart();
             } catch (const std::exception &e) {
-                if (i == 120 || std::string(e.what()).find("still runs") == std::string::npos) throw;
+                if (i == late / f.decoder->config().row_wait_ms + 60 || std::string(e.what()).find("still runs") == std::string::npos) throw;
             }
         }
     };
@@ -355,7 +391,7 @@ void check_rows(Fixture &f, const Part &part) {
     const auto expected = f.run(p, 0);
     require(f.report.prefill_spans > 1 && f.report.span_capacity == 16, "expected spans of 16 positions");
     // Long enough for a row to be late wherever a pass needs it, also on a slow simulator.
-    const uint64_t late = f.decoder->config().row_wait_ms + 1000 + uint64_t(f.report.wall_us * 2e-3);
+    late = f.decoder->config().row_wait_ms + 1000 + uint64_t(f.report.wall_us * 2e-3);
     std::vector<int64_t> text(p.count);
     for (uint32_t j = 0; j < p.count; ++j) text[j] = Fixture::token(j);
     const auto arm = [&](uint32_t position, bool ngram, cache::ReadFaultKind kind, uint64_t arg = 0) {

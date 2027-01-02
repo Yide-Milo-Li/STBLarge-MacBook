@@ -48,6 +48,6 @@ private:
 };
 
 // A step and a width-one column forward keep their selection at different offsets.
-uint64_t qsa_blocks_offset(const QsaLayout &step, bool columns, uint32_t column);
+uint64_t qsa_blocks_offset(const QsaLayout &step, bool columns, uint32_t column, bool wide = false);
 
 }  // namespace stbl::models::qwen4_moe::metal

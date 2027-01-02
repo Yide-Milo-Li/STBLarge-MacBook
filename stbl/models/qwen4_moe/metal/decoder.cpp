@@ -711,6 +711,7 @@ QsaView Qwen4Decoder::qsa_view(uint32_t layer, uint64_t position) const {
     v.weights = layer_weights_[layer].qsa;
     v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
     v.position = position, v.context = config_.context;
+    v.wide = columns_ > kForwardWidth;
     if (!kv_.empty()) {
         v.kv_rows = KvCache::rows(config_.kv.hot);
         v.kv_position = kv_[layer]->offset(position);
@@ -722,7 +723,7 @@ void Qwen4Decoder::trace_selection(const char *phase, uint32_t layer) const {
     const auto *scratch = static_cast<const uint8_t *>(work_.contents()) + layout_.layers[layer].body;
     const auto width = columns_ ? columns_ : 1;
     for (uint32_t i = 0; i < width; ++i) {
-        const auto at = qsa_blocks_offset(layout_.qsa, columns_ != 0, i);
+        const auto at = qsa_blocks_offset(layout_.qsa, columns_ != 0, i, columns_ > kForwardWidth);
         config_.kv_trace->selection(phase, layer, position_ + i, i, width,
                                     reinterpret_cast<const uint32_t *>(scratch + at), qsa_entries_[layer][i]);
     }
@@ -794,6 +795,7 @@ bool Qwen4Decoder::encode_attention(uint32_t layer, bool front, bool back, Comma
         v.weights = layer_weights_[layer].gdn;
         v.x = at(a.attn.x), v.state = {&state_, layout_.state[layer]}, v.scratch = at(a.body), v.out = at(a.att);
         v.position = position_;
+        v.wide = columns_ > kForwardWidth;
         return columns_ ? encode_gdn_columns(disp_, batch, s, v, columns_, err) : encode_gdn(disp_, batch, s, v, err);
     }
     const QsaView v = qsa_view(layer);

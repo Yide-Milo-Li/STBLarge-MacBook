@@ -110,6 +110,7 @@ struct QsaView {
     // The resident attention needs kv_position == position. A wrapped ring takes KvAttention.
     uint64_t kv_rows = 0;
     uint64_t kv_position = 0;
+    bool wide = false;  // qsa_columns.h: scratch has room for kWideWidth positions
     uint64_t write_row() const { return kv_rows ? kv_position : position; }
 };
 

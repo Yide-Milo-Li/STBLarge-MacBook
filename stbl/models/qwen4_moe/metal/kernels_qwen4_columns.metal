@@ -1,4 +1,4 @@
-// The gated residual for a forward of up to eight positions. All grids are
+// The gated residual for the positions of a forward or a prefill tile. All grids are
 // exact multiples of 256 because the encoder checks the hidden width.
 #include <metal_stdlib>
 using namespace metal;

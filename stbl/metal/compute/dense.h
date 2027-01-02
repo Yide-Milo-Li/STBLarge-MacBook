@@ -14,6 +14,9 @@ inline constexpr char kDenseLibrary[] = "dense";
 inline constexpr char kColumnsLibrary[] = "columns";
 inline constexpr char kBf16TilesLibrary[] = "bf16_tiles";
 
+// The most columns of encode_projection_columns. Between eight and this only the tile kernel for all of them exists.
+inline constexpr uint32_t kWideColumns = 16;
+
 // Only the measured auxiliary source may replace a general projection.
 inline constexpr char kDensePairsSha256[] = "ee6cc8f5ae42fb36e13b9783feb2d79be4f312587a5efcaaf25362b07c083493";
 
@@ -57,8 +60,8 @@ bool encode_gemv_columns(const Dispatcher &dispatcher, CommandBatch &batch, cons
 
 // The arguments and bits of encode_gemv_columns with the kernels of kernels_bf16_tiles.metal,
 // loaded under kBf16TilesLibrary. One dispatch reads each weight once. bf16_tiles_take: 2 to 4
-// columns with k a multiple of 32, 5 to 8 with k a multiple of 128. Refuses other sizes with
-// field "columns".
+// columns with k a multiple of 32, 5 to 8 and kWideColumns with k a multiple of 128. Refuses other
+// sizes with field "columns".
 bool bf16_tiles_take(uint32_t k, uint32_t columns);
 bool encode_bf16_tiles(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view, uint32_t columns,
                        ComputeError &err);
@@ -85,6 +88,8 @@ bool encode_projection(const Dispatcher &dispatcher, CommandBatch &batch, uint32
 //
 // The ranges of all columns are checked before the first dispatch: the output may not overlap
 // the weights or the input of any column.
+//
+// More than eight columns run as eight and the rest, unless the tiles take all of them at once.
 bool selects_bf16_tiles(const Dispatcher &dispatcher, uint32_t rows, uint32_t k, uint32_t columns);
 bool splits_projection_columns(const Dispatcher &dispatcher, uint32_t rows);
 bool encode_projection_columns(const Dispatcher &dispatcher, CommandBatch &batch, const GemvRowsView &view,

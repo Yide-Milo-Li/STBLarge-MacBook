@@ -10,7 +10,7 @@ inline constexpr char kQwen4ColumnsLibrary[] = "qwen4_columns";
 bool load_column_libraries(stbl::metal::compute::Dispatcher &dispatcher, const std::string &columns_path,
                            const std::string &qwen4_columns_path, stbl::metal::compute::ComputeError &err);
 
-// Each vector and trace in a view has a leading dimension of 1..8 positions.
+// Each vector and trace in a view has a leading dimension of 1..kWideWidth positions.
 // Weights are shared. Each scratch field holds its positions contiguously, with
 // padding only between fields. Discard the batch if an encoder returns false.
 bool hc_mix_columns_layout(const ModelShape &shape, uint32_t columns, HcMixLayout &out,

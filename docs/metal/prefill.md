@@ -19,6 +19,8 @@ not hold more than eight positions, the prompt runs in chunks. The library reads
   The default budget then holds 1,080 positions. This one is off by default on every machine.
 - `STBL_METAL_PREFILL_DENSE_AHEAD=1` gives the GPU the [next dense tiles](#dense-tiles-ahead) before it has finished the ones
   before. It needs no extra memory.
+- `STBL_METAL_PREFILL_WIDE=1` makes those tiles [twice as wide](#wide-tiles). It does nothing without the switch above. Off by
+  default on every machine.
 - `STBL_METAL_PREFILL_EXPERTS_AHEAD=1` and `STBL_METAL_PREFILL_READS_AHEAD=1` overlap more of the work, as described
   [below](#work-ahead).
 - `STBL_METAL_PREFILL_RETAIN=1` ranks experts by when each layer last used them. This can avoid rereading early
@@ -156,6 +158,35 @@ What the CPU writes for a tile while the GPU works on earlier ones needs a place
 one layer's part of the decoder's work buffer for all GDN layers and one for all QSA layers, and borrows the others. So neither the
 span nor the expert cache gets smaller. A layer without enough room to borrow goes tile by tile.
 
+## Wide tiles
+
+`STBL_METAL_PREFILL_WIDE=1` lets dense tiles ahead take sixteen positions. The speed of a dense tile depends on how fast the GPU
+reads the weights, and sixteen positions share one read of each large matrix where two tiles of eight need two. Median GPU times on
+the 48 GiB M5 Pro for sixteen positions, from a benchmark of the projections alone:
+
+| Matrix | Uses in a GDN layer | Twice eight, µs | Sixteen, µs |
+| --- | ---: | ---: | ---: |
+| `in_proj_qkv`, 8,192 x 2,048 | 1 | 249.0 | 167.4 |
+| `in_proj_z`, 4,096 x 2,048 | 1 | 130.3 | 90.9 |
+| `out_proj`, 2,048 x 4,096 | 1 | 126.6 | 87.1 |
+| `input_mix_weight_up`, 8,192 x 256 | 2 | 39.4 | 31.7 |
+| `input_mix_weight_down`, 256 x 8,192 | 2 | 78.2 | 56.9 |
+| Shared expert, gate and up, 1,024 x 2,048 | 1 | 34.6 | 24.6 |
+| Shared expert, down, 2,048 x 512 | 1 | 21.6 | 14.1 |
+| Router, 256 x 2,048 | 1 | 21.6 | 15.9 |
+| All of them | | 819.1 | 577.2 |
+
+`make -C stbl/metal/engine bench-bf16-tiles` measures both for every shape. The routed experts keep groups of eight: in F11 a shared
+read for sixteen saved at most 7% of the GPU time.
+
+- The other steps of a tile already took all of its positions in one dispatch each. The recurrence of a GDN layer goes through them in
+  order inside its kernel, so the results do not depend on the width of a tile.
+- A QSA layer takes wide tiles from the start of an index group on, and only if the GPU selects the key groups. The attention runs the
+  same kernels with sixteen columns. With [tiered KV](tiered-kv.md) the tiles become narrow before the window first moves rows to the file.
+- The n-gram layer, the last positions of a span and a tile without room keep eight positions.
+- The memory comes from the work buffer, as before. The areas of two GDN layers in a row form one for wide tiles, and what the CPU
+  writes takes the same space for half as many tiles of twice the size. Neither the span nor the expert cache gets smaller.
+
 ## Segmented LRU in decode
 
 Segmented LRU favors experts used again during decode. Hits can move into a protected segment covering at most three
@@ -240,5 +271,6 @@ of the shared buffer, cache slots, and whether the block checks ran in parallel.
 
 `make -C stbl/metal/engine test-layer-prefill test-prefill-pipeline test-prefill-ahead CKPT=FIXTURE` runs the failure cases on a small
 converted checkpoint. The last two go through every combination of the three switches that overlap work. A checkpoint whose last layer
-is a GDN layer shows more of them than one that ends with a QSA layer. `stbl/metal/tests/decode/test_layer_prefill.py` compares both
-ways of prefill on a library and a checkpoint.
+is a GDN layer shows more of them than one that ends with a QSA layer. With `STBL_METAL_PREFILL_WIDE=1` `test-prefill-ahead` also uses
+wide tiles. That needs the larger model of `--write-deep-fixture`. `stbl/metal/tests/decode/test_layer_prefill.py` compares both ways of
+prefill on a library and a checkpoint.
