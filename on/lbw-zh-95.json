@@ -1,0 +1,82 @@
+{
+ "name": "lbw-zh-95",
+ "cat": "long-out",
+ "lib": "stbl/libstbl-metal-qwen4.dylib",
+ "ctx": 8448,
+ "turns": [
+  {
+   "turn": 0,
+   "prefill_tokens": 57,
+   "prefill_s": 1.955,
+   "gen_tokens": 6279,
+   "decode_s": 212.867,
+   "decode_tok_s": 29.493,
+   "passes": 3300,
+   "tokens_per_pass": 1.902,
+   "drafts_verified_per_pass": 1.603,
+   "leaves": 0,
+   "leaves_kept": 0,
+   "leaf_stats": null,
+   "draft_ms": 7.3,
+   "verify_ms": 55.2,
+   "misses_per_token": 3.1,
+   "draft_misses_per_pass": 0.0,
+   "pf": {
+    "issued": 123802,
+    "routed_landed": 26704,
+    "routed_reading": 16617,
+    "cancelled": 21918
+   },
+   "verify_n_hist": [
+    123,
+    1883,
+    784,
+    300,
+    140,
+    51,
+    9,
+    10
+   ],
+   "cost_fit_resid_ms": {
+    "rounds": 3300,
+    "mean": 0.031,
+    "rms": 3.222
+   },
+   "first256_tok_s": 28.878,
+   "after256_tok_s": 29.519,
+   "eos": true,
+   "context_end": 6335
+  }
+ ],
+ "decode_tok_s": 29.493,
+ "gen_tokens": 6279,
+ "prefill_tokens": 57,
+ "prefill_s": 2.0,
+ "decode_s": 212.9,
+ "prefill_tok_s": 29.16,
+ "misses_per_token": 3.1,
+ "tokens_per_pass": 1.902,
+ "pf": {
+  "issued": 123802,
+  "routed_landed": 26704,
+  "routed_reading": 16617,
+  "cancelled": 21918
+ },
+ "verify_n_hist": [
+  123,
+  1883,
+  784,
+  300,
+  140,
+  51,
+  9,
+  10
+ ],
+ "machine": {
+  "uptime_h": null,
+  "bench_runs_since_boot": null,
+  "free_lt16_gib": 0.0,
+  "free16_gib": 0.0,
+  "free32_gib": 0.0
+ }
+}
