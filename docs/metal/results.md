@@ -204,6 +204,28 @@ The first version read guesses beside the reads that a layer waits for. It avoid
 and gained 5%. Since guesses start only on an idle drive, they gain 13% to 15% with 3,100 slots. Reading a guess in pieces of 1 MiB, to
 stop once it proved wrong, gained 1.4% to 3% at 4K and nothing at 64K, and is not in the engine.
 
+### Gated guesses
+
+`STBL_METAL_GUESS_GATE=1` starts a guess [only if it ends in time](expert-cache.md#guesses-in-decode) and learns what the guessed logits lack.
+`STBL_METAL_DECODE_FADE=1` evicts by a [fading count of uses](prefill.md#fading-counts-in-decode). Both are on by default on the 48 GiB
+M5 Pro, like the [overlapping work](#overlapping-work-in-prefill) of prefill and its tiles of sixteen positions. Rows show all of these
+off → on at `ea0ea50f`, as means of two runs each in mirrored order, with a minute of pause before each run. Without the pause the Mac gets up
+to 10% slower after some minutes of load. The prompts have 4,096 tokens, the chat 400, and the 64K row starts from a saved session of 65,280.
+Each run generates 512 tokens with drafts, at 64K 256. The output of a text was the same in all runs.
+
+| Text | Slots | Prefill, s | First 128, tok/s | Next 128, tok/s | All tokens, tok/s | Wait for experts, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Code | 3,927 | 37.8 → 17.8 (-53%) | 38.3 → 42.1 | 35.9 → 38.3 | 38.2 → 40.7 (+7%) | 4.21 → 3.13 |
+| Prose | 3,927 | 36.6 → 17.4 (-52%) | 29.5 → 30.7 | 30.3 → 31.2 | 29.6 → 30.7 (+4%) | 2.62 → 1.71 |
+| Code | 2,935 | 38.3 → 17.8 (-54%) | 30.1 → 36.7 | 30.4 → 33.9 | 31.4 → 36.0 (+15%) | 6.87 → 5.09 |
+| Chat | 3,927 | 5.2 → 3.2 (-39%) | 30.5 → 32.0 | 27.0 → 27.9 | 32.1 → 33.6 (+5%) | 3.18 → 2.27 |
+| 64K | 2,778 | | 41.3 → 44.1 | 43.9 → 56.8 | 42.5 → 49.5 (+16%) | 2.83 → 2.01 |
+
+In earlier versions of this code, on code with 2,935 slots, the fading counts alone gave 32.9 tokens per second and the gated guesses alone
+34.5, against 31.9 with neither and 36.0 with both. With three to six guesses under way at once the speed differed by about 1% at most, so the
+limit stays at four. Reading ahead between two forwards what the drafted tokens had routed before did not help: 41.2 and 30.9 tokens per
+second for code and prose in place of 41.3 and 30.9. It is not in the engine.
+
 ### A GPU that stays awake
 
 A batch usually starts about 80 µs after its commit. Once the GPU of the M5 Pro had no work for more than about 1.5 ms, it takes 490 to
@@ -315,7 +337,7 @@ after the wait are shorter, so the [guesses](#guesses-in-decode) have less time 
 ## Layer-wise prefill by default
 
 [Layer-wise prefill](prefill.md) with the pipeline and retention replaced prefill in chunks of eight positions as the default on the
-48 GiB M5 Pro. By now [overlapping work](#overlapping-work-in-prefill) has nearly halved these times again. Each run is a fresh process with resident KV that reads a prompt and generates 512 tokens, with drafts unless the row
+48 GiB M5 Pro. By now [overlapping work and wider tiles](#overlapping-work-in-prefill) have more than halved the times at 4,096 tokens again. Each run is a fresh process with resident KV that reads a prompt and generates 512 tokens, with drafts unless the row
 says otherwise. At equal memory the chunks have 15 more expert slots, which is the 64 MiB of a span. Rows show chunks → layer-wise as
 the means of two runs each, in mirrored order. The row of code with 4,096 tokens has the medians of six runs each, and the one with
 32,000 tokens has one run each.
@@ -375,6 +397,18 @@ All runs of a prompt gave the same tokens, logits and saved state. The star mark
 - **The 8% at the default slots come from the depth of the drafts.** That rule has two stable states for this text, 73 to 75 rounds for the
   256 tokens at 40 tok/s, or 82 to 84 rounds at 36.7. Small differences in time decide between them. Other runs without the switches
   landed in the slower state too. The output is the same in both.
+
+[Tiles of sixteen positions](prefill.md#wide-tiles) came later and are also on by default there. Two runs each at `ea0ea50f`, tiles of
+eight → sixteen, with everything else at its default and a minute of pause before each run:
+
+| Input, tokens | Slots | Prefill, s | Change | First 128, tok/s | Next 128, tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Code, 4,096 | 3,927 | 21.6 → 17.8 | -17% | 42.3 → 42.1 | 38.0 → 38.3 |
+| Prose, 4,096 | 3,927 | 21.1 → 17.4 | -17% | 30.7 → 30.7 | 31.2 → 31.2 |
+| Code, 4,096 | 2,935 | 21.3 → 17.8 | -17% | 36.6 → 36.7 | 33.9 → 33.9 |
+
+In the second and the third row the guard flagged one of the two runs with eight positions for memory pressure. Their prefill took as
+long as in the other run, within 0.1 s.
 
 Code with 8,192 tokens and the default slots was not compared. The guard excluded those runs three times, for the CPU load of other programs and for swapins.
 
