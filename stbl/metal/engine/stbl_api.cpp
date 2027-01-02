@@ -23,7 +23,7 @@
 // STBL_METAL_PREFETCH_DECODE=1 reads the likely experts of the next layer after the prompt, also in
 // place of cached ones, and 0 does not. Unset, the device and the slots decide.
 // STBL_METAL_GUESS_GATE=1 starts such a read only if it ends before the next lookup, reads less likely experts and corrects
-// the guess by what it missed for each expert before.
+// the guess by what it missed for each expert before. 0 reads as soon as the drive is idle. Unset, the device decides.
 // STBL_METAL_DRAFT_Q4=1 computes drafts with 4-bit copies of weights, and 0 does not. Unset, the device
 // decides, as for STBL_METAL_COMPACT_QSA and STBL_METAL_EARLY_EXPERTS. The output does not change.
 //
@@ -272,8 +272,6 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     const bool drafts = draft_option("STBL_DSPARK", 0);
     // On by default with drafts, where the limit adapts to misses.
     m->decode_slru = draft_option("STBL_METAL_DECODE_SLRU", drafts) && !prefetch_on_fill;
-    // Takes the place of both LRU orders. Only replayed with drafts, so it needs them.
-    m->decode_fade = draft_option("STBL_METAL_DECODE_FADE", 0) && drafts && !prefetch_on_fill;
     for (const char *option : {"STBL_QW_LEAF", "STBL_PF_FAST"}) {
         const char *value = getenv(option);
         if (value && *value && strcmp(value, "0")) throw std::runtime_error(std::string(option) + " is unavailable on Metal");
@@ -305,6 +303,9 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     }
     // Every default that was only measured on this device depends on it.
     const bool stream_weights = m5_pro_48g(m->disp->device_caps());
+    // Takes the place of both LRU orders, so a choice between them turns the default off. Only measured with drafts.
+    const char *slru = getenv("STBL_METAL_DECODE_SLRU");
+    m->decode_fade = draft_option("STBL_METAL_DECODE_FADE", stream_weights && !(slru && *slru)) && drafts && !prefetch_on_fill;
     const bool draft_q4 = draft_option("STBL_METAL_DRAFT_Q4", stream_weights) && drafts;
     if (draft_option("STBL_METAL_COMPACT_QSA", stream_weights) &&
         !m->disp->load_library(kCompactLibrary, root + "/models/qwen4_moe/metal/kernels_qwen4_compact.metal", err))
@@ -379,7 +380,7 @@ void open_model(stbl_model *m, const char *path, int ctx, int expert_slots, bool
     // The guesses need a drive that reads several slots during one layer, and a cache they do not crowd.
     const bool guess = draft_option("STBL_METAL_PREFETCH_DECODE", stream_weights && stream_config.capacity >= kGuessSlots) &&
                        !prefetch_on_fill && stream_config.capacity < all;
-    const bool gate = draft_option("STBL_METAL_GUESS_GATE", 0) && guess;
+    const bool gate = draft_option("STBL_METAL_GUESS_GATE", stream_weights) && guess;
     config.decode_guesses = guess ? kDecodeGuesses : 0;
     if (gate) config.guess_least = kGatedLeast;
     // The small model routes only four experts a position, so there the smallest batch will do.

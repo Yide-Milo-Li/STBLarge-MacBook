@@ -19,8 +19,7 @@ not hold more than eight positions, the prompt runs in chunks. The library reads
   The default budget then holds 1,080 positions. This one is off by default on every machine.
 - `STBL_METAL_PREFILL_DENSE_AHEAD=1` gives the GPU the [next dense tiles](#dense-tiles-ahead) before it has finished the ones
   before. It needs no extra memory.
-- `STBL_METAL_PREFILL_WIDE=1` makes those tiles [twice as wide](#wide-tiles). It does nothing without the switch above. Off by
-  default on every machine.
+- `STBL_METAL_PREFILL_WIDE=1` makes those tiles [twice as wide](#wide-tiles). It does nothing without the switch above.
 - `STBL_METAL_PREFILL_EXPERTS_AHEAD=1` and `STBL_METAL_PREFILL_READS_AHEAD=1` overlap more of the work, as described
   [below](#work-ahead).
 - `STBL_METAL_PREFILL_RETAIN=1` ranks experts by when each layer last used them. This can avoid rereading early
@@ -176,6 +175,7 @@ the 48 GiB M5 Pro for sixteen positions, from a benchmark of the projections alo
 | Router, 256 x 2,048 | 1 | 21.6 | 15.9 |
 | All of them | | 819.1 | 577.2 |
 
+A whole prompt of 4,096 tokens takes [17% less time](results.md#overlapping-work-in-prefill) with them.
 `make -C stbl/metal/engine bench-bf16-tiles` measures both for every shape. The routed experts keep groups of eight: in F11 a shared
 read for sixteen saved at most 7% of the GPU time.
 
@@ -192,14 +192,13 @@ read for sixteen saved at most 7% of the GPU time.
 Segmented LRU favors experts used again during decode. Hits can move into a protected segment covering at most three
 quarters of the cache. The other slots absorb new reads. Both segments remain eligible for eviction.
 
-With MTP it is on by default. Protection starts at the first decode forward that finds the expert cache full, also
+With MTP it is on by default, except on the 48 GiB M5 Pro, where [fading counts](#fading-counts-in-decode) take its place
+unless `STBL_METAL_DECODE_SLRU` is set. Protection starts at the first decode forward that finds the expert cache full, also
 after a session load or an append. The limit adapts: each miss lowers it by five slots and each hit raises it by two,
 up to the three quarters. An expert that a [guess](expert-cache.md#guesses-in-decode) has read in time changes
 nothing. A working set that no longer matches the text gives its slots back while more than two in seven of the other
 lookups miss. Set `STBL_METAL_DECODE_SLRU=0` before opening the model to keep plain LRU.
 [Measurements](results.md#segmented-lru-with-drafts) cover three texts.
-
-`STBL_METAL_DECODE_FADE=1` replaces it with a [fading count of uses](#fading-counts-in-decode).
 
 Without MTP it is off by default and the limit does not adapt. It needs layer-wise prefill with retention. Set
 `STBL_METAL_DECODE_SLRU=1` before opening the model and pass the whole prompt in one `stbl_prefill` call starting at
@@ -235,10 +234,10 @@ STBL_METAL_ROOT="$PWD/stbl" STBL_METAL_PREFILL_PIPELINE=1 STBL_METAL_DECODE_SLRU
 
 ## Fading counts in decode
 
-`STBL_METAL_DECODE_FADE=1`, set before opening the model, evicts by how often an expert was used lately instead of by its
-last use. It is off by default, and so far only replays of recorded routes have compared it with segmented LRU, no run on a
-Mac. It needs MTP and `STBL_METAL_PREFETCH_FILL` off, and has no effect otherwise. While it is on, `STBL_METAL_DECODE_SLRU`
-has none.
+With `STBL_METAL_DECODE_FADE=1`, set before opening the model, the cache evicts by how often an expert was used lately instead
+of by its last use. This is the default on the 48 GiB M5 Pro ([measured](results.md#gated-guesses)) unless
+`STBL_METAL_DECODE_SLRU` is set, and off elsewhere. It needs MTP and `STBL_METAL_PREFETCH_FILL` off, and has no effect otherwise.
+With `STBL_METAL_DECODE_FADE=1` the other switch has no effect.
 
 Every expert has a score, with a slot or without, and the lowest score among the slots goes first. At each lookup of a layer:
 

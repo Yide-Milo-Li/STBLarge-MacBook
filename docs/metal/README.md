@@ -133,16 +133,16 @@ Set to `1` they turn on, and to `0` they turn off. The output is the same either
 | `STBL_METAL_LAYER_PREFILL_BYTES=N` | Its extra memory in bytes, 64 MiB when unset |
 | `STBL_METAL_PREFILL_PIPELINE` * | With it: reads the next experts while the GPU works |
 | `STBL_METAL_PREFILL_RETAIN` * | With layer-wise prefill, keeps recently routed experts across spans and into decode |
-| `STBL_METAL_DECODE_SLRU` | [Segmented LRU](prefill.md#segmented-lru-in-decode): on by default in decode with MTP. Without MTP, `1` turns it on after a single retained prefill. Needs `STBL_METAL_PREFETCH_FILL` off |
-| `STBL_METAL_DECODE_FADE=1` | [Fading counts](prefill.md#fading-counts-in-decode) in place of segmented LRU: evicts the expert with the fewest recent uses. Needs MTP and `STBL_METAL_PREFETCH_FILL` off |
+| `STBL_METAL_DECODE_SLRU` | [Segmented LRU](prefill.md#segmented-lru-in-decode): on by default in decode with MTP, but on the 48 GiB M5 Pro only if set. Without MTP, `1` turns it on after a single retained prefill. Needs `STBL_METAL_PREFETCH_FILL` off |
+| `STBL_METAL_DECODE_FADE` * | [Fading counts](prefill.md#fading-counts-in-decode) in place of segmented LRU: evicts the expert with the fewest recent uses. Needs MTP and `STBL_METAL_PREFETCH_FILL` off |
 | `STBL_METAL_PREFILL_BATCH_SWIGLU=1` | With it: one activation for a whole submission |
 | `STBL_METAL_PREFILL_DENSE_AHEAD` * | With it: [the next tiles of a layer are queued](prefill.md#dense-tiles-ahead) while the GPU runs the ones before |
-| `STBL_METAL_PREFILL_WIDE=1` | With dense tiles ahead: [tiles of sixteen positions](prefill.md#wide-tiles) in place of eight |
+| `STBL_METAL_PREFILL_WIDE` * | With dense tiles ahead: [tiles of sixteen positions](prefill.md#wide-tiles) in place of eight |
 | `STBL_METAL_PREFILL_EXPERTS_AHEAD` * | With it: [expert batches that follow each other](prefill.md#work-ahead) on the GPU without waiting for the CPU |
 | `STBL_METAL_PREFILL_READS_AHEAD` * | With it: [reads a layer's experts](prefill.md#work-ahead) as soon as its first positions are routed |
 | `STBL_METAL_PREFETCH_FILL=1` | Reads likely experts of the next layer while the cache still has free slots |
 | `STBL_METAL_PREFETCH_DECODE` * | [Guesses in decode](expert-cache.md#guesses-in-decode): after the prompt, reads the likely experts of the next layer while the GPU works. On for the 48 GiB M5 Pro from 1,024 slots |
-| `STBL_METAL_GUESS_GATE=1` | With them: starts a guess only if its read ends [before the next lookup](expert-cache.md#guesses-in-decode), reads less likely experts, and learns for each expert what the guessed logits lack |
+| `STBL_METAL_GUESS_GATE` * | With them: starts a guess only if its read ends [before the next lookup](expert-cache.md#guesses-in-decode), reads less likely experts, and learns for each expert what the guessed logits lack |
 | `STBL_METAL_KEEP_WARM` * | Tiny submissions [keep the GPU awake](results.md#a-gpu-that-stays-awake) while a layer waits for expert reads |
 | `STBL_METAL_COMPACT_QSA` * | [QSA over the selected groups](results.md#qsa-over-the-selected-groups): works on the selected groups of four positions alone and selects them on the GPU at any length, in the main layers and the draft layer |
 | `STBL_METAL_EARLY_EXPERTS` * | The GPU computes a layer's [ready experts](expert-cache.md#ready-experts-first) while the others are read |

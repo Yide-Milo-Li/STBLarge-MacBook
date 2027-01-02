@@ -469,7 +469,7 @@ void LayerPrefill::borrow(uint32_t count) {
     const auto &own = d.layout_;
     for (uint32_t i = d.layers_; i-- > 0;) shared_area[s.qsa[i]] = i;
     shared_area[s.qsa[s.ple_layer]] = s.ple_layer;  // the only one with the fields of the n-gram update
-    if (enabled("STBL_METAL_PREFILL_WIDE", false)) widen();
+    if (enabled("STBL_METAL_PREFILL_WIDE", d.config_.layer_prefill)) widen();
 
     struct Range {
         uint64_t begin, end;

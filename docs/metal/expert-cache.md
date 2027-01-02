@@ -84,8 +84,8 @@ The next layer's router runs once more, on the streams as they are after this la
 
 [Measurements](results.md#guesses-in-decode).
 
-`STBL_METAL_GUESS_GATE=1` changes what is guessed and when it is read. It is off by default, and the output is the same either way
-([measured](results.md#gated-guesses)).
+`STBL_METAL_GUESS_GATE=1` changes what is guessed and when it is read. This is the default on the 48 GiB M5 Pro, `0` turns it off, and
+the output is the same either way ([measured](results.md#gated-guesses)).
 
 **Only what ends in time.** A guess that is still being read at the next lookup holds up the reads that this lookup needs. With the
 gate at most four guesses are read at once, and one starts only if it is about done by the next lookup:
