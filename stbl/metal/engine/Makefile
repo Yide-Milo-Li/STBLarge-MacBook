@@ -352,6 +352,7 @@ include $(TEST)/dense_host.mk
 include $(TEST)/prefill_trace.mk
 include $(TEST)/tiered_kv.mk
 include $(TEST)/compact_qsa.mk
+include $(TEST)/chain.mk
 
 # Every check of this directory that needs only a host compiler, Python and NumPy.
 .PHONY: test-host-all
