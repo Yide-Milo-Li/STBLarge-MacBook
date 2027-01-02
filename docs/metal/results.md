@@ -34,30 +34,31 @@ run, the eager forms bring the KL at step 2 down from 0.365 to 0.044. They do no
 
 ## Speed
 
-`scripts/bench_suite.py`, its 13 samples, one cold start for each run, once in each mode. Drafts come from the checkpoint's MTP
-layer. The numbers are decode speeds.
+`scripts/bench_suite.py` at `ea0ea50f` with the defaults, its 13 samples, one cold start for each run, once in each mode. Drafts come from
+the checkpoint's MTP layer. The numbers are decode speeds.
 
 | Sample | Drafts off, tok/s | Drafts on, tok/s | Change |
 | --- | ---: | ---: | ---: |
-| `c-hashtable` | 18.43 | 32.12 | +74% |
-| `py-lru` | 18.55 | 28.11 | +52% |
-| `en-story` | 22.96 | 25.24 | +10% |
-| `zh-essay` | 22.92 | 24.14 | +5% |
-| `chat` | 21.84 | 26.40 | +21% |
-| `bfcl-simple_python_0` | 18.48 | 31.57 | +71% |
-| `bfcl-multiple_0` | 16.75 | 25.31 | +51% |
-| `bfcl-parallel_0` | 18.25 | 30.87 | +69% |
-| `tau-airline-113` * | 18.64 | 24.42 | +31% |
-| `lbv2-66f39aa7` * | 17.27 | 21.17 | +23% |
-| `lbv2-66fcf2f2` * | 15.71 | 20.81 | +32% |
-| `lbw-en-98` | 23.29 | 25.81 | +11% |
-| `lbw-zh-95` | 22.12 | 23.85 | +8% |
-| Mean | 19.63 | 26.14 | +33% |
+| `c-hashtable` | 22.59 | 53.53 | +137% |
+| `py-lru` | 22.42 | 47.27 | +111% |
+| `en-story` | 24.39 | 29.81 | +22% |
+| `zh-essay` | 23.95 | 28.21 | +18% |
+| `chat` | 23.85 | 34.05 | +43% |
+| `bfcl-simple_python_0` | 22.16 | 50.53 | +128% |
+| `bfcl-multiple_0` | 21.18 | 41.60 | +96% |
+| `bfcl-parallel_0` | 22.26 | 55.86 | +151% |
+| `tau-airline-113` * | 21.44 | 39.03 | +82% |
+| `lbv2-66f39aa7` * | 21.37 | 35.37 | +66% |
+| `lbv2-66fcf2f2` * | 20.45 | 37.04 | +81% |
+| `lbw-en-98` | 23.47 | 31.78 | +35% |
+| `lbw-zh-95` | 22.92 | 29.49 | +29% |
+| Mean | 22.50 | 39.51 | +76% |
 
-- The three samples marked with a star need more than 16,384 positions, so they run with 3,840 slots. The other ten run with 4,096.
+- The three samples marked with a star need more than 16,384 positions, so they run with 3,840 slots, with drafts 3,671. The other ten
+  run with 4,096, with drafts 3,927.
 - Every sample gives the same tokens and the same top logits with and without drafts.
-- Three samples ran twice more with drafts off: `c-hashtable` at 18.59 and 18.74 tok/s, `bfcl-simple_python_0` at 18.19 and 17.40,
-  `lbv2-66fcf2f2` at 16.38 and 16.37. The table keeps the first runs.
+- At `2becebb8`, before F11 and everything below except the shared weight reads, the means were 19.63 and 26.14. The output was the same.
+- The two long inputs of 16,652 and 22,900 tokens were read in 70.5 and 97.4 seconds with drafts, at `2becebb8` in 437.3 and 575.6.
 - During the runs macOS compressed no memory, wrote no pages out and swapped nothing.
 
 ## Shared weight reads
